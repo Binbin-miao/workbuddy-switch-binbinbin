@@ -50,6 +50,32 @@ pub fn read_auth_file_at(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// 首屏账号快照缓存文件名（WorkBuddy 5.13.2 起，位于数据根 `storage/skeleton/` 下）。
+const FIRST_SCREEN_ACCOUNT_SNAPSHOT: &str = "account-snapshot.json";
+
+/// 清理首屏账号快照缓存。
+///
+/// 新版客户端启动首屏会读取这份缓存；切号后不清会先闪出旧账号身份/外观。
+/// 删除失败不阻断切换：缓存只是首屏优化，认证文件才是登录态的唯一事实来源。
+pub fn clear_first_screen_account_snapshot(variant: WbVariant) {
+    clear_first_screen_account_snapshot_at(&variant.data_root());
+}
+
+fn clear_first_screen_account_snapshot_at(data_root: &Path) {
+    let snapshot = data_root
+        .join("storage")
+        .join("skeleton")
+        .join(FIRST_SCREEN_ACCOUNT_SNAPSHOT);
+    match std::fs::remove_file(&snapshot) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "[auth] 清理首屏账号快照失败（{}）：{error}",
+            snapshot.display()
+        ),
+    }
+}
+
 /// 切换前备份当前认证文件。对照 server.py `backup_auth_file`。
 ///
 /// 三态语义不可合并：旧实现把「文件不存在」与「复制失败」都吞成 `None`，
@@ -685,21 +711,55 @@ mod tests {
 
     #[test]
     fn auth_file_path_is_expected_location() {
-        let p = auth_file_path(WbVariant::Cn);
-        let s = p.to_string_lossy();
-        assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
-        );
+        for (variant, expected_name) in [
+            (WbVariant::Cn, "workbuddy-desktop.info"),
+            (WbVariant::Ai, "workbuddy-desktop-ai.info"),
+        ] {
+            let path = auth_file_path(variant);
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(expected_name),
+                "认证文件名固定（{variant:?}）: {path:?}"
+            );
+            // 现代（~/.workbuddy{,-ai}/auth）与旧（CodeBuddyExtension/.../auth）都以 auth
+            // 为父目录名，不再断言必须落在旧 CodeBuddyExtension 位置。
+            assert_eq!(
+                path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+                Some("auth"),
+                "认证文件位于 auth 子目录（{variant:?}）: {path:?}"
+            );
+        }
+    }
 
-        // 国际版：同目录、不同文件
-        let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
-        assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+    /// 首屏账号快照清理：只删 `storage/skeleton/account-snapshot.json`，不误删同目录其它文件；
+    /// 文件本就不存在时静默通过（不得阻断切换）。
+    #[test]
+    fn clears_only_first_screen_account_snapshot() {
+        for variant in [WbVariant::Cn, WbVariant::Ai] {
+            let dir = TempAuthDir::new();
+            let data_root = dir.0.join(match variant {
+                WbVariant::Cn => ".workbuddy",
+                WbVariant::Ai => ".workbuddy-ai",
+            });
+            let skeleton = data_root.join("storage").join("skeleton");
+            std::fs::create_dir_all(&skeleton).unwrap();
+            let snapshot = skeleton.join("account-snapshot.json");
+            let sibling = skeleton.join("other-skeleton.json");
+            let storage_file = data_root.join("storage").join("session.json");
+            std::fs::write(&snapshot, r#"{"account":{"uid":"old"}}"#).unwrap();
+            std::fs::write(&sibling, "keep").unwrap();
+            std::fs::write(&storage_file, "keep").unwrap();
+
+            clear_first_screen_account_snapshot_at(&data_root);
+
+            assert!(!snapshot.exists(), "首屏快照必须被删除（{variant:?}）");
+            assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "keep");
+            assert_eq!(std::fs::read_to_string(&storage_file).unwrap(), "keep");
+
+            // 缓存本就不存在（或已清过）：再清一次不得报错、不得删目录。
+            clear_first_screen_account_snapshot_at(&data_root);
+            assert!(skeleton.is_dir());
+        }
     }
 
     #[test]

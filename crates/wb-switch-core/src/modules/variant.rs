@@ -61,6 +61,14 @@ impl HostOs {
     }
 }
 
+/// 在完整文件名后追加后缀得到伴随标记路径（`.migrated` / `.logged-out`），
+/// 与服务端一致：后缀追加在扩展名之后，不能替换 `.info`。
+fn sidecar_marker(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
 /// 注入 CodeBuddy 系目标（VS Code 扩展 / CN IDE / 国际版 IDE）前的产品域规范化。
 ///
 /// WorkBuddy 客户端首次登录写下的 `www.workbuddy.{cn,ai}` 不在 CodeBuddy 客户端
@@ -218,6 +226,28 @@ impl WbVariant {
     }
 
     fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
+        let modern = self.modern_auth_file_path_at(home);
+        // 与 WorkBuddy `resolveAuthFileForSyncRead` 同规则：现代登录态文件、迁移完成标记、
+        // 退出标记三者任一存在即认定客户端已迁移——此时写旧路径不会被新版读取（切号失效）。
+        let migrated = modern.exists()
+            || sidecar_marker(&modern, ".migrated").exists()
+            || sidecar_marker(&modern, ".logged-out").exists();
+        if migrated {
+            return modern;
+        }
+        // 未升级用户 / 旧版客户端仍只读写旧位置。
+        self.legacy_auth_file_path_at(home, os)
+    }
+
+    /// 现代（WorkBuddy 5.13+）认证文件位置：`<home>/.workbuddy{,-ai}/auth/<file>`。
+    fn modern_auth_file_path_at(self, home: &Path) -> PathBuf {
+        self.data_root_at(home)
+            .join("auth")
+            .join(self.auth_file_name())
+    }
+
+    /// 旧版认证文件位置（CodeBuddyExtension 数据目录）。
+    fn legacy_auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
         let dir = match os {
             HostOs::Macos => "Library/Application Support/CodeBuddyExtension/Data/Public/auth",
             HostOs::Windows => "AppData/Local/CodeBuddyExtension/Data/Public/auth",
@@ -242,7 +272,11 @@ impl WbVariant {
 
     /// 客户端数据根。
     pub fn data_root(self) -> PathBuf {
-        home_dir().join(match self {
+        self.data_root_at(&home_dir())
+    }
+
+    fn data_root_at(self, home: &Path) -> PathBuf {
+        home.join(match self {
             Self::Cn => CN_DATA_ROOT,
             Self::Ai => AI_DATA_ROOT,
         })
@@ -430,24 +464,89 @@ mod tests {
         }
     }
 
-    /// 回归：国内版路径与本模块改造前逐字一致。
-    #[test]
-    fn current_platform_auth_path_keeps_cn_default() {
-        #[cfg(target_os = "macos")]
-        let legacy = home_dir()
-            .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(target_os = "windows")]
-        let legacy = home_dir()
-            .join("AppData/Local/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let legacy = home_dir()
-            .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
+    /// 临时 home 夹具：现代/旧认证路径判定依赖文件系统状态，单测不得摸真实家目录。
+    struct TempHome(PathBuf);
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
-        assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
-        );
+    impl TempHome {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wb-switch-variant-home-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 独立拼后缀，避免用生产实现的拼接规则验证自己。
+    fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    }
+
+    /// 现代（5.13+）认证路径：旧位置无迁移痕迹时回落旧路径；现代文件 / `.migrated` /
+    /// `.logged-out` 任一存在时使用现代位置；覆盖三平台与两档位，且跨档位互不影响。
+    #[test]
+    fn auth_file_path_prefers_modern_only_when_migrated_state_exists() {
+        let oses = [HostOs::Macos, HostOs::Windows, HostOs::Linux];
+        for variant in WbVariant::ALL {
+            let expected_modern = |home: &Path| match variant {
+                WbVariant::Cn => home.join(".workbuddy").join("auth").join("workbuddy-desktop.info"),
+                WbVariant::Ai => home
+                    .join(".workbuddy-ai")
+                    .join("auth")
+                    .join("workbuddy-desktop-ai.info"),
+            };
+
+            // 1) 未迁移：三平台全部回落旧路径（保持未升级用户/旧版兼容）。
+            let home = TempHome::new();
+            for os in oses {
+                assert_eq!(
+                    variant.auth_file_path_at(&home.0, os),
+                    variant.legacy_auth_file_path_at(&home.0, os),
+                    "无现代痕迹必须回落旧路径（{variant:?} / {os:?}）"
+                );
+            }
+
+            // 2) 三种现代状态任一成立：三平台一律选现代位置。
+            for state in ["file", "migrated", "logged-out"] {
+                let home = TempHome::new();
+                let modern = expected_modern(&home.0);
+                std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
+                match state {
+                    "file" => std::fs::write(&modern, "{}").unwrap(),
+                    "migrated" => std::fs::write(with_suffix(&modern, ".migrated"), "{}").unwrap(),
+                    _ => std::fs::write(with_suffix(&modern, ".logged-out"), "{}").unwrap(),
+                };
+                for os in oses {
+                    assert_eq!(
+                        variant.auth_file_path_at(&home.0, os),
+                        modern,
+                        "{state} 状态必须使用现代路径（{variant:?} / {os:?}）"
+                    );
+                }
+
+                // 跨档位：本档位的现代痕迹不得改写另一档位的路径判定。
+                let other = match variant {
+                    WbVariant::Cn => WbVariant::Ai,
+                    WbVariant::Ai => WbVariant::Cn,
+                };
+                for os in oses {
+                    assert_eq!(
+                        other.auth_file_path_at(&home.0, os),
+                        other.legacy_auth_file_path_at(&home.0, os),
+                        "另一档位不得被本档位迁移痕迹带到现代路径（{state} / {other:?} / {os:?}）"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

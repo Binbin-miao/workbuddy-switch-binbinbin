@@ -468,6 +468,8 @@ pub fn switch_account(
     // 启动客户端可能要几十秒，且新客户端可能立刻发起刷新，锁必须在这里放掉。
     drop(auth_guard);
     if restart {
+        // 新版客户端首屏会读取账号快照缓存：启动前清掉，避免切号后首屏仍显示旧账号。
+        auth_file::clear_first_screen_account_snapshot(variant);
         progress("正在启动 WorkBuddy…");
         launch_workbuddy(variant, Some(&progress))?;
     }
