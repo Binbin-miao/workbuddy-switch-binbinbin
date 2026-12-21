@@ -2,35 +2,86 @@
 //!
 //! 对照 server.py `refresh_account_token` / `ensure_fresh_token` /
 //! `run_keepalive_cycle`。
+//!
+//! 关键安全约束（v0.1.93）：
+//! - 刷新前先看 WorkBuddy live 认证文件：同 uid 已有更新一代凭据时直接回填账号库，
+//!   绝不拿账号库旧 refresh token 去 POST（上游会因为旧代重放吊销整个 token family）；
+//! - 失败分级：只有明确的吊销语义才标 `needs_relogin`，断网/429/5xx/网关 HTML 只记
+//!   临时失败冷却，避免健康账号被永久标死；
+//! - 自动刷新/保活有 20 小时最小间隔与 15 分钟 tick + 跨进程轮次冷却，避免多进程打爆刷新。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use crate::modules::account::{build_auth_headers, upsert_account};
-use crate::modules::config::{http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard};
+use crate::modules::account::{
+    build_auth_headers, get_str, is_envelope, load_accounts, secret_value, upsert_account,
+    variant_of,
+};
+use crate::modules::auth_file::{auth_file_path, is_logged_out_path};
+use crate::modules::config::{
+    atomic_write, http_request, load_checkin_config, norm_ts, now_ms, store_dir, RunFlagGuard,
+};
+use crate::modules::variant::WbVariant;
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// 自动刷新最小间隔：20 小时内刚刷过且 token 未过期就不再轮换（手动刷新不受限）。
+pub const MIN_AUTO_REFRESH_INTERVAL_MS: i64 = 20 * 3600 * 1000;
+/// 临时失败冷却：断网/网关 5xx/429 等，30 分钟内不再打同一个账号。
+pub const TEMP_FAILURE_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+/// 跨进程保活轮次冷却：独立进程共享 `<store_dir>/keepalive-state.json`。
+pub const KEEPALIVE_CYCLE_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+/// `keepalive_days <= 0` 时的默认保活窗口（7 天）。
+pub const KEEPALIVE_DEFAULT_DAYS: i64 = 7;
+/// 用户更小阈值之外仍要覆盖的硬下限（3 天）；用户配置更小时取用户配置。
+const KEEPALIVE_MIN_DAYS: i64 = 3;
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
 /// 账号库写入失败的可观测标记（只存在于返回对象，绝不落盘）。
 ///
-/// 与 `refresh_error`（本地锁失败的瞬态语义）严格区分：写盘失败是另一类故障，
+/// 与 `refresh_error`（本地锁失败/临时失败的瞬态语义）严格区分：写盘失败是另一类故障，
 /// 复用 `refresh_error` 会让保活错误文案盖掉真正的 `needs_relogin_reason`，
 /// 也会把「健康账号因本地锁没刷新」与「刷新成功但没保存」混成同一个信号。
 const PERSIST_ERROR_KEY: &str = "persist_error";
 
+/// 瞬态诊断字段：只允许存在于本次返回对象，落盘前必须剥掉。
+const TRANSIENT_REFRESH_KEYS: [&str; 4] = [
+    "refresh_error",
+    "refresh_outcome",
+    "refresh_skipped",
+    PERSIST_ERROR_KEY,
+];
+
+/// 账号库中「刷新失败/失效」持久化标记：新凭据成功落库或回填时必须一起清除。
+const REFRESH_FAILURE_KEYS: [&str; 5] = [
+    "needs_relogin",
+    "needs_relogin_reason",
+    "session_revoked",
+    "refresh_failed_at",
+    "refresh_failed_reason",
+];
+
 // ---------------------------------------------------------------------------
 // 刷新结果落盘：I/O 边界 + 失败可观测策略
 // ---------------------------------------------------------------------------
+
+/// 落盘前剥掉瞬态诊断字段（绝不让它们进账号库）。
+fn strip_transient_refresh_fields(account: &mut Value) {
+    if let Some(map) = account.as_object_mut() {
+        for key in TRANSIENT_REFRESH_KEYS {
+            map.remove(key);
+        }
+    }
+}
 
 /// 唯一写入接缝：落盘前剥掉瞬态诊断字段（绝不让它进账号库），写失败时记
 /// error.log + stderr 做可观测上报，再把 Result 原样交给纯策略折叠。
 ///
 /// 5 个调用点全部收敛到这里，避免「上报」逻辑散落复制。
 fn persist_refresh_account(account: &mut Value) -> std::io::Result<()> {
-    if let Some(map) = account.as_object_mut() {
-        map.remove(PERSIST_ERROR_KEY);
-    }
+    strip_transient_refresh_fields(account);
     let result = upsert_account(account);
     if let Err(error) = &result {
         let message = format!("刷新结果写入账号库失败（本次变更未持久化）: {error}");
@@ -91,6 +142,454 @@ fn keepalive_outcome(fresh: &Value) -> (&'static str, Option<String>) {
     ("failed", (!reason.is_empty()).then_some(reason))
 }
 
+/// 保活报告条目：失败信号保持 `"failed"`，`skipped_*` 单独标 `"skipped"` 并带上 outcome，
+/// 其余（refreshed / adopted）为 `"ok"`。
+fn keepalive_report_entry(fresh: &Value) -> Value {
+    let (base_status, error) = keepalive_outcome(fresh);
+    let outcome = fresh.get("refresh_outcome").and_then(Value::as_str);
+    let status = if base_status == "failed" {
+        "failed"
+    } else if outcome.is_some_and(|value| value.starts_with("skipped_")) {
+        "skipped"
+    } else {
+        base_status
+    };
+    json!({
+        "email": crate::modules::account::account_display_name(fresh),
+        "status": status,
+        "error": error,
+        "outcome": outcome,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 失败分级：吊销 vs 临时故障
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshFailure {
+    /// 凭据被上游吊销/重放判定：只能重新登录。
+    Revoked,
+    /// 断网、限流、网关异常：保留账号，短冷却后可重试。
+    Temporary,
+}
+
+fn resp_code_value(resp: &Value) -> Option<i64> {
+    let raw = resp.get("code")?;
+    raw.as_i64()
+        .or_else(|| raw.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn resp_http_status(resp: &Value) -> Option<i64> {
+    let raw = resp.get("http_status")?;
+    raw.as_i64()
+        .or_else(|| raw.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn response_message(resp: &Value) -> &str {
+    resp.get("message")
+        .or_else(|| resp.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// 把刷新响应分级。网关 HTML 401 与业务 JSON 401 都必须区分开：
+/// 前者是临时故障，后者才可能意味着 refresh token 被吊销。
+fn classify_refresh_failure(resp: &Value) -> RefreshFailure {
+    let code = resp_code_value(resp);
+    let http_status = resp_http_status(resp);
+    let message = response_message(resp);
+    let lower = message.to_ascii_lowercase();
+    let html_response = resp.get("html_response").and_then(Value::as_bool) == Some(true);
+    if html_response
+        || message.contains("服务端返回 HTML 错误页")
+        || message.trim_start().starts_with('<')
+        || lower.contains("<html")
+    {
+        return RefreshFailure::Temporary;
+    }
+    if code == Some(12153) {
+        return RefreshFailure::Revoked;
+    }
+    if code == Some(-1) {
+        return RefreshFailure::Temporary;
+    }
+    if code == Some(429)
+        || http_status == Some(429)
+        || code.is_some_and(|value| (500..=599).contains(&value))
+        || http_status.is_some_and(|value| (500..=599).contains(&value))
+    {
+        return RefreshFailure::Temporary;
+    }
+    if matches!(code, Some(401) | Some(403)) || matches!(http_status, Some(401) | Some(403)) {
+        return RefreshFailure::Revoked;
+    }
+    if [
+        "invalid_grant",
+        "refresh token revoked",
+        "revoked",
+        "required client",
+        "invalid refresh token",
+        "吊销",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return RefreshFailure::Revoked;
+    }
+    // 未知业务码 / 缺失 code / 其它传输语义：按临时故障处理，不把健康账号标死。
+    RefreshFailure::Temporary
+}
+
+/// 从旧版失败文案 `刷新失败(code=<数字>): …` 精确解析业务码。
+///
+/// 只认前缀里的完整数字 token（不接受文案中间的 `code=` 子串），
+/// 格式不符一律 `None`，避免把未知文案误判成临时故障。
+fn legacy_refresh_failure_code(reason: &str) -> Option<i64> {
+    let rest = reason.strip_prefix("刷新失败(code=")?;
+    let (raw, _) = rest.split_once(')')?;
+    let raw = raw.trim();
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i64>().ok()
+}
+
+/// 旧版（≤0.1.92）把临时故障误标成 `needs_relogin=true` 的历史记录。
+///
+/// 只有明确是临时故障文案才迁移清除（让账号恢复刷新/保活）；任何吊销/失效语义、
+/// JSON 401/403、未知业务码、缺少 refresh token 一律保持原标记。
+fn is_legacy_transient_relogin(account: &Value) -> bool {
+    if account.get("needs_relogin").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let reason = account
+        .get("needs_relogin_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = reason.to_ascii_lowercase();
+    // 明确吊销 / 失效语义：永不迁移（含文案里出现 12153 或业务码 12153 的样本）。
+    if [
+        "12153",
+        "invalid_grant",
+        "revoked",
+        "invalid refresh token",
+        "required client",
+        "吊销",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    // 成功状态却缺 accessToken：旧版误标，属临时故障。
+    if reason.contains("刷新响应缺少 accessToken") {
+        return true;
+    }
+    // 网关 HTML 错误页（含 HTML 401）：临时故障，先于 code=401/403 判定。
+    if reason.contains("服务端返回 HTML 错误页") || lower.contains("<html") {
+        return true;
+    }
+    // 业务 JSON 401/403、未知码（含 400）、缺 refresh token 文案等：不迁移。
+    legacy_refresh_failure_code(reason).is_some_and(|code| {
+        code == -1 || code == 429 || (500..=599).contains(&code) || code == 10085
+    })
+}
+
+/// `access_token` 或 `refresh_token` 是 WorkBuddy 5.6+ 加密信封对象。
+fn has_envelope_credentials(account: &Value) -> bool {
+    is_envelope(account, "access_token") || is_envelope(account, "refresh_token")
+}
+
+// ---------------------------------------------------------------------------
+// live 认证文件读取与回填
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum LiveAuthState {
+    /// 文件不存在或存在官方退出标记（`.logged-out`）。
+    Missing,
+    /// 文件存在但读取/解析失败：刷新必须保守跳过，避免误用旧凭据。
+    Unreadable,
+    Present(Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LiveCredentials {
+    uid: String,
+    access_token: Value,
+    refresh_token: Option<Value>,
+    expires_at: Option<i64>,
+    refresh_expires_at: Option<i64>,
+    last_refresh_time: Option<i64>,
+}
+
+fn live_auth_state_at(path: &Path) -> LiveAuthState {
+    if is_logged_out_path(path) || !path.exists() {
+        return LiveAuthState::Missing;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(value) => LiveAuthState::Present(value),
+            Err(_) => LiveAuthState::Unreadable,
+        },
+        Err(_) => LiveAuthState::Unreadable,
+    }
+}
+
+fn read_live_credentials(root: &Value) -> Option<LiveCredentials> {
+    let uid = root
+        .get("account")
+        .and_then(|account| get_str(account, "uid"))
+        .or_else(|| get_str(root, "uid"))?;
+    let auth = root.get("auth")?;
+    let access_token =
+        secret_value(auth, "accessToken").or_else(|| secret_value(auth, "access_token"))?;
+    let refresh_token =
+        secret_value(auth, "refreshToken").or_else(|| secret_value(auth, "refresh_token"));
+    let first_ts = |keys: &[&str]| keys.iter().find_map(|key| norm_ts(auth.get(*key)));
+    Some(LiveCredentials {
+        uid,
+        access_token,
+        refresh_token,
+        expires_at: first_ts(&["expiresAt", "expires_at"]),
+        refresh_expires_at: first_ts(&["refreshExpiresAt", "refresh_expires_at"]),
+        last_refresh_time: first_ts(&["lastRefreshTime", "last_refresh_time"]),
+    })
+}
+
+/// 账号库 `expiresAt`（毫秒；容忍数字/字符串/秒级）。
+fn account_expires_at(account: &Value) -> Option<i64> {
+    norm_ts(account.get("expiresAt"))
+}
+
+/// 账号库刷新标记 = `max(refreshedAt, auth_raw.auth.lastRefreshTime)`（归一化毫秒）。
+fn store_refresh_marker(account: &Value) -> Option<i64> {
+    let raw_marker = account.get("auth_raw").and_then(|raw| {
+        raw.get("auth")
+            .and_then(|auth| auth.get("lastRefreshTime"))
+            .or_else(|| raw.get("lastRefreshTime"))
+    });
+    [norm_ts(account.get("refreshedAt")), norm_ts(raw_marker)]
+        .into_iter()
+        .flatten()
+        .filter(|timestamp| *timestamp > 0)
+        .max()
+}
+
+/// live 是否存在「严格更新」的证据（同 uid 且非空，时间/过期任一更大）。
+fn live_is_newer(account: &Value, live: &LiveCredentials) -> bool {
+    let account_uid = get_str(account, "uid").unwrap_or_default();
+    if account_uid.is_empty() || live.uid.is_empty() || account_uid != live.uid {
+        return false;
+    }
+    // 双侧证据：账号库没有刷新标记（OAuth/扫码账号）时无法证明 live 更新，
+    // 直接判否——否则 live 的正 lastRefreshTime 会恒骗过「更新」判定，
+    // 用旧凭据覆盖刚扫码的新凭据并清掉 needs_relogin。
+    let Some(store_marker) = store_refresh_marker(account) else {
+        return false;
+    };
+    let newer_refresh = live
+        .last_refresh_time
+        .is_some_and(|timestamp| timestamp > store_marker);
+    // 任一侧缺失都不算新：避免拿「没有证据」当更新覆盖账号库。
+    let newer_expires = match (live.expires_at, account_expires_at(account)) {
+        (Some(live_exp), Some(store_exp)) => live_exp > store_exp,
+        _ => false,
+    };
+    newer_refresh || newer_expires
+}
+
+/// 用 live 凭据回填账号记录：token/过期/刷新时间/auth_raw/profile_raw，
+/// 并清掉失效标记（live 已是新一代有效凭据）。
+fn apply_live_credentials(account: &mut Value, live_root: &Value, creds: &LiveCredentials) {
+    let Some(map) = account.as_object_mut() else {
+        return;
+    };
+    map.insert("access_token".to_string(), creds.access_token.clone());
+    if let Some(refresh_token) = &creds.refresh_token {
+        map.insert("refresh_token".to_string(), refresh_token.clone());
+    }
+    if let Some(expires_at) = creds.expires_at {
+        map.insert("expiresAt".to_string(), json!(expires_at));
+    }
+    if let Some(refresh_expires_at) = creds.refresh_expires_at {
+        map.insert("refreshExpiresAt".to_string(), json!(refresh_expires_at));
+    }
+    // 只认正的刷新时间：0/缺失不是有效刷新标记，不得写进 refreshedAt。
+    if let Some(last_refresh_time) = creds.last_refresh_time.filter(|timestamp| *timestamp > 0) {
+        map.insert("refreshedAt".to_string(), json!(last_refresh_time));
+    }
+    map.insert("auth_raw".to_string(), live_root.clone());
+    let mut profile = map
+        .get("profile_raw")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(live_account) = live_root.get("account").and_then(Value::as_object) {
+        // live 官方字段覆盖，账号库已有但 live 未提供的本地字段保留。
+        for (key, value) in live_account {
+            profile.insert(key.clone(), value.clone());
+        }
+    }
+    if !profile.is_empty() {
+        map.insert("profile_raw".to_string(), Value::Object(profile));
+    }
+    for key in REFRESH_FAILURE_KEYS {
+        map.remove(key);
+    }
+}
+
+/// 刷新成功但响应没有任何新过期时间时处理旧 `expiresAt`：
+/// 旧值已过期则移除，避免陈旧过期时间让 `should_skip_recent_refresh` 恒放行，
+/// 使自动刷新每轮都轮换 token；旧值未过期则原样保留。
+fn clear_expired_expires_at_without_new_expiry(account: &mut Value, now: i64) {
+    if account_expires_at(account).is_some_and(|expires_at| expires_at <= now) {
+        if let Some(map) = account.as_object_mut() {
+            map.remove("expiresAt");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 最小刷新间隔 / 保活阈值 / 跨进程轮次冷却
+// ---------------------------------------------------------------------------
+
+/// 自动刷新是否应因「最近刚刷过」而跳过。
+///
+/// 已过期（`expiresAt <= now`）必须放行刷新；否则刷新标记在 20 小时内就跳过。
+fn should_skip_recent_refresh(account: &Value, now: i64) -> bool {
+    if let Some(expires_at) = account_expires_at(account) {
+        if expires_at <= now {
+            return false;
+        }
+    }
+    let Some(marker) = store_refresh_marker(account) else {
+        return false;
+    };
+    let elapsed = now.saturating_sub(marker);
+    (0..MIN_AUTO_REFRESH_INTERVAL_MS).contains(&elapsed)
+}
+
+/// 自动刷新是否应跳过（纯策略，便于单测）：先看临时失败冷却，再看 20h 最小间隔。
+///
+/// 冷却优先于其它判断：临时失败期间即使账号已过期也绝不重试上游，
+/// 避免把一次网关抖动放大成反复请求。
+fn auto_refresh_skip_reason(account: &Value, now: i64) -> Option<&'static str> {
+    if in_temp_failure_cooldown(account, now) {
+        return Some("skipped_temp_cooldown");
+    }
+    if should_skip_recent_refresh(account, now) {
+        return Some("skipped_recent");
+    }
+    None
+}
+
+/// 保活阈值：min(用户窗口, 寿命的 25%)，但不低于 min(用户窗口, 3 天)。
+fn keepalive_threshold_ms(account: &Value, keep_days: i64) -> i64 {
+    let days = if keep_days > 0 {
+        keep_days
+    } else {
+        KEEPALIVE_DEFAULT_DAYS
+    };
+    let by_days = days * DAY_MS;
+    let by_lifetime = match (account_expires_at(account), store_refresh_marker(account)) {
+        (Some(expires_at), Some(refreshed_at)) => {
+            let lifetime = expires_at - refreshed_at;
+            (lifetime > 0).then(|| lifetime * 25 / 100)
+        }
+        _ => None,
+    };
+    let threshold = by_lifetime
+        .map(|lifetime_threshold| lifetime_threshold.min(by_days))
+        .unwrap_or(by_days);
+    threshold.max(by_days.min(KEEPALIVE_MIN_DAYS * DAY_MS))
+}
+
+fn keepalive_due(account: &Value, keep_days: i64, now: i64) -> bool {
+    let Some(expires_at) = account_expires_at(account) else {
+        return true;
+    };
+    if now >= expires_at {
+        return true;
+    }
+    expires_at - now < keepalive_threshold_ms(account, keep_days)
+}
+
+fn in_temp_failure_cooldown(account: &Value, now: i64) -> bool {
+    let Some(failed_at) = account.get("refresh_failed_at").and_then(Value::as_i64) else {
+        return false;
+    };
+    let elapsed = now.saturating_sub(failed_at);
+    (0..TEMP_FAILURE_COOLDOWN_MS).contains(&elapsed)
+}
+
+/// 跨进程轮次是否仍在冷却窗口：参照点取 >0 的较小者（finished=0 表进行中，
+/// 参考 started）；参照点在未来按 recent 处理（时钟回拨时宁可少刷一次）。
+fn cycle_is_recent(started_at: i64, finished_at: i64, now: i64, cooldown: i64) -> bool {
+    let reference = match (started_at > 0, finished_at > 0) {
+        (true, true) => started_at.min(finished_at),
+        (true, false) => started_at,
+        (false, true) => finished_at,
+        (false, false) => return false,
+    };
+    if reference > now {
+        return true;
+    }
+    now - reference < cooldown
+}
+
+fn keepalive_state_path() -> std::path::PathBuf {
+    store_dir().join("keepalive-state.json")
+}
+
+fn keepalive_state_recent_at(path: &Path, now: i64, cooldown: i64) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(cycle) = value.get("lastCycle").and_then(Value::as_object) else {
+        return false;
+    };
+    let started_at = cycle
+        .get("startedAt")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let finished_at = cycle
+        .get("finishedAt")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    cycle_is_recent(started_at, finished_at, now, cooldown)
+}
+
+fn save_keepalive_state_at(path: &Path, started_at: i64, finished_at: i64, processed: usize) {
+    let content = serde_json::to_string_pretty(&json!({
+        "version": 1,
+        "lastCycle": {
+            "startedAt": started_at,
+            "finishedAt": finished_at,
+            "processed": processed,
+        }
+    }))
+    .unwrap_or_default();
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        atomic_write(path, &content)
+    };
+    if let Err(error) = write() {
+        eprintln!("[refresh] 写入保活状态失败（{}）：{error}", path.display());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 刷新请求构造
+// ---------------------------------------------------------------------------
+
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
     let variant = crate::modules::account::variant_of(account);
@@ -114,10 +613,55 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
     headers
 }
 
-/// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），成功则落盘并返回新账号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Auto,
+    Manual,
+}
+
+/// 把 live 认证文件里同 uid 且严格更新的凭据回填到账号库。
 ///
-/// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
-pub async fn refresh_account_token(mut account: Value) -> Value {
+/// 调用方必须持有 auth 事务锁（`switch_account` 已持有；保活循环在写入前获取），
+/// 保持 `auth-state → accounts` 锁顺序。缺失/未变/失败一律静默返回 None。
+pub fn adopt_live_credentials_to_store(variant: WbVariant) -> Option<String> {
+    let LiveAuthState::Present(root) = live_auth_state_at(&auth_file_path(variant)) else {
+        return None;
+    };
+    let live = read_live_credentials(&root)?;
+    if live.uid.is_empty() {
+        return None;
+    }
+    let mut account = load_accounts()
+        .into_iter()
+        .find(|acc| get_str(acc, "uid").as_deref() == Some(live.uid.as_str()))?;
+    if !live_is_newer(&account, &live) {
+        return None;
+    }
+    apply_live_credentials(&mut account, &root, &live);
+    if let Err(error) = upsert_account(&account) {
+        eprintln!(
+            "[refresh] 回填客户端最新凭据失败（uid={}）：{error}",
+            live.uid
+        );
+        return None;
+    }
+    Some(live.uid)
+}
+
+/// 刷新单账号 token（POST /v2/plugin/auth/token/refresh），自动模式。
+///
+/// 自动路径会先做 live 回填/活跃客户端跳过/信封跳过/needs_relogin 跳过/20h 最小间隔；
+/// 手动入口请用 [`refresh_account_token_manual`]。
+pub async fn refresh_account_token(account: Value) -> Value {
+    refresh_account_token_with_mode(account, RefreshMode::Auto).await
+}
+
+/// 手动刷新：只跳过 20h 最小间隔（其余 live/信封/needs_relogin 守卫一致）。
+pub async fn refresh_account_token_manual(account: Value) -> Value {
+    refresh_account_token_with_mode(account, RefreshMode::Manual).await
+}
+
+async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) -> Value {
     // Cover the request and its persistence with the same cross-process lock as
     // switch_account's snapshot/export, including all early-return branches.
     let _guard =
@@ -127,12 +671,12 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
             Err(error) => {
                 // A local lock failure must not persist needs_relogin on a healthy account.
                 account["refresh_error"] = json!(error.to_string());
+                account["refresh_outcome"] = json!("lock_unavailable");
                 return account;
             }
         };
     // The caller may have queued an older snapshot while another refresh ran.
-    let id = crate::modules::account::get_str(&account, "id")
-        .or_else(|| crate::modules::account::get_str(&account, "uid"));
+    let id = get_str(&account, "id").or_else(|| get_str(&account, "uid"));
     if let Some(latest) = id
         .as_deref()
         .and_then(crate::modules::account::find_account)
@@ -143,68 +687,171 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         .get("access_token")
         .and_then(|value| value.as_str())
         .map(str::to_string);
-    let rt = account
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+
+    // 1. live 文件存在但读不出来：不拿账号库旧凭据冒险刷新，也不改库。
+    let variant = variant_of(&account);
+    let live_state = live_auth_state_at(&auth_file_path(variant));
+    if matches!(live_state, LiveAuthState::Unreadable) {
+        account["refresh_outcome"] = json!("skipped_live_unreadable");
+        return account;
+    }
+
+    // 2. live 与账号库同 uid：客户端可能已轮换（回填）或正在使用（跳过）。
+    if let LiveAuthState::Present(root) = &live_state {
+        if let Some(live) = read_live_credentials(root) {
+            let account_uid = get_str(&account, "uid").unwrap_or_default();
+            if !account_uid.is_empty() && account_uid == live.uid {
+                if live_is_newer(&account, &live) {
+                    apply_live_credentials(&mut account, root, &live);
+                    let result = persist_refresh_account(&mut account);
+                    account = fold_persist_outcome(account, result);
+                    account["refresh_outcome"] = json!("adopted");
+                    account["refresh_skipped"] = json!("live_owner");
+                    // 与成功刷新同一口径：Windows 下同步 CLI settings env。
+                    if cfg!(windows) {
+                        let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
+                            &account,
+                            previous_access_token.as_deref(),
+                        );
+                    }
+                    return account;
+                }
+                // 同 uid 且 live 不更新：官方客户端正在使用该账号，绝不抢着轮换。
+                account["refresh_outcome"] = json!("skipped_active_client");
+                return account;
+            }
+        }
+    }
+
+    // 3. 信封凭据：官方客户端加密托管，不能当明文 POST；清理历史「缺少 refresh
+    //    token」误标（5.6+ 信封曾被当空串标成 needs_relogin）。
+    if has_envelope_credentials(&account) {
+        let mislabeled = account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+            && account
+                .get("needs_relogin_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| reason.contains("缺少 refresh token"));
+        if mislabeled {
+            if let Some(map) = account.as_object_mut() {
+                map.remove("needs_relogin");
+                map.remove("needs_relogin_reason");
+            }
+            let result = persist_refresh_account(&mut account);
+            account = fold_persist_outcome(account, result);
+        }
+        account["refresh_outcome"] = json!("skipped_envelope");
+        return account;
+    }
+
+    // 4. 已判定需要重新登录：不再发请求，避免对已吊销账号反复重试。
+    //    旧版（≤0.1.92）把临时故障误标成 needs_relogin 的账号先一次性清标再继续。
+    if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+        if !is_legacy_transient_relogin(&account) {
+            account["refresh_outcome"] = json!("skipped_needs_relogin");
+            return account;
+        }
+        if let Some(map) = account.as_object_mut() {
+            map.remove("needs_relogin");
+            map.remove("needs_relogin_reason");
+        }
+        let result = persist_refresh_account(&mut account);
+        account = fold_persist_outcome(account, result);
+    }
+
+    // 5. 非信封但缺少/空 refresh token：保持现行标记 needs_relogin。
+    let rt = get_str(&account, "refresh_token").unwrap_or_default();
     if rt.is_empty() {
         account["needs_relogin"] = json!(true);
         account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
         let result = persist_refresh_account(&mut account);
-        return fold_persist_outcome(account, result);
+        account = fold_persist_outcome(account, result);
+        account["refresh_outcome"] = json!("missing_refresh_token");
+        return account;
+    }
+
+    // 6. 自动路径跳过判定（临时失败冷却 + 20h 最小间隔；手动刷新不受此限）。
+    if mode == RefreshMode::Auto {
+        if let Some(reason) = auto_refresh_skip_reason(&account, now_ms()) {
+            account["refresh_outcome"] = json!(reason);
+            return account;
+        }
     }
 
     let headers = refresh_headers(&account, &rt);
     // 刷新必须走账号自身档位的域名：把国际版 token 打到国内网关等于登录失效。
     let url = refresh_url(&account);
     let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let code = resp_code_value(&resp).unwrap_or(-1);
     if code != 0 && code != 200 {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!(format!(
-            "刷新失败(code={code}): {}",
-            resp.get("message")
-                .or_else(|| resp.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误")
-        ));
-        let result = persist_refresh_account(&mut account);
-        return fold_persist_outcome(account, result);
+        let now = now_ms();
+        let raw_message = response_message(&resp);
+        let message = if raw_message.is_empty() {
+            "未知错误"
+        } else {
+            raw_message
+        };
+        let reason = format!("刷新失败(code={code}): {message}");
+        match classify_refresh_failure(&resp) {
+            RefreshFailure::Revoked => {
+                account["needs_relogin"] = json!(true);
+                account["needs_relogin_reason"] = json!(reason);
+                account["session_revoked"] = json!(true);
+                account["refresh_failed_at"] = json!(now);
+                account["refresh_failed_reason"] = json!(reason);
+                let result = persist_refresh_account(&mut account);
+                account = fold_persist_outcome(account, result);
+                account["refresh_outcome"] = json!("revoked");
+            }
+            RefreshFailure::Temporary => {
+                // 临时失败绝不写 needs_relogin；只记冷却时间与原因，瞬态 refresh_error
+                // 只放在本次返回对象里（persist 前已剥离）。
+                let temp_reason = format!("刷新暂时失败(code={code}): {message}");
+                account["refresh_failed_at"] = json!(now);
+                account["refresh_failed_reason"] = json!(temp_reason);
+                let result = persist_refresh_account(&mut account);
+                account = fold_persist_outcome(account, result);
+                account["refresh_error"] = json!(temp_reason);
+                account["refresh_outcome"] = json!("temporary_failure");
+            }
+        }
+        return account;
     }
 
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
-    let new_at = data
-        .get("accessToken")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("access_token").and_then(|v| v.as_str()))
-        .map(|s| s.to_string());
+    let new_at =
+        secret_value(&data, "accessToken").or_else(|| secret_value(&data, "access_token"));
     let Some(new_at) = new_at else {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
+        // 成功状态却缺 accessToken：按临时故障处理，不标 needs_relogin。
+        let temp_reason = format!("刷新暂时失败(code={code}): 刷新响应缺少 accessToken");
+        account["refresh_failed_at"] = json!(now_ms());
+        account["refresh_failed_reason"] = json!(temp_reason);
         let result = persist_refresh_account(&mut account);
-        return fold_persist_outcome(account, result);
+        account = fold_persist_outcome(account, result);
+        account["refresh_error"] = json!(temp_reason);
+        account["refresh_outcome"] = json!("temporary_failure");
+        return account;
     };
 
-    account["access_token"] = json!(new_at);
-    if let Some(new_rt) = data
-        .get("refreshToken")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
+    account["access_token"] = new_at;
+    if let Some(new_rt) =
+        secret_value(&data, "refreshToken").or_else(|| secret_value(&data, "refresh_token"))
     {
-        account["refresh_token"] = json!(new_rt);
+        account["refresh_token"] = new_rt;
     }
     // 官方接口只返回相对 expiresIn（秒），需换算为绝对时间戳
+    let now = now_ms();
     let new_exp = norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")));
     let new_exp = match new_exp {
         Some(v) => Some(v),
         None => data
             .get("expiresIn")
             .and_then(|v| v.as_i64())
-            .map(|e| now_ms() + e * 1000),
+            .map(|e| now + e * 1000),
     };
-    if let Some(v) = new_exp {
-        account["expiresAt"] = json!(v);
+    match new_exp {
+        Some(v) => account["expiresAt"] = json!(v),
+        // 响应无任何过期时间字段：旧过期戳必须清掉，否则 20h 最小间隔失效。
+        None => clear_expired_expires_at_without_new_expiry(&mut account, now),
     }
     let fallback_rt_exp = norm_ts(
         account
@@ -229,11 +876,14 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         account["refreshExpiresAt"] = json!(v);
     }
     account["refreshedAt"] = json!(now_ms());
-    let map = account.as_object_mut().unwrap();
-    map.remove("needs_relogin");
-    map.remove("needs_relogin_reason");
+    if let Some(map) = account.as_object_mut() {
+        for key in REFRESH_FAILURE_KEYS {
+            map.remove(key);
+        }
+    }
     let result = persist_refresh_account(&mut account);
     account = fold_persist_outcome(account, result);
+    account["refresh_outcome"] = json!("refreshed");
     // Windows 不执行 apiKeyHelper；当前 CLI 账号刷新后同步 settings env。
     // 同步失败不阻断 WorkBuddy 保活；状态接口会根据 settings 与账号库是否
     // 一致显示“待同步”，避免把认证配置错误混入账号数据。
@@ -247,7 +897,17 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
 }
 
 /// 惰性刷新：expiresAt 缺失或剩余 < lazy_refresh_hours 则刷新。返回最新账号。
+///
+/// 需要重新登录、信封凭据、缺少非信封 refresh token 时原样返回（内部刷新守卫
+/// 也会再拦一次，这里提前短路避免无意义加锁）。
 pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
+    if (account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+        && !is_legacy_transient_relogin(&account))
+        || has_envelope_credentials(&account)
+        || get_str(&account, "refresh_token").is_none()
+    {
+        return account;
+    }
     let lazy_h = cfg
         .get("lazy_refresh_hours")
         .and_then(|v| v.as_i64())
@@ -257,51 +917,85 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         Some(e) => now_ms() >= e || e - now_ms() < lazy_h * 3600 * 1000,
         None => true,
     };
-    let has_rt = !account
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .is_empty();
-    if stale && has_rt {
+    if stale {
         account = refresh_account_token(account).await;
     }
     account
 }
 
-/// 保活检查：每天由后台循环调用一次，默认（keepalive_days <= 0）无条件刷新
-/// 全部带 refresh token 的账号；keepalive_days > 0 时仅刷新剩余不足该天数的账号。
+/// 保活检查：由后台循环每 15 分钟调用一次，跨进程状态文件做 10 分钟轮次冷却。
 ///
-/// 高频保活是为了避免官方服务端清理闲置的 refresh 会话——曾出现闲置数天后
-/// 刷新返回 12153 invalid_grant（Session doesn't have required client）导致
-/// 账号被迫重新登录。
+/// 每轮先回填客户端 live 最新凭据（Cn/Ai 各一次），再按账号阈值（默认 7 天、
+/// 寿命 25%、硬下限 3 天）与 30 分钟临时失败冷却决定是否刷新；`needs_relogin`
+/// 与信封账号直接跳过，避免对已吊销/不可解凭据反复请求。
 pub async fn run_keepalive_cycle() -> Value {
     let Some(_guard) = RunFlagGuard::try_acquire(&KEEPALIVE_RUNNING) else {
         return json!({"skipped": "already_running"});
     };
+    // 跨进程轮次互斥：同机另一个进程（Rust 后端 / 另一实例）正在跑本轮时直接跳过，
+    // 不等待、不阻断后续刷新；锁持有到本轮结束（Drop 自动释放）。
+    let _cycle_lock = match crate::modules::session_link::try_lock_file(
+        &store_dir().join("keepalive.lock"),
+    ) {
+        Ok(lock) => lock,
+        Err(crate::modules::session_link::LockError::Busy) => {
+            return json!({"skipped": "already_running"});
+        }
+        Err(crate::modules::session_link::LockError::Unavailable(_)) => {
+            return json!({"skipped": "lock_unavailable"});
+        }
+    };
+    let started_at = now_ms();
+    let state_path = keepalive_state_path();
+    if keepalive_state_recent_at(&state_path, started_at, KEEPALIVE_CYCLE_COOLDOWN_MS) {
+        return json!({"skipped": "recent_cycle"});
+    }
+    // 先落 in-progress（finishedAt=0）：其他进程/崩溃重启在冷却窗内不会重复跑。
+    save_keepalive_state_at(&state_path, started_at, 0, 0);
+    // 回填 live 凭据必须持有 auth 事务锁（锁顺序 auth-state → accounts）：
+    // 拿不到锁说明另一个进程正在切换/刷新，本轮直接跳过 adopt，绝不等待。
+    // guard 在本块结束时 drop，不能带进下面会自己等锁的逐账号刷新循环。
+    if let Ok(_auth_guard) = crate::modules::auth_transaction::try_auth() {
+        for variant in [WbVariant::Cn, WbVariant::Ai] {
+            let _ = adopt_live_credentials_to_store(variant);
+        }
+    }
     let cfg = load_checkin_config();
     let keep_days = cfg
         .get("keepalive_days")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let accounts = crate::modules::account::load_accounts();
+    let accounts = load_accounts();
     let total = accounts.len();
+    let now = now_ms();
     let mut results: Vec<Value> = Vec::new();
     for mut acc in accounts {
-        let exp = acc.get("expiresAt").and_then(|v| v.as_i64());
-        let stale = keep_days <= 0
-            || match exp {
-                Some(e) => now_ms() >= e || e - now_ms() < keep_days * 24 * 3600 * 1000,
-                None => true,
-            };
-        if !stale {
+        let email = crate::modules::account::account_display_name(&acc);
+        if acc.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+            if !is_legacy_transient_relogin(&acc) {
+                results.push(json!({"email": email, "status": "skipped_needs_relogin"}));
+                continue;
+            }
+            // 旧版临时故障误标：清标并落盘（即使本轮不 due 也要清掉）。
+            if let Some(map) = acc.as_object_mut() {
+                map.remove("needs_relogin");
+                map.remove("needs_relogin_reason");
+            }
+            let result = persist_refresh_account(&mut acc);
+            acc = fold_persist_outcome(acc, result);
+        }
+        if has_envelope_credentials(&acc) {
+            results.push(json!({"email": email, "status": "skipped_envelope"}));
             continue;
         }
-        if acc
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
-        {
+        if in_temp_failure_cooldown(&acc, now) {
+            results.push(json!({"email": email, "status": "cooldown"}));
+            continue;
+        }
+        if !keepalive_due(&acc, keep_days, now) {
+            continue;
+        }
+        if get_str(&acc, "refresh_token").is_none() {
             acc["needs_relogin"] = json!(true);
             acc["needs_relogin_reason"] = json!("缺少 refresh token，无法保活，需重新登录");
             let result = persist_refresh_account(&mut acc);
@@ -318,19 +1012,723 @@ pub async fn run_keepalive_cycle() -> Value {
             continue;
         }
         let fresh = refresh_account_token(acc).await;
-        let (status, error) = keepalive_outcome(&fresh);
-        results.push(json!({
-            "email": crate::modules::account::account_display_name(&fresh),
-            "status": status,
-            "error": error,
-        }));
+        results.push(keepalive_report_entry(&fresh));
     }
+    save_keepalive_state_at(&state_path, started_at, now_ms(), results.len());
     json!({"checked": total, "refreshed": results})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    // -----------------------------------------------------------------------
+    // 失败分级
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classify_revoked_and_temporary_failures() {
+        // 12153（invalid_grant）无论文案都是吊销。
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": 12153, "message": "invalid_grant"})),
+            RefreshFailure::Revoked
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 12153,
+                "message": "Session doesn't have required client",
+                "http_status": 401
+            })),
+            RefreshFailure::Revoked
+        );
+        // 业务 JSON 401：吊销。
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 401,
+                "message": "Unauthorized",
+                "http_status": 401
+            })),
+            RefreshFailure::Revoked
+        );
+        // 缺失业务 code 但 HTTP 401：同样吊销（不因缺 code 当临时故障）。
+        assert_eq!(
+            classify_refresh_failure(&json!({"message": "Unauthorized", "http_status": 401})),
+            RefreshFailure::Revoked
+        );
+        // 网关 HTML 401：临时故障（html_response 标记与文案两种来源）。
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 401,
+                "message": "服务端返回 HTML 错误页：401 Authorization Required",
+                "http_status": 401,
+                "html_response": true
+            })),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 401,
+                "message": "服务端返回 HTML 错误页：401 Authorization Required",
+                "http_status": 401
+            })),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 401,
+                "message": "<html><body>401</body></html>"
+            })),
+            RefreshFailure::Temporary
+        );
+        // 传输错误 / 限流 / 5xx：临时故障。
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": -1, "message": "connection reset"})),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": 429, "message": "rate limited"})),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({"http_status": 429, "code": 0, "message": ""})),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": 503, "message": "upstream down"})),
+            RefreshFailure::Temporary
+        );
+        // 未知业务码：临时故障，不把健康账号标死。
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": 10085, "message": "gateway fingerprint"})),
+            RefreshFailure::Temporary
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({"code": 400, "message": "unknown"})),
+            RefreshFailure::Temporary
+        );
+        // 文案里的吊销语义（HTTP 400 也是吊销）。
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 400,
+                "message": "invalid_grant: refresh token revoked"
+            })),
+            RefreshFailure::Revoked
+        );
+        assert_eq!(
+            classify_refresh_failure(&json!({
+                "code": 400,
+                "message": "更新失败：凭据已被吊销"
+            })),
+            RefreshFailure::Revoked
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 最小刷新间隔
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn should_skip_recent_refresh_matrix() {
+        let now = 1_700_000_000_000_i64;
+        // 20h 内且未过期 → 跳过。
+        assert!(should_skip_recent_refresh(
+            &json!({"expiresAt": now + 3_600_000, "refreshedAt": now - 3_600_000}),
+            now
+        ));
+        // 已过期必须尝试刷新（哪怕刚刷过）。
+        assert!(!should_skip_recent_refresh(
+            &json!({"expiresAt": now - 1, "refreshedAt": now - 1_000}),
+            now
+        ));
+        assert!(!should_skip_recent_refresh(
+            &json!({"expiresAt": now, "refreshedAt": now - 1_000}),
+            now
+        ));
+        // 超过 20h 不跳过。
+        assert!(!should_skip_recent_refresh(
+            &json!({
+                "expiresAt": now + 30 * 86_400_000_i64,
+                "refreshedAt": now - 21 * 3_600_000_i64
+            }),
+            now
+        ));
+        // 恰好 20h 不在 [0, 20h) 内 → 不跳过。
+        assert!(!should_skip_recent_refresh(
+            &json!({
+                "expiresAt": now + 30 * 86_400_000_i64,
+                "refreshedAt": now - MIN_AUTO_REFRESH_INTERVAL_MS
+            }),
+            now
+        ));
+        // 无 expiresAt 但刚刷过 → 跳过。
+        assert!(should_skip_recent_refresh(
+            &json!({"refreshedAt": now - 3_600_000}),
+            now
+        ));
+        // auth_raw.auth.lastRefreshTime 同样作为刷新标记。
+        assert!(should_skip_recent_refresh(
+            &json!({
+                "expiresAt": now + 3_600_000,
+                "auth_raw": {"auth": {"lastRefreshTime": now - 1_000}}
+            }),
+            now
+        ));
+        // 都没有 → 不跳过。
+        assert!(!should_skip_recent_refresh(&json!({}), now));
+        assert!(!should_skip_recent_refresh(
+            &json!({"expiresAt": now + 3_600_000}),
+            now
+        ));
+        // 刷新标记在未来（时钟回拨）：距离为负，不算近期。
+        assert!(!should_skip_recent_refresh(
+            &json!({"refreshedAt": now + 3_600_000}),
+            now
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // live 读取 / 新鲜度 / 回填
+    // -----------------------------------------------------------------------
+
+    fn live_root(
+        uid: &str,
+        access_token: Value,
+        refresh_token: Value,
+        expires_at: Value,
+        refresh_expires_at: Value,
+        last_refresh_time: Value,
+    ) -> Value {
+        json!({
+            "account": {"uid": uid, "nickname": "Live Nick", "phoneNumber": "13800000000"},
+            "auth": {
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": expires_at,
+                "refreshExpiresAt": refresh_expires_at,
+                "lastRefreshTime": last_refresh_time,
+            }
+        })
+    }
+
+    #[test]
+    fn live_is_newer_accepts_newer_plain_and_envelope_credentials() {
+        let base = 1_700_000_000_000_i64;
+        let store = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "STORE-AT",
+            "refresh_token": "STORE-RT",
+            "expiresAt": base + 3_600_000,
+            "refreshedAt": base,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): revoked",
+            "session_revoked": true,
+            "refresh_failed_at": base - 1_000,
+            "refresh_failed_reason": "旧失败",
+            "profile_raw": {"localOnly": "keep", "nickname": "Old Nick"},
+        });
+
+        // 同 uid 更新明文 → true，apply 回填并清除失效标记。
+        let root = live_root(
+            "uid-1",
+            json!("LIVE-AT"),
+            json!("LIVE-RT"),
+            json!(base + 7_200_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base + 7_200_000),
+        );
+        let creds = read_live_credentials(&root).expect("live credentials");
+        assert_eq!(creds.uid, "uid-1");
+        assert_eq!(creds.access_token, json!("LIVE-AT"));
+        assert_eq!(creds.refresh_token, Some(json!("LIVE-RT")));
+        assert!(live_is_newer(&store, &creds));
+
+        let mut adopted = store.clone();
+        apply_live_credentials(&mut adopted, &root, &creds);
+        assert_eq!(adopted["access_token"], "LIVE-AT");
+        assert_eq!(adopted["refresh_token"], "LIVE-RT");
+        assert_eq!(adopted["expiresAt"], base + 7_200_000);
+        assert_eq!(adopted["refreshExpiresAt"], base + 30 * 86_400_000_i64);
+        assert_eq!(adopted["refreshedAt"], base + 7_200_000);
+        assert_eq!(adopted["auth_raw"], root);
+        assert_eq!(adopted["profile_raw"]["nickname"], "Live Nick");
+        assert_eq!(adopted["profile_raw"]["localOnly"], "keep");
+        for key in REFRESH_FAILURE_KEYS {
+            assert!(adopted.get(key).is_none(), "回填后必须清除 {key}");
+        }
+
+        // 同 uid 更新信封 → true，信封原样写回（不降级成字符串）。
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "enc-at"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
+        let envelope_root = live_root(
+            "uid-1",
+            envelope_at.clone(),
+            envelope_rt.clone(),
+            json!(base + 8_000_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base + 8_000_000),
+        );
+        let envelope_creds = read_live_credentials(&envelope_root).unwrap();
+        assert!(live_is_newer(&store, &envelope_creds));
+        let mut envelope_adopted = store.clone();
+        apply_live_credentials(&mut envelope_adopted, &envelope_root, &envelope_creds);
+        assert_eq!(envelope_adopted["access_token"], envelope_at);
+        assert_eq!(envelope_adopted["refresh_token"], envelope_rt);
+        assert!(has_envelope_credentials(&envelope_adopted));
+
+        // 不同 uid / 相等 / 旧 → false。
+        let other_uid = live_root(
+            "uid-2",
+            json!("OTHER-AT"),
+            json!("OTHER-RT"),
+            json!(base + 9_000_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base + 9_000_000),
+        );
+        assert!(!live_is_newer(
+            &store,
+            &read_live_credentials(&other_uid).unwrap()
+        ));
+
+        let equal_root = live_root(
+            "uid-1",
+            json!("EQUAL-AT"),
+            json!("EQUAL-RT"),
+            json!(base + 3_600_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base),
+        );
+        assert!(!live_is_newer(
+            &store,
+            &read_live_credentials(&equal_root).unwrap()
+        ));
+
+        let older_root = live_root(
+            "uid-1",
+            json!("OLDER-AT"),
+            json!("OLDER-RT"),
+            json!(base + 60_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base - 7_200_000),
+        );
+        assert!(!live_is_newer(
+            &store,
+            &read_live_credentials(&older_root).unwrap()
+        ));
+    }
+
+    #[test]
+    fn live_timestamps_normalize_seconds_and_require_evidence() {
+        let base_secs = 1_700_000_000_i64;
+        let base_ms = base_secs * 1000;
+        // 秒级数字与数字字符串都归一到毫秒。
+        let root = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {
+                "access_token": "LIVE-AT",
+                "refresh_token": "LIVE-RT",
+                "expiresAt": base_secs + 7_200,
+                "refreshExpiresAt": (base_secs + 86_400).to_string(),
+                "lastRefreshTime": base_secs,
+            }
+        });
+        let creds = read_live_credentials(&root).unwrap();
+        assert_eq!(creds.expires_at, Some(base_ms + 7_200_000));
+        assert_eq!(creds.refresh_expires_at, Some(base_ms + 86_400_000));
+        assert_eq!(creds.last_refresh_time, Some(base_ms));
+        let store = json!({
+            "uid": "uid-1",
+            "refresh_token": "STORE-RT",
+            "expiresAt": base_ms - 1_000,
+            "refreshedAt": base_ms - 1,
+        });
+        assert!(live_is_newer(&store, &creds), "秒级 live 更新必须被识别");
+
+        // 无 lastRefreshTime 且 expiresAt 相等/缺失 → 不算新。
+        let no_evidence = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {"accessToken": "LIVE-AT", "refreshToken": "LIVE-RT"},
+        });
+        let no_evidence_creds = read_live_credentials(&no_evidence).unwrap();
+        assert_eq!(no_evidence_creds.last_refresh_time, None);
+        assert_eq!(no_evidence_creds.expires_at, None);
+        assert!(!live_is_newer(&store, &no_evidence_creds));
+
+        // root.uid 回退 + refresh token 缺失（读取层允许 None）。
+        let fallback_root = json!({
+            "uid": "uid-root",
+            "auth": {"access_token": "AT", "expiresAt": base_ms + 1_000},
+        });
+        let fallback = read_live_credentials(&fallback_root).unwrap();
+        assert_eq!(fallback.uid, "uid-root");
+        assert_eq!(fallback.refresh_token, None);
+
+        // 账号库刷新标记取 max(refreshedAt, auth_raw.auth.lastRefreshTime)。
+        let store_with_raw = json!({
+            "uid": "uid-1",
+            "refreshedAt": base_ms,
+            "auth_raw": {"auth": {"lastRefreshTime": base_ms + 5_000}},
+        });
+        assert_eq!(store_refresh_marker(&store_with_raw), Some(base_ms + 5_000));
+        let older_live = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {
+                "accessToken": "AT",
+                "expiresAt": base_ms,
+                "lastRefreshTime": base_ms + 4_000,
+            }
+        });
+        assert!(!live_is_newer(
+            &store_with_raw,
+            &read_live_credentials(&older_live).unwrap()
+        ));
+    }
+
+    #[test]
+    fn has_envelope_credentials_only_matches_encrypted_objects() {
+        let envelope = json!({"$wbEncrypted": 1, "envelope": "enc"});
+        assert!(has_envelope_credentials(
+            &json!({"access_token": envelope})
+        ));
+        assert!(has_envelope_credentials(&json!({
+            "access_token": "plain",
+            "refresh_token": {"$wbEncrypted": true, "envelope": "r"}
+        })));
+        assert!(!has_envelope_credentials(
+            &json!({"access_token": "plain", "refresh_token": "plain-rt"})
+        ));
+        // 普通对象（没有 $wbEncrypted）不是信封。
+        assert!(!has_envelope_credentials(
+            &json!({"access_token": {"value": "not-envelope"}})
+        ));
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wb-switch-refresh-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn live_auth_state_distinguishes_missing_unreadable_present_and_logged_out() {
+        let dir = TempDir::new("live-state");
+        let path = dir.0.join("workbuddy-desktop.info");
+        assert_eq!(live_auth_state_at(&path), LiveAuthState::Missing);
+
+        std::fs::write(&path, "{not-json").unwrap();
+        assert_eq!(live_auth_state_at(&path), LiveAuthState::Unreadable);
+
+        std::fs::write(
+            &path,
+            r#"{"account":{"uid":"u-1"},"auth":{"accessToken":"AT"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            live_auth_state_at(&path),
+            LiveAuthState::Present(_)
+        ));
+
+        // 退出标记存在：等同 live 不存在（不把残留内容当登录态）。
+        let marker = format!("{}.logged-out", path.display());
+        std::fs::write(&marker, "logged-out").unwrap();
+        assert_eq!(live_auth_state_at(&path), LiveAuthState::Missing);
+    }
+
+    // -----------------------------------------------------------------------
+    // 保活阈值与轮次冷却
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn keepalive_threshold_and_due_matrix() {
+        let base = 1_700_000_000_000_i64;
+        let day = DAY_MS;
+        // keep_days=0 视为 7 天；寿命 28 天 → 阈值 7 天。
+        let lifetime_28d = json!({
+            "refreshedAt": base,
+            "expiresAt": base + 28 * day,
+        });
+        assert_eq!(keepalive_threshold_ms(&lifetime_28d, 0), 7 * day);
+        assert_eq!(keepalive_threshold_ms(&lifetime_28d, 7), 7 * day);
+        // 寿命 1 天 → 25% = 6h，被硬下限 3 天提起。
+        let lifetime_1d = json!({
+            "refreshedAt": base,
+            "expiresAt": base + day,
+        });
+        assert_eq!(keepalive_threshold_ms(&lifetime_1d, 0), 3 * day);
+        // 用户窗口更小（1 天）时按用户窗口，不被 3 天硬下限放大。
+        assert_eq!(keepalive_threshold_ms(&lifetime_28d, 1), day);
+        // 寿命 100 天：25% = 25 天，被用户窗口 7 天截断。
+        let lifetime_100d = json!({
+            "refreshedAt": base,
+            "expiresAt": base + 100 * day,
+        });
+        assert_eq!(keepalive_threshold_ms(&lifetime_100d, 0), 7 * day);
+        // 缺少刷新时间/过期时间 → 退回用户窗口（默认 7 天）。
+        assert_eq!(keepalive_threshold_ms(&json!({}), 0), 7 * day);
+        assert_eq!(
+            keepalive_threshold_ms(&json!({"expiresAt": base + 28 * day}), 0),
+            7 * day
+        );
+
+        // 剩余 5 天 due；剩余 10 天不 due（默认阈值 7 天）。
+        assert!(keepalive_due(&lifetime_28d, 0, base + 23 * day));
+        assert!(!keepalive_due(&lifetime_28d, 0, base + 18 * day));
+        // 已过期 / 无 expiresAt → due。
+        assert!(keepalive_due(&lifetime_28d, 0, base + 29 * day));
+        assert!(keepalive_due(&json!({"refreshedAt": base}), 0, base));
+        // 寿命 1 天（阈值 3 天）：刚刷完就进入窗口 → due。
+        assert!(keepalive_due(&lifetime_1d, 0, base));
+    }
+
+    #[test]
+    fn temp_failure_cooldown_window() {
+        let now = 1_700_000_000_000_i64;
+        assert!(in_temp_failure_cooldown(
+            &json!({"refresh_failed_at": now - 60_000}),
+            now
+        ));
+        assert!(!in_temp_failure_cooldown(
+            &json!({"refresh_failed_at": now - TEMP_FAILURE_COOLDOWN_MS}),
+            now
+        ));
+        assert!(!in_temp_failure_cooldown(
+            &json!({"refresh_failed_at": now - 31 * 60_000}),
+            now
+        ));
+        assert!(!in_temp_failure_cooldown(&json!({}), now));
+        assert!(!in_temp_failure_cooldown(
+            &json!({"refresh_failed_at": now + 60_000}),
+            now
+        ));
+    }
+
+    #[test]
+    fn auto_refresh_skip_reason_prefers_temp_cooldown_then_recent() {
+        let now = 1_700_000_000_000_i64;
+        // 临时失败冷却优先于「最近刚刷过」：两者同时命中时按冷却跳过。
+        assert_eq!(
+            auto_refresh_skip_reason(
+                &json!({
+                    "expiresAt": now + 3_600_000,
+                    "refreshedAt": now - 60_000,
+                    "refresh_failed_at": now - 60_000,
+                }),
+                now
+            ),
+            Some("skipped_temp_cooldown")
+        );
+        // 已过期账号仍在临时失败冷却内也必须跳过（冷却优先于过期放行）。
+        assert_eq!(
+            auto_refresh_skip_reason(
+                &json!({
+                    "expiresAt": now - 1,
+                    "refreshedAt": now - 60_000,
+                    "refresh_failed_at": now - 60_000,
+                }),
+                now
+            ),
+            Some("skipped_temp_cooldown")
+        );
+        // 只有「最近刚刷过」→ skipped_recent。
+        assert_eq!(
+            auto_refresh_skip_reason(
+                &json!({"expiresAt": now + 3_600_000, "refreshedAt": now - 60_000}),
+                now
+            ),
+            Some("skipped_recent")
+        );
+        // 冷却已过期且最近没刷过 → 放行。
+        assert_eq!(
+            auto_refresh_skip_reason(
+                &json!({
+                    "expiresAt": now + 30 * DAY_MS,
+                    "refreshedAt": now - 21 * 3_600_000_i64,
+                }),
+                now
+            ),
+            None
+        );
+        // 冷却已过期且账号已过期 → 放行（必须尝试刷新）。
+        assert_eq!(
+            auto_refresh_skip_reason(
+                &json!({
+                    "expiresAt": now - 1,
+                    "refreshedAt": now - 60_000,
+                    "refresh_failed_at": now - TEMP_FAILURE_COOLDOWN_MS,
+                }),
+                now
+            ),
+            None
+        );
+        // 无任何标记 → 放行。
+        assert_eq!(auto_refresh_skip_reason(&json!({}), now), None);
+    }
+
+    #[test]
+    fn cycle_is_recent_uses_positive_min_and_treats_future_as_recent() {
+        let now = 1_700_000_000_000_i64;
+        let cooldown = KEEPALIVE_CYCLE_COOLDOWN_MS;
+        // 窗口内。
+        assert!(cycle_is_recent(
+            now - 5 * 60_000,
+            now - 4 * 60_000,
+            now,
+            cooldown
+        ));
+        // 窗口外。
+        assert!(!cycle_is_recent(
+            now - 15 * 60_000,
+            now - 14 * 60_000,
+            now,
+            cooldown
+        ));
+        // 进行中（finishedAt=0）参考 startedAt。
+        assert!(cycle_is_recent(now - 5 * 60_000, 0, now, cooldown));
+        assert!(!cycle_is_recent(now - 15 * 60_000, 0, now, cooldown));
+        // 只有 finishedAt。
+        assert!(cycle_is_recent(0, now - 60_000, now, cooldown));
+        assert!(!cycle_is_recent(0, 0, now, cooldown));
+        // 参照点在未来 → recent（时钟回拨宁可不重复跑）。
+        assert!(cycle_is_recent(now + 60_000, 0, now, cooldown));
+        assert!(cycle_is_recent(0, now + 60_000, now, cooldown));
+        // 取 >0 的较小者：started 更早决定窗口。
+        assert!(cycle_is_recent(
+            now - 60_000,
+            now + 60_000,
+            now,
+            cooldown
+        ));
+        assert_eq!(cooldown, 10 * 60_000);
+    }
+
+    #[test]
+    fn keepalive_state_file_degrades_on_missing_or_corrupt() {
+        let dir = TempDir::new("state-corrupt");
+        let path = dir.0.join("keepalive-state.json");
+        assert!(!keepalive_state_recent_at(
+            &path,
+            1_700_000_000_000,
+            KEEPALIVE_CYCLE_COOLDOWN_MS
+        ));
+        std::fs::write(&path, "not-json").unwrap();
+        assert!(!keepalive_state_recent_at(
+            &path,
+            1_700_000_000_000,
+            KEEPALIVE_CYCLE_COOLDOWN_MS
+        ));
+        std::fs::write(&path, r#"{"version":1,"lastCycle":{"startedAt":1}}"#).unwrap();
+        assert!(!keepalive_state_recent_at(
+            &path,
+            1_700_000_000_000,
+            KEEPALIVE_CYCLE_COOLDOWN_MS
+        ));
+
+        let now = 1_700_000_000_000_i64;
+        save_keepalive_state_at(&path, now - 60_000, now - 30_000, 2);
+        assert!(keepalive_state_recent_at(
+            &path,
+            now,
+            KEEPALIVE_CYCLE_COOLDOWN_MS
+        ));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert_eq!(saved["lastCycle"]["processed"], 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // 保活报告映射 / 瞬态字段剥离
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn keepalive_report_maps_outcomes_to_status() {
+        let skipped = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "refresh_outcome": "skipped_recent",
+        }));
+        assert_eq!(skipped["status"], "skipped");
+        assert_eq!(skipped["outcome"], "skipped_recent");
+        assert!(skipped["error"].is_null());
+
+        let temp_cooldown = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "refresh_outcome": "skipped_temp_cooldown",
+        }));
+        assert_eq!(temp_cooldown["status"], "skipped");
+        assert_eq!(temp_cooldown["outcome"], "skipped_temp_cooldown");
+        assert!(temp_cooldown["error"].is_null());
+
+        let refreshed = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "access_token": "t",
+            "refresh_outcome": "refreshed",
+        }));
+        assert_eq!(refreshed["status"], "ok");
+        assert_eq!(refreshed["outcome"], "refreshed");
+
+        let adopted = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "access_token": "t",
+            "refresh_outcome": "adopted",
+        }));
+        assert_eq!(adopted["status"], "ok");
+
+        let temporary = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "refresh_outcome": "temporary_failure",
+            "refresh_error": "刷新暂时失败(code=503): 网关错误",
+        }));
+        assert_eq!(temporary["status"], "failed");
+        assert_eq!(
+            temporary["error"],
+            "刷新暂时失败(code=503): 网关错误"
+        );
+
+        let revoked = keepalive_report_entry(&json!({
+            "email": "a@b.c",
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): invalid_grant",
+            "refresh_outcome": "revoked",
+        }));
+        assert_eq!(revoked["status"], "failed");
+        assert_eq!(revoked["error"], "刷新失败(code=12153): invalid_grant");
+    }
+
+    #[test]
+    fn transient_refresh_fields_are_stripped_before_persist() {
+        let mut account = json!({
+            "id": "a-1",
+            "access_token": "AT",
+            "refresh_error": "瞬态错误",
+            "refresh_outcome": "temporary_failure",
+            "refresh_skipped": "live_owner",
+            "persist_error": "上次写盘失败",
+            "needs_relogin": true,
+        });
+        strip_transient_refresh_fields(&mut account);
+        for key in TRANSIENT_REFRESH_KEYS {
+            assert!(account.get(key).is_none(), "瞬态字段不得落盘: {key}");
+        }
+        assert_eq!(account["access_token"], "AT");
+        assert_eq!(account["needs_relogin"], true, "持久标记必须保留");
+    }
+
+    // -----------------------------------------------------------------------
+    // 原有：刷新 URL / 请求头 / 写盘失败治理
+    // -----------------------------------------------------------------------
 
     #[test]
     fn refresh_url_follows_account_variant() {
@@ -388,10 +1786,6 @@ mod tests {
             assert!(!headers.contains_key("platform"));
         }
     }
-
-    // -----------------------------------------------------------------------
-    // T7 写盘失败治理（纯策略接缝：注入 io::Result，绝不触碰真实账号库）
-    // -----------------------------------------------------------------------
 
     /// 模拟磁盘满 / 只读目录等写盘失败。
     fn disk_full() -> std::io::Error {
@@ -486,5 +1880,163 @@ mod tests {
     fn persist_outcome_handles_non_object_values() {
         let value = json!("not an object");
         assert_eq!(fold_persist_outcome(value.clone(), Err(disk_full())), value);
+    }
+
+    // -----------------------------------------------------------------------
+    // 修复回归：live 判定双侧证据 / 旧版误标迁移 / 旧过期戳清理
+    // -----------------------------------------------------------------------
+
+    /// 账号库无刷新标记（OAuth/扫码账号）时 live 永远不算更新，不得反向覆盖新凭据。
+    #[test]
+    fn live_is_newer_requires_store_marker_evidence() {
+        let base = 1_700_000_000_000_i64;
+        let live = live_root(
+            "uid-1",
+            json!("LIVE-AT"),
+            json!("LIVE-RT"),
+            json!(base + 7_200_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base + 7_200_000),
+        );
+        let creds = read_live_credentials(&live).unwrap();
+
+        // 扫码刚写入的新凭据：无 refreshedAt、无 auth_raw。
+        let scanned = json!({
+            "id": "acc-scan",
+            "uid": "uid-1",
+            "access_token": "FRESH-SCAN-AT",
+            "refresh_token": "FRESH-SCAN-RT",
+            "expiresAt": base + 3_600_000,
+        });
+        assert!(
+            !live_is_newer(&scanned, &creds),
+            "无刷新基线不得判 live 更新"
+        );
+
+        // 旧凭据已过期但同样无标记：仍不得用 live 覆盖。
+        let expired_no_marker = json!({
+            "uid": "uid-1",
+            "access_token": "OLD-AT",
+            "expiresAt": base - 1,
+        });
+        assert!(!live_is_newer(&expired_no_marker, &creds));
+
+        // 有 refreshedAt 基线后才按时间比较。
+        let with_marker = json!({
+            "uid": "uid-1",
+            "refresh_token": "STORE-RT",
+            "refreshedAt": base - 1,
+        });
+        assert!(live_is_newer(&with_marker, &creds));
+    }
+
+    /// 旧版（≤0.1.92）临时故障误标识别矩阵：只迁移明确临时语义。
+    #[test]
+    fn legacy_transient_relogin_matrix() {
+        let relogin = |reason: &str| json!({"needs_relogin": true, "needs_relogin_reason": reason});
+        // 临时故障误标 → 迁移。
+        for reason in [
+            "刷新失败(code=-1): connection reset",
+            "刷新失败(code=429): rate limited",
+            "刷新失败(code=503): upstream down",
+            "刷新失败(code=10085): 请求不合法",
+            "刷新失败(code=401): 服务端返回 HTML 错误页：401 Authorization Required",
+            "刷新失败(code=401): <html><body>401</body></html>",
+            "刷新失败(code=0): 刷新响应缺少 accessToken",
+            "刷新响应缺少 accessToken",
+        ] {
+            assert!(
+                is_legacy_transient_relogin(&relogin(reason)),
+                "应识别为旧版临时误标: {reason}"
+            );
+        }
+        // 明确吊销 / 失效 / JSON 401 / 未知码 / 缺 refresh token → 不迁移。
+        for reason in [
+            // 本机真实形态。
+            "刷新失败(code=12153): 12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)",
+            "刷新失败(code=400): invalid_grant",
+            "刷新失败(code=400): refresh token revoked",
+            "刷新失败(code=12153): Session doesn't have required client",
+            "刷新失败(code=12153): invalid refresh token",
+            "刷新失败(code=400): 凭据已被吊销",
+            "刷新失败(code=401): unauthorized",
+            "刷新失败(code=403): forbidden",
+            "刷新失败(code=400): unknown",
+            "刷新失败(code=10085): invalid_grant",
+            "缺少 refresh token，无法刷新，需重新登录",
+        ] {
+            assert!(
+                !is_legacy_transient_relogin(&relogin(reason)),
+                "不得迁移: {reason}"
+            );
+        }
+        // 无标记 / 标记非 true / 缺 reason → 不迁移。
+        assert!(!is_legacy_transient_relogin(&json!({})));
+        assert!(!is_legacy_transient_relogin(
+            &json!({"needs_relogin": false, "needs_relogin_reason": "刷新失败(code=-1): x"})
+        ));
+        assert!(!is_legacy_transient_relogin(&json!({
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=-1): connection reset".to_string() + " invalid_grant"
+        })));
+        // 精确解析前缀：文案中间出现 code=503 不算。
+        assert!(!is_legacy_transient_relogin(&relogin(
+            "刷新失败(code=400): upstream said code=503"
+        )));
+        assert!(!is_legacy_transient_relogin(&relogin(
+            "刷新失败(code=abc): x"
+        )));
+    }
+
+    /// live 的 lastRefreshTime=0 不是有效刷新标记，不得写入 refreshedAt。
+    #[test]
+    fn apply_live_credentials_skips_non_positive_last_refresh_time() {
+        let root = json!({
+            "account": {"uid": "uid-1"},
+            "auth": {
+                "accessToken": "LIVE-AT",
+                "refreshToken": "LIVE-RT",
+                "expiresAt": 1_700_000_000_000_i64,
+                "lastRefreshTime": 0,
+            }
+        });
+        let creds = read_live_credentials(&root).unwrap();
+        assert_eq!(creds.last_refresh_time, Some(0));
+
+        let mut account = json!({"id": "acc-1", "uid": "uid-1", "access_token": "OLD"});
+        apply_live_credentials(&mut account, &root, &creds);
+        assert_eq!(account["access_token"], "LIVE-AT");
+        assert!(
+            account.get("refreshedAt").is_none(),
+            "0 不得写进 refreshedAt: {account}"
+        );
+
+        let mut with_marker = json!({"id": "acc-1", "uid": "uid-1", "refreshedAt": 123});
+        apply_live_credentials(&mut with_marker, &root, &creds);
+        assert_eq!(
+            with_marker["refreshedAt"], 123,
+            "既有 refreshedAt 不得被 0 覆盖"
+        );
+    }
+
+    /// 刷新成功响应无新过期时间：只在旧 expiresAt 已过期时移除。
+    #[test]
+    fn clear_expired_expires_at_only_when_old_value_is_stale() {
+        let now = 1_700_000_000_000_i64;
+        let mut stale = json!({"expiresAt": now - 1, "refreshedAt": now});
+        clear_expired_expires_at_without_new_expiry(&mut stale, now);
+        assert!(stale.get("expiresAt").is_none(), "过期旧值必须移除");
+
+        let mut equal = json!({"expiresAt": now});
+        clear_expired_expires_at_without_new_expiry(&mut equal, now);
+        assert!(equal.get("expiresAt").is_none(), "恰到期视同过期");
+
+        let mut live = json!({"expiresAt": now + 1});
+        clear_expired_expires_at_without_new_expiry(&mut live, now);
+        assert_eq!(live["expiresAt"], now + 1, "未过期旧值原样保留");
+
+        let mut missing = json!({"id": "a"});
+        clear_expired_expires_at_without_new_expiry(&mut missing, now);
+        assert!(missing.get("expiresAt").is_none());
     }
 }

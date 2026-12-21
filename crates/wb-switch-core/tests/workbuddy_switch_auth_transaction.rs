@@ -19,6 +19,15 @@ fn fixture(generation: &str) -> Value {
         "refreshExpiresAt":4102531200000_i64})
 }
 
+fn account_fixture(id: &str, uid: &str, generation: &str) -> Value {
+    json!({"id": id, "uid": uid, "variant":"cn",
+        "nickname": format!("fake {id}"),
+        "access_token": format!("FAKE-AT-{generation}"),
+        "refresh_token": format!("FAKE-RT-{generation}"),
+        "expiresAt": 4102444800000_i64,
+        "refreshExpiresAt": 4102531200000_i64})
+}
+
 fn child(root: &Path, mode: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
@@ -288,6 +297,210 @@ fn worker() {
             assert_eq!(account::load_accounts(), before);
             assert!(!auth_path.exists());
         }
+        "adopt-live-before-switch" => {
+            let live_refreshed_at = config::now_ms() - 1_000;
+            let mut acc_a = account_fixture("acc-a", "uid-a", "a-old");
+            acc_a["refreshedAt"] = json!(live_refreshed_at - 3_600_000);
+            let acc_b = account_fixture("acc-b", "uid-b", "b-old");
+            account::save_accounts(&[acc_a, acc_b]).unwrap();
+
+            // 模拟官方客户端给 A 轮换了新一代 token 并写回 live 认证文件。
+            let mut live_a = account_fixture("acc-a", "uid-a", "a-live-new");
+            live_a["refreshedAt"] = json!(live_refreshed_at);
+            auth_file::write_account_to_auth_file(&live_a, WbVariant::Cn).unwrap();
+            let written_live = auth_file::read_auth_file(WbVariant::Cn).unwrap();
+            assert_eq!(written_live["auth"]["accessToken"], "FAKE-AT-a-live-new");
+
+            // 切到 B：写 live 前必须先把 A 的 live 新凭据回填账号库。
+            let result = switch::switch_account(
+                None,
+                "acc-b",
+                false,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                false,
+                memory::PersonaMode::Safe,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["adoptedLiveUid"], "uid-a");
+            let exported = auth_file::read_auth_file(WbVariant::Cn).unwrap();
+            assert_eq!(exported["account"]["uid"], "uid-b");
+            assert_eq!(exported["auth"]["accessToken"], "FAKE-AT-b-old");
+            assert_eq!(exported["auth"]["refreshToken"], "FAKE-RT-b-old");
+
+            let stored_a = account::find_account("acc-a").unwrap();
+            assert_eq!(stored_a["access_token"], "FAKE-AT-a-live-new");
+            assert_eq!(stored_a["refresh_token"], "FAKE-RT-a-live-new");
+            assert_eq!(stored_a["refreshedAt"], live_refreshed_at);
+            assert_eq!(
+                stored_a["auth_raw"]["auth"]["accessToken"],
+                "FAKE-AT-a-live-new"
+            );
+
+            // 切回 A：写入 live 的必须是回填后的新 token（不是账号库里的旧代）。
+            switch::switch_account(
+                None,
+                "acc-a",
+                false,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                false,
+                memory::PersonaMode::Safe,
+                None,
+                None,
+            )
+            .unwrap();
+            let exported = auth_file::read_auth_file(WbVariant::Cn).unwrap();
+            assert_eq!(exported["account"]["uid"], "uid-a");
+            assert_eq!(exported["auth"]["accessToken"], "FAKE-AT-a-live-new");
+            assert_eq!(exported["auth"]["refreshToken"], "FAKE-RT-a-live-new");
+        }
+        "keepalive-adopts-live" => {
+            let live_refreshed_at = config::now_ms() - 1_000;
+            let mut acc_a = account_fixture("acc-a", "uid-a", "a-old");
+            acc_a["refreshedAt"] = json!(live_refreshed_at - 3_600_000);
+            account::save_accounts(&[acc_a]).unwrap();
+            let mut live_a = account_fixture("acc-a", "uid-a", "a-live-new");
+            live_a["refreshedAt"] = json!(live_refreshed_at);
+            auth_file::write_account_to_auth_file(&live_a, WbVariant::Cn).unwrap();
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let first = runtime.block_on(refresh::run_keepalive_cycle());
+            assert_eq!(first["checked"], 1);
+            assert_eq!(
+                first["refreshed"].as_array().unwrap().len(),
+                0,
+                "远期过期账号不应触发刷新请求"
+            );
+            let stored_a = account::find_account("acc-a").unwrap();
+            assert_eq!(stored_a["access_token"], "FAKE-AT-a-live-new");
+            assert_eq!(stored_a["refresh_token"], "FAKE-RT-a-live-new");
+            assert_eq!(stored_a["refreshedAt"], live_refreshed_at);
+
+            // 第二轮落在 10 分钟跨进程冷却内：直接 skipped，不再跑账号。
+            let second = runtime.block_on(refresh::run_keepalive_cycle());
+            assert_eq!(second["skipped"], "recent_cycle");
+        }
+        "envelope-mislabel" => {
+            let envelope = json!({"$wbEncrypted": 1, "envelope": "FAKE-ENC"});
+            let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "FAKE-ENC-RT"});
+            let acc = json!({
+                "id": "env-1",
+                "uid": "uid-env",
+                "variant": "cn",
+                "nickname": "信封账号",
+                "access_token": envelope,
+                "refresh_token": envelope_rt,
+                "needs_relogin": true,
+                "needs_relogin_reason": "缺少 refresh token，无法刷新，需重新登录",
+            });
+            account::save_accounts(&[acc]).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result =
+                runtime.block_on(refresh::refresh_account_token(account::load_accounts()[0].clone()));
+            assert_eq!(result["refresh_outcome"], "skipped_envelope");
+            assert!(
+                result.get("needs_relogin").is_none(),
+                "历史误标应被清除: {result}"
+            );
+            assert!(result.get("needs_relogin_reason").is_none());
+            assert!(
+                result.get("refresh_error").is_none(),
+                "信封账号不发请求，不应有刷新错误"
+            );
+            let stored = account::load_accounts();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].get("needs_relogin").is_none(), "误标清除必须落盘");
+            assert!(stored[0].get("needs_relogin_reason").is_none());
+            assert!(
+                stored[0].get("refresh_outcome").is_none(),
+                "瞬态字段不得落盘"
+            );
+            assert_eq!(
+                stored[0]["access_token"],
+                json!({"$wbEncrypted": 1, "envelope": "FAKE-ENC"})
+            );
+        }
+        "legacy-relogin-migration" => {
+            let far = config::now_ms() + 30 * 86_400_000_i64;
+            let legacy_transient = json!({
+                "id": "acc-a",
+                "uid": "uid-a",
+                "variant": "cn",
+                "nickname": "legacy transient",
+                "access_token": "FAKE-AT-a",
+                "refresh_token": "FAKE-RT-a",
+                "expiresAt": far,
+                "needs_relogin": true,
+                "needs_relogin_reason": "刷新失败(code=-1): connection reset",
+            });
+            let revoked = json!({
+                "id": "acc-b",
+                "uid": "uid-b",
+                "variant": "cn",
+                "nickname": "legacy revoked",
+                "access_token": "FAKE-AT-b",
+                "refresh_token": "FAKE-RT-b",
+                "expiresAt": far,
+                "needs_relogin": true,
+                "needs_relogin_reason": "刷新失败(code=12153): 12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)",
+            });
+            account::save_accounts(&[legacy_transient, revoked]).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let report = runtime.block_on(refresh::run_keepalive_cycle());
+            assert_eq!(report["checked"], 2);
+            let entries = report["refreshed"].as_array().unwrap();
+            assert_eq!(
+                entries.len(),
+                1,
+                "远处过期且未 due 的账号不应进报告: {report}"
+            );
+            assert_eq!(entries[0]["status"], "skipped_needs_relogin");
+            assert!(
+                entries.iter().all(|entry| entry["status"] != "failed"),
+                "不得出现失败条目（且未联网刷新）: {report}"
+            );
+
+            let stored_a = account::find_account("acc-a").unwrap();
+            assert!(
+                stored_a.get("needs_relogin").is_none(),
+                "旧版临时误标必须清除: {stored_a}"
+            );
+            assert!(stored_a.get("needs_relogin_reason").is_none());
+            assert!(
+                stored_a.get("refresh_outcome").is_none(),
+                "瞬态字段不得落盘"
+            );
+
+            let stored_b = account::find_account("acc-b").unwrap();
+            assert_eq!(
+                stored_b["needs_relogin"], true,
+                "12153 吊销标记必须保留: {stored_b}"
+            );
+            assert!(stored_b["needs_relogin_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("12153")));
+        }
         _ => panic!("Unknown mode"),
     }
 }
@@ -330,4 +543,24 @@ fn concurrent_overwrite_switch_is_blocked_before_any_memory_write() {
 #[test]
 fn local_lock_failure_does_not_mark_a_healthy_account_for_relogin() {
     run("lock-unavailable");
+}
+
+#[test]
+fn switch_backfills_live_credentials_before_writing_auth() {
+    run("adopt-live-before-switch");
+}
+
+#[test]
+fn keepalive_cycle_adopts_live_and_honors_cross_process_cooldown() {
+    run("keepalive-adopts-live");
+}
+
+#[test]
+fn envelope_credentials_skip_refresh_and_clear_legacy_mislabel() {
+    run("envelope-mislabel");
+}
+
+#[test]
+fn keepalive_migrates_legacy_transient_relogin_and_keeps_revoked() {
+    run("legacy-relogin-migration");
 }

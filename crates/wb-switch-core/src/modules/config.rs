@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::modules::variant::WbVariant;
 
@@ -40,6 +40,9 @@ pub fn with_travel_cache_lock<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub const ROTATE_LOG_MAX_RECORDS: usize = 200;
+
+/// 账号保活 tick 间隔（15 分钟）。宿主循环与状态冷却共用这一口径。
+pub const KEEPALIVE_SCAN_INTERVAL: Duration = Duration::from_secs(900);
 
 /// 官网套餐页桌面 Chrome UA（plans-usage 捕获）。
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
@@ -1144,15 +1147,40 @@ async fn send_json(
             if status.is_success() {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             } else {
-                serde_json::from_str(&text).unwrap_or_else(|_| {
-                    json!({
-                        "code": status.as_u16(),
-                        "message": normalize_error_body(&text),
-                    })
-                })
+                error_response_from_body(status.as_u16(), &text)
             }
         }
         Err(e) => json!({"code": -1, "message": e.to_string()}),
+    }
+}
+
+/// 非 2xx 响应统一成可分级对象。
+///
+/// - JSON 对象错误体：保留原字段并补 `http_status`（业务 code 如 12153 不能丢）；
+/// - 非 JSON 错误体（典型是网关整页 HTML）：构造 `code/message/http_status`；
+/// - HTML 响应额外标 `html_response=true`：`normalize_error_body` 会把 HTML 折成
+///   中文短句，分类若只看 `code` 会把网关 401 误判成业务吊销。
+fn error_response_from_body(status: u16, text: &str) -> Value {
+    let is_html = text.trim_start().starts_with('<');
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(mut map)) => {
+            map.insert("http_status".to_string(), json!(status));
+            if is_html {
+                map.insert("html_response".to_string(), json!(true));
+            }
+            Value::Object(map)
+        }
+        _ => {
+            let mut response = json!({
+                "code": status,
+                "message": normalize_error_body(text),
+                "http_status": status,
+            });
+            if is_html {
+                response["html_response"] = json!(true);
+            }
+            response
+        }
     }
 }
 
@@ -1269,6 +1297,37 @@ mod tests {
         assert_eq!(normalize_error_body(plain), plain);
         let long = "x".repeat(600);
         assert_eq!(normalize_error_body(&long).chars().count(), 500);
+    }
+
+    #[test]
+    fn error_response_from_body_keeps_json_fields_and_marks_html() {
+        // JSON 业务错误：原字段全保留，只追加 http_status（供失败分级读取）。
+        let json_err = error_response_from_body(
+            401,
+            r#"{"code":12153,"message":"invalid_grant: refresh token revoked"}"#,
+        );
+        assert_eq!(json_err["code"], 12153);
+        assert_eq!(json_err["message"], "invalid_grant: refresh token revoked");
+        assert_eq!(json_err["http_status"], 401);
+        assert!(json_err.get("html_response").is_none());
+
+        // 网关 HTML 401：code 归一成 401 且标 html_response，分类才能识别为临时故障。
+        let html = "<html><head><title>401 Authorization Required</title></head></html>";
+        let html_err = error_response_from_body(401, html);
+        assert_eq!(html_err["code"], 401);
+        assert_eq!(html_err["http_status"], 401);
+        assert_eq!(html_err["html_response"], true);
+        assert_eq!(
+            html_err["message"],
+            "服务端返回 HTML 错误页：401 Authorization Required"
+        );
+
+        // 非 JSON 纯文本（如 502 网关日志）：同样可分级。
+        let plain_err = error_response_from_body(502, "upstream unavailable");
+        assert_eq!(plain_err["code"], 502);
+        assert_eq!(plain_err["message"], "upstream unavailable");
+        assert_eq!(plain_err["http_status"], 502);
+        assert!(plain_err.get("html_response").is_none());
     }
 
     fn local_timestamp_ms(year: i32, month: u32, day: u32, hour: u32) -> i64 {

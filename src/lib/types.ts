@@ -30,6 +30,10 @@ export interface AccountMeta {
   createdAt: number | null;
   needsRelogin: boolean;
   needsReloginReason: string | null;
+  /** 手动刷新瞬态结果（不落盘）：refreshed / adopted / skipped_* 等。 */
+  refreshOutcome?: string | null;
+  /** 刷新瞬态错误（不落盘）；吊销时仍以 needsReloginReason 为准。 */
+  refreshError?: string | null;
   /** 账号所属档位；缺省（旧后端/历史账号）按国内版处理。 */
   variant?: WbVariant;
   /**

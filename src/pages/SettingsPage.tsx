@@ -777,7 +777,7 @@ function AutoCheckinCard() {
                     className={PANEL_ROW}
                     id="ac-keep"
                     spec={CHECKIN_NUMBER_FIELDS.keepalive_days}
-                    description="天；0 表示每天无条件刷新"
+                    description="天；0 表示默认 7 天（按凭据寿命 25%、至少 3 天兜底）"
                     value={numDraft.keepalive_days ?? String(cfg.keepalive_days)}
                     onChange={(text) => onNumberChange("keepalive_days", text)}
                     onCommit={(raw) => onNumberCommit("keepalive_days", raw)}

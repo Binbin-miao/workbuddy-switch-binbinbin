@@ -271,6 +271,9 @@ pub fn account_meta(acc: &Value) -> Value {
         "createdAt": display_value(acc, "createdAt"),
         "needsRelogin": acc.get("needs_relogin").and_then(|v| v.as_bool()) == Some(true),
         "needsReloginReason": display_value(acc, "needs_relogin_reason"),
+        // 刷新瞬态结果只存在于本次返回对象；落库前已剥离，列表读取时为 null。
+        "refreshOutcome": display_value(acc, "refresh_outcome"),
+        "refreshError": display_value(acc, "refresh_error"),
         // 企业版标记（issue #167）：读取时判定，供前端展示「企业版」徽标，历史数据零迁移。
         "isEnterprise": is_enterprise_account(acc),
         // 档位随元数据下发，供宿主按档位过滤列表（缺省国内版，历史数据零迁移）。
@@ -397,6 +400,50 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
             accounts[first_index] = preserved.clone();
             return preserved;
         }
+        // 以凭据是否真的变化（新 token）判定「新凭据」：同一份凭据重复采集
+        // 不得洗掉已落库的失效标记（否则被吊销的同一 token 会被永久当新凭据）。
+        let credentials_changed = secret_value(&collected, "access_token")
+            != secret_value(existing, "access_token")
+            || secret_value(&collected, "refresh_token") != secret_value(existing, "refresh_token");
+        if let Some(obj) = collected.as_object_mut() {
+            if credentials_changed {
+                // 新采集/扫码登录代表拿到了一份新凭据：清掉旧的失效标记，
+                // 否则重新登录后的账号仍会被历史 needs_relogin 挡住保活。
+                for key in [
+                    "needs_relogin",
+                    "needs_relogin_reason",
+                    "session_revoked",
+                    "refresh_failed_at",
+                    "refresh_failed_reason",
+                ] {
+                    obj.remove(key);
+                }
+            } else {
+                // 凭据未变：保留已有记录的失效状态，不让重复导入把它抹掉。
+                for key in [
+                    "needs_relogin",
+                    "needs_relogin_reason",
+                    "session_revoked",
+                    "refresh_failed_at",
+                    "refresh_failed_reason",
+                ] {
+                    if let Some(value) = existing.get(key) {
+                        obj.insert(key.to_string(), value.clone());
+                    }
+                }
+                // 凭据未变也不是新登录：保留原有刷新基线，不丢 20h 间隔与阈值证据。
+                if obj.get("refreshedAt").is_none() {
+                    if let Some(value) = existing.get("refreshedAt").filter(|value| !value.is_null())
+                    {
+                        obj.insert("refreshedAt".to_string(), value.clone());
+                    }
+                }
+            }
+        }
+        if credentials_changed && collected.get("refreshedAt").is_none() {
+            // 新凭据入库补刷新基线，供 live 更新判定与 20h 最小间隔使用。
+            collected["refreshedAt"] = json!(now_ms());
+        }
         // 展示字段兜底：新采集为信封时保留已有记录的明文展示值。
         for key in ["nickname", "email", "enterpriseName"] {
             if is_envelope(&collected, key) {
@@ -438,6 +485,10 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         // 追加分支同样保证入库记录带 id（账号库不允许无 id 记录）。
         if get_str(&collected, "id").is_none() {
             collected["id"] = Value::String(uuid::Uuid::new_v4().to_string());
+        }
+        if collected.get("refreshedAt").is_none() {
+            // 新账号补刷新基线，避免首次采集后无标记被旧 live 凭据反向覆盖。
+            collected["refreshedAt"] = json!(now_ms());
         }
         accounts.push(collected.clone());
     }
@@ -693,6 +744,177 @@ mod tests {
         assert_eq!(meta["needsReloginReason"], "刷新失败");
         assert!(meta.get("access_token").is_none(), "不得泄露 token");
         assert!(meta.get("refresh_token").is_none(), "不得泄露 token");
+    }
+
+    #[test]
+    fn account_meta_exposes_refresh_outcome_and_error() {
+        let meta = account_meta(&json!({
+            "id": "a1",
+            "refresh_outcome": "refreshed",
+            "refresh_error": "刷新暂时失败(code=503): 网关错误",
+        }));
+        assert_eq!(meta["refreshOutcome"], "refreshed");
+        assert_eq!(meta["refreshError"], "刷新暂时失败(code=503): 网关错误");
+        // 落库账号没有瞬态字段时前端拿到 null，而不是缺失键。
+        let plain = account_meta(&json!({"id": "a2"}));
+        assert!(plain["refreshOutcome"].is_null());
+        assert!(plain["refreshError"].is_null());
+        // 非标量（对象）不直接透传进前端，避免 React 渲染崩溃。
+        let malformed = account_meta(&json!({"id": "a3", "refresh_error": {"x": 1}}));
+        assert!(malformed["refreshError"].is_null());
+    }
+
+    #[test]
+    fn collected_reimport_clears_stale_refresh_failure_markers() {
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "old-token",
+            "refresh_token": "old-rt",
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): revoked",
+            "session_revoked": true,
+            "refresh_failed_at": 123,
+            "refresh_failed_reason": "刷新失败(code=12153): revoked",
+        })];
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "new-token",
+                "refresh_token": "new-rt",
+                "needs_relogin": true,
+                "needs_relogin_reason": "历史脏数据",
+                "session_revoked": true,
+                "refresh_failed_at": 456,
+                "refresh_failed_reason": "历史脏数据",
+            }),
+        );
+
+        assert_eq!(accounts.len(), 1);
+        for key in [
+            "needs_relogin",
+            "needs_relogin_reason",
+            "session_revoked",
+            "refresh_failed_at",
+            "refresh_failed_reason",
+        ] {
+            assert!(
+                saved.get(key).is_none(),
+                "新凭据导入后旧失效标记必须清除: {key}"
+            );
+            assert!(accounts[0].get(key).is_none(), "落库记录同样不得保留 {key}");
+        }
+        assert_eq!(saved["access_token"], "new-token");
+        assert_eq!(saved["refresh_token"], "new-rt");
+    }
+
+    #[test]
+    fn collected_reimport_with_same_credentials_keeps_failure_markers() {
+        let failure_reason = "刷新失败(code=12153): revoked";
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "same-token",
+            "refresh_token": "same-rt",
+            "refreshedAt": 111,
+            "needs_relogin": true,
+            "needs_relogin_reason": failure_reason,
+            "session_revoked": true,
+            "refresh_failed_at": 123,
+            "refresh_failed_reason": failure_reason,
+        })];
+
+        // 同一份（已吊销）凭据重复采集，且采集结果不含失效字段：
+        // 必须保留原记录上的失效标记与刷新基线，不得当「新凭据」洗掉。
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "same-token",
+                "refresh_token": "same-rt",
+            }),
+        );
+        assert_eq!(saved["needs_relogin"], true);
+        assert_eq!(saved["needs_relogin_reason"], failure_reason);
+        assert_eq!(saved["session_revoked"], true);
+        assert_eq!(saved["refresh_failed_at"], 123);
+        assert_eq!(saved["refresh_failed_reason"], failure_reason);
+        assert_eq!(
+            saved["refreshedAt"], 111,
+            "凭据未变不得写新 refreshedAt，但必须保留原基线: {saved}"
+        );
+        assert_eq!(accounts[0]["needs_relogin"], true);
+
+        // 只换 refresh_token 也属凭据变化：清 5 个失效键并写新 refreshedAt。
+        let before = now_ms();
+        let rotated = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "same-token",
+                "refresh_token": "rotated-rt",
+            }),
+        );
+        for key in [
+            "needs_relogin",
+            "needs_relogin_reason",
+            "session_revoked",
+            "refresh_failed_at",
+            "refresh_failed_reason",
+        ] {
+            assert!(
+                rotated.get(key).is_none(),
+                "新凭据必须清掉旧失效标记: {key}"
+            );
+            assert!(accounts[0].get(key).is_none(), "落库记录同样清掉 {key}");
+        }
+        assert_eq!(rotated["refresh_token"], "rotated-rt");
+        assert!(
+            rotated["refreshedAt"]
+                .as_i64()
+                .is_some_and(|ts| ts >= before),
+            "新凭据入库必须补 refreshedAt 基线: {rotated}"
+        );
+    }
+
+    #[test]
+    fn new_collected_account_gets_refreshed_at_baseline() {
+        let mut accounts: Vec<Value> = vec![];
+        let before = now_ms();
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({"uid": "uid-new", "access_token": "t-new", "refresh_token": "r-new"}),
+        );
+        assert!(
+            saved["refreshedAt"].as_i64().is_some_and(|ts| ts >= before),
+            "新账号入库必须带 refreshedAt 基线: {saved}"
+        );
+        assert_eq!(accounts[0]["refreshedAt"], saved["refreshedAt"]);
+    }
+
+    #[test]
+    fn envelope_protection_branch_still_skips_marker_clearing() {
+        // 信封保护短路分支语义不变：原样返回已有记录（不清标记，也不替换 token）。
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "plain-token",
+            "refresh_token": "plain-rt",
+            "expiresAt": crate::modules::config::now_ms() + 86_400_000_i64,
+            "needs_relogin": true,
+            "needs_relogin_reason": "将被信封保护分支原样保留",
+        })];
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": {"$wbEncrypted": 1, "envelope": "a"},
+            }),
+        );
+        assert_eq!(saved["access_token"], "plain-token");
+        assert_eq!(saved["needs_relogin"], true);
+        assert_eq!(saved["needs_relogin_reason"], "将被信封保护分支原样保留");
     }
 
     #[test]

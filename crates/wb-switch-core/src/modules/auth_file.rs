@@ -42,12 +42,20 @@ pub fn read_auth_file(variant: WbVariant) -> Option<Value> {
 }
 
 /// 读取指定路径的认证文件（单测注入临时登录态文件用）。
+///
+/// 退出标记优先：WorkBuddy 先写 `<auth>.logged-out` 再移走认证文件，标记存在时
+/// 即使认证文件内容仍在也视为未登录（与官方客户端语义一致）。
 pub fn read_auth_file_at(path: &Path) -> Option<Value> {
-    if !path.exists() {
+    if is_logged_out_path(path) || !path.exists() {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// 官方退出标记是否存在（`auth_file.rs` 与 `refresh.rs` 共用同一判定，避免各写一份后缀拼接）。
+pub(crate) fn is_logged_out_path(auth_path: &Path) -> bool {
+    logout_marker_path(auth_path).exists()
 }
 
 /// 首屏账号快照缓存文件名（WorkBuddy 5.13.2 起，位于数据根 `storage/skeleton/` 下）。
@@ -653,6 +661,42 @@ mod tests {
         let written = read_auth_file_at(&path).unwrap();
         assert_eq!(written["auth"]["accessToken"], "test-access-token");
         assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
+    }
+
+    /// 退出标记优先：标记存在时即使认证文件内容合法也读不到登录态。
+    #[test]
+    fn logout_marker_takes_priority_over_auth_file_contents() {
+        for variant in [WbVariant::Cn, WbVariant::Ai] {
+            let dir = TempAuthDir::new();
+            let path = dir.auth_path(variant);
+            let marker = dir.marker_path(variant);
+            write_account_to_auth_file_at(
+                &json!({"uid": "u-1", "access_token": "AT-1"}),
+                &path,
+            )
+            .unwrap();
+            assert!(read_auth_file_at(&path).is_some());
+            assert!(!is_logged_out_path(&path));
+
+            std::fs::write(&marker, "logged-out").unwrap();
+
+            assert!(is_logged_out_path(&path));
+            assert!(
+                read_auth_file_at(&path).is_none(),
+                "退出标记存在时必须视为未登录（{variant:?}）"
+            );
+            assert_eq!(
+                crate::modules::session::current_user_uid_at(&path),
+                None,
+                "当前用户 uid 同样必须受退出标记约束（{variant:?}）"
+            );
+
+            std::fs::remove_file(&marker).unwrap();
+            assert_eq!(
+                crate::modules::session::current_user_uid_at(&path),
+                Some("u-1".to_string())
+            );
+        }
     }
 
     #[test]

@@ -683,8 +683,21 @@ export default function AccountsPage() {
     try {
       const res = await api.refreshAccountToken(a.id);
       const label = displayName(a);
+      const outcome = res.refreshOutcome ?? "";
       if (res.needsRelogin) {
         toast.error("Token 刷新失败", { description: `${label}：需重新登录${res.needsReloginReason ? `（${res.needsReloginReason}）` : ""}` });
+      } else if (res.refreshError) {
+        toast.error("Token 刷新失败", { description: `${label}：${res.refreshError}` });
+      } else if (outcome === "adopted") {
+        toast.success("已同步客户端最新凭据", { description: label });
+      } else if (outcome === "skipped_recent") {
+        toast.info("Token 仍有效，无需刷新", { description: label });
+      } else if (outcome === "skipped_active_client") {
+        toast.info("当前账号正由 WorkBuddy 使用，已跳过刷新", { description: label });
+      } else if (outcome === "skipped_envelope") {
+        toast.info("凭据由官方客户端加密托管，已跳过刷新", { description: label });
+      } else if (outcome.startsWith("skipped_")) {
+        toast.info("已跳过刷新", { description: label });
       } else {
         toast.success("Token 已刷新", { description: label });
       }

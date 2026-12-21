@@ -463,6 +463,12 @@ pub fn switch_account(
         progress("正在同步专家团…");
         experts_report = Some(experts::merge_and_distribute(&account_pairs()));
     }
+    // 写认证前先回填 live 最新凭据：WorkBuddy 运行期间可能已轮换 token，
+    // 拿账号库旧 refresh token 直接写回 live 会被上游判重放并吊销整个 token family。
+    // 此处仍持 auth_guard，内部 upsert_account 维持 auth-state → accounts 锁顺序。
+    let adopted_live_uid = crate::modules::refresh::adopt_live_credentials_to_store(variant);
+    // 重新取一次目标账号：若切换目标恰是当前 live 账号，同一次切换也要用刚回填的新凭据。
+    let acc = account::find_account(account_id).unwrap_or(acc);
     progress("正在写入认证文件…");
     auth_file::write_account_to_auth_file(&acc, variant)?;
     // 启动客户端可能要几十秒，且新客户端可能立刻发起刷新，锁必须在这里放掉。
@@ -481,6 +487,9 @@ pub fn switch_account(
         "variant": variant.as_str(),
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
     });
+    if let Some(uid) = adopted_live_uid {
+        result["adoptedLiveUid"] = json!(uid);
+    }
     if let Some(c) = copy_report {
         result["sessionCopy"] = c;
     }
