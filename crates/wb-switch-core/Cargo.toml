@@ -14,7 +14,8 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "system-proxy", "stream"] }
 # 更新包验签与 tauri-plugin-updater 同一套算法（minisign），版本对齐插件依赖，不引入新树。
 minisign-verify = "0.2"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+# process：设备令牌经 WorkBuddy 自带 Electron（ELECTRON_RUN_AS_NODE=1）取 Turing SDK。
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "process"] }
 uuid = { version = "1", features = ["v4"] }
 dirs = "5"
 chrono = "0.4"

@@ -24,6 +24,7 @@ use crate::modules::config::{
     atomic_write, http_request, load_checkin_config, norm_ts, now_ms, store_dir, RunFlagGuard,
 };
 use crate::modules::variant::WbVariant;
+use crate::modules::{device_token, official};
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -682,16 +683,84 @@ fn refresh_url(account: &Value) -> String {
     )
 }
 
-/// 构造刷新请求头：鉴权头 + 刷新会话头。
+/// 构造刷新请求头：鉴权头 + 官方桌面端身份头（纯函数，便于单测固定口径）。
 ///
-/// `X-Auth-Refresh-Source: plugin` 必须保留：两个档位的官方客户端刷新时都发送该头，
-/// 缺失时网关会把这次刷新判定成另一个 client 来源，国际版实测返回
-/// `invalid_grant: Invalid refresh token`（code 12153）。抽成纯函数是为了让单测
-/// 能把这个头固定住，避免将来被顺手删掉。
-fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, String> {
+/// 上游在刷新链路上同样按 UA / Origin / 刷新来源头判渠道：此前只带
+/// `Authorization + X-Refresh-Token + X-Auth-Refresh-Source: plugin`，UA 还是共享
+/// 客户端的 Chrome，刷新虽能成功，但会话随后会被风控连同 refresh token 一起吊销
+/// （`auth.session.revoked` → 首条消息 401 → `12153 invalid_grant`）。
+///
+/// 头族口径对齐官方桌面端 5.13.x：
+/// - 三段式 UA（`official::desktop_user_agent`）、`Origin` / `Referer`、
+///   `X-Requested-With: XMLHttpRequest`、`X-CodeBuddy-Request: 1`；
+/// - `X-Auth-Refresh-Source`：Cn=`workbuddy`，Ai=`plugin`（缺了会被判成别的 client）；
+/// - `Accept-Language`：Cn=`zh-CN`，Ai=`en-US`；`X-Domain` 账号未带时按档位补齐；
+/// - OTel trace 头族（`traceparent` / `b3` / `X-B3-*` / `X-Trace-ID`）；
+/// - Cn 的 Turing 设备令牌 `X-Device-Token`，取不到时降级为
+///   `X-Device-Token-Error: TURING_UNAVAILABLE`（官方超时降级同形）；Ai 不带。
+///
+/// 账号没有 `access_token` 字符串时移除 `Authorization`，避免发空的 `Bearer`。
+fn refresh_headers(
+    account: &Value,
+    refresh_token: &str,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
     let mut headers = build_auth_headers(account);
+    if get_str(account, "access_token").is_none() {
+        headers.remove("Authorization");
+    }
+    let variant = variant_of(account);
+    let endpoint = variant.api_endpoint();
     headers.insert("X-Refresh-Token".to_string(), refresh_token.to_string());
-    headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
+    headers.insert(
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
+    );
+    headers.insert(
+        "User-Agent".to_string(),
+        official::desktop_user_agent(variant),
+    );
+    headers.insert("Origin".to_string(), endpoint.to_string());
+    headers.insert("Referer".to_string(), format!("{endpoint}/"));
+    headers.insert("X-Requested-With".to_string(), "XMLHttpRequest".to_string());
+    headers.insert(
+        "X-Auth-Refresh-Source".to_string(),
+        if variant == WbVariant::Cn {
+            "workbuddy"
+        } else {
+            "plugin"
+        }
+        .to_string(),
+    );
+    headers.insert("X-CodeBuddy-Request".to_string(), "1".to_string());
+    headers.insert(
+        "Accept-Language".to_string(),
+        if variant == WbVariant::Cn {
+            "zh-CN"
+        } else {
+            "en-US"
+        }
+        .to_string(),
+    );
+    headers
+        .entry("X-Domain".to_string())
+        .or_insert_with(|| official::api_domain(variant).to_string());
+    if variant == WbVariant::Cn {
+        match device_token.map(str::trim).filter(|token| !token.is_empty()) {
+            Some(token) => {
+                headers.insert("X-Device-Token".to_string(), token.to_string());
+            }
+            None => {
+                headers.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    for (key, value) in official::trace_headers() {
+        headers.insert(key, value);
+    }
     headers
 }
 
@@ -875,7 +944,14 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
         }
     }
 
-    let headers = refresh_headers(&account, &rt);
+    // 官方刷新前会先取 Turing 设备令牌并挂到 `X-Device-Token`；取不到时官方也会
+    // 降级继续刷新（`X-Device-Token-Error`），所以失败不阻断。
+    let device_token = if variant == WbVariant::Cn {
+        device_token::current().await
+    } else {
+        None
+    };
+    let headers = refresh_headers(&account, &rt, device_token.as_deref());
     // 刷新必须走账号自身档位的域名：把国际版 token 打到国内网关等于登录失效。
     let url = refresh_url(&account);
     let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
@@ -1895,11 +1971,11 @@ mod tests {
         );
     }
 
-    /// AC11：刷新请求头必须带 `X-Auth-Refresh-Source: plugin`，两个档位都覆盖。
+    /// 刷新请求头必须带 `X-Auth-Refresh-Source`：国内版 `workbuddy`，国际版 `plugin`。
     ///
-    /// 断言为 `Some("plugin")`：头被删掉时为 `None`，用例立即失败，不会被写成恒真。
+    /// 断言精确到 `Some("workbuddy")` / `Some("plugin")`：头被删掉时为 `None`，用例立即失败。
     #[test]
-    fn refresh_headers_always_declare_plugin_refresh_source() {
+    fn refresh_headers_always_declare_refresh_source_per_variant() {
         let cases = [
             // 国内版：旧账号（无档位字段）与显式档位各一例。
             json!({"uid": "u-cn", "access_token": "at", "refresh_token": "rt"}),
@@ -1908,11 +1984,13 @@ mod tests {
             json!({"uid": "u-ai", "access_token": "at", "variant": "ai"}),
         ];
         for account in cases {
-            let headers = refresh_headers(&account, "rt-value");
+            let is_ai = account.get("variant").and_then(Value::as_str) == Some("ai");
+            let expected = if is_ai { "plugin" } else { "workbuddy" };
+            let headers = refresh_headers(&account, "rt-value", None);
             assert_eq!(
                 headers.get("X-Auth-Refresh-Source").map(String::as_str),
-                Some("plugin"),
-                "刷新请求头缺少 X-Auth-Refresh-Source: plugin（{account}）"
+                Some(expected),
+                "刷新请求头 X-Auth-Refresh-Source 应为 {expected}（{account}）"
             );
             // 刷新会话头不能被这次改动挤掉。
             assert_eq!(
@@ -1922,6 +2000,140 @@ mod tests {
             // 刷新不带 platform 查询参数/头：官方刷新同样不带（research §2 已推翻旧假设）。
             assert!(!headers.contains_key("platform"));
         }
+    }
+
+    /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
+    #[test]
+    fn refresh_headers_carry_official_desktop_identity() {
+        let cn = json!({
+            "uid": "u-cn",
+            "variant": "cn",
+            "access_token": "at",
+            "refresh_token": "rt",
+            "domain": "www.codebuddy.cn",
+        });
+        let headers = refresh_headers(&cn, "rt-value", Some("v3:refresh-token"));
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some(official::desktop_user_agent(WbVariant::Cn).as_str())
+        );
+        assert_eq!(
+            headers.get("Origin").map(String::as_str),
+            Some("https://www.codebuddy.cn")
+        );
+        assert_eq!(
+            headers.get("Referer").map(String::as_str),
+            Some("https://www.codebuddy.cn/")
+        );
+        assert_eq!(
+            headers.get("X-Requested-With").map(String::as_str),
+            Some("XMLHttpRequest")
+        );
+        assert_eq!(
+            headers.get("X-CodeBuddy-Request").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get("Accept").map(String::as_str),
+            Some("application/json, text/plain, */*")
+        );
+        assert_eq!(
+            headers.get("X-Auth-Refresh-Source").map(String::as_str),
+            Some("workbuddy")
+        );
+        assert_eq!(
+            headers.get("Accept-Language").map(String::as_str),
+            Some("zh-CN")
+        );
+        assert_eq!(
+            headers.get("X-Domain").map(String::as_str),
+            Some("www.codebuddy.cn")
+        );
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer at")
+        );
+        assert_eq!(
+            headers.get("X-Device-Token").map(String::as_str),
+            Some("v3:refresh-token")
+        );
+        assert!(!headers.contains_key("X-Device-Token-Error"));
+        for key in [
+            "traceparent",
+            "b3",
+            "X-B3-TraceId",
+            "X-B3-SpanId",
+            "X-B3-Sampled",
+            "X-Trace-ID",
+        ] {
+            assert!(
+                headers.get(key).is_some_and(|value| !value.is_empty()),
+                "刷新链路缺少 trace 头 {key}"
+            );
+        }
+
+        // 取不到设备令牌 → 降级头（官方超时同形）。
+        for token in [None, Some(""), Some("   ")] {
+            let degraded = refresh_headers(&cn, "rt-value", token);
+            assert!(!degraded.contains_key("X-Device-Token"));
+            assert_eq!(
+                degraded.get("X-Device-Token-Error").map(String::as_str),
+                Some("TURING_UNAVAILABLE")
+            );
+        }
+
+        // 账号无 access_token 字符串：不得发空的 `Bearer`。
+        let no_access = json!({"uid": "u-cn", "variant": "cn", "refresh_token": "rt"});
+        assert!(
+            !refresh_headers(&no_access, "rt-value", Some("v3:t")).contains_key("Authorization"),
+            "无 access_token 时不得留下空的 Authorization 头"
+        );
+
+        // 已有 X-Domain 不被档位默认域名覆盖。
+        let explicit_domain = refresh_headers(
+            &json!({
+                "uid": "u-cn",
+                "variant": "cn",
+                "access_token": "at",
+                "domain": "www.workbuddy.cn",
+            }),
+            "rt-value",
+            None,
+        );
+        assert_eq!(
+            explicit_domain.get("X-Domain").map(String::as_str),
+            Some("www.workbuddy.cn")
+        );
+
+        // 国际版：不填 X-Domain 时补 www.workbuddy.ai；不带任何设备令牌头。
+        let ai = json!({"uid": "u-ai", "variant": "ai", "access_token": "at", "refresh_token": "rt"});
+        let ai_headers = refresh_headers(&ai, "rt-value", Some("v3:should-not-be-sent"));
+        assert_eq!(
+            ai_headers.get("User-Agent").map(String::as_str),
+            Some(official::desktop_user_agent(WbVariant::Ai).as_str())
+        );
+        assert_eq!(
+            ai_headers.get("Origin").map(String::as_str),
+            Some("https://www.workbuddy.ai")
+        );
+        assert_eq!(
+            ai_headers.get("Referer").map(String::as_str),
+            Some("https://www.workbuddy.ai/")
+        );
+        assert_eq!(
+            ai_headers.get("X-Auth-Refresh-Source").map(String::as_str),
+            Some("plugin")
+        );
+        assert_eq!(
+            ai_headers.get("Accept-Language").map(String::as_str),
+            Some("en-US")
+        );
+        assert_eq!(
+            ai_headers.get("X-Domain").map(String::as_str),
+            Some("www.workbuddy.ai")
+        );
+        assert!(!ai_headers.contains_key("X-Device-Token"));
+        assert!(!ai_headers.contains_key("X-Device-Token-Error"));
     }
 
     /// 模拟磁盘满 / 只读目录等写盘失败。

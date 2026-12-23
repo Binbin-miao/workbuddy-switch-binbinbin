@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
 use crate::modules::variant::WbVariant;
+use crate::modules::{device_token, official};
 
 struct OAuthInfo {
     /// 发起登录时的档位：轮询必须沿用该档位拼域名与 `platform`，否则会拿着
@@ -25,6 +26,69 @@ static OAUTH_STATES: OnceLock<Mutex<HashMap<String, OAuthInfo>>> = OnceLock::new
 
 fn oauth_states() -> &'static Mutex<HashMap<String, OAuthInfo>> {
     OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 官方桌面端登录/换 token 链路的公共头（纯函数，便于单测）。
+///
+/// 官方 `agent-harness` 在未授权步骤固定带 5 个 `X-No-*: true` + trace 头族，桌面端
+/// 还在状态轮询上挂 Turing `X-Device-Token`（取不到时降级为
+/// `X-Device-Token-Error: TURING_UNAVAILABLE`）。工具此前的扫码三步都是裸请求，
+/// 上游据此把签发的会话判成非官方客户端，首条对话即吊销整个 token family。
+fn login_headers_with_device(
+    variant: WbVariant,
+    authorized: bool,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    headers.insert(
+        "User-Agent".to_string(),
+        official::desktop_user_agent(variant),
+    );
+    headers.insert("X-Product".to_string(), "SaaS".to_string());
+    headers.insert(
+        "X-Domain".to_string(),
+        official::api_domain(variant).to_string(),
+    );
+    if variant == WbVariant::Cn {
+        match device_token.map(str::trim).filter(|token| !token.is_empty()) {
+            Some(token) => {
+                headers.insert("X-Device-Token".to_string(), token.to_string());
+            }
+            None => {
+                headers.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    if !authorized {
+        for key in [
+            "X-No-Authorization",
+            "X-No-User-Id",
+            "X-No-Enterprise-Id",
+            "X-No-Department-Info",
+            "X-No-Tenant-Id",
+        ] {
+            headers.insert(key.to_string(), "true".to_string());
+        }
+    }
+    for (key, value) in official::trace_headers() {
+        headers.insert(key, value);
+    }
+    headers
+}
+
+/// 取设备令牌后组装登录请求头：Cn 先取 Turing 设备令牌（失败由纯函数降级为
+/// `X-Device-Token-Error`），Ai 不带设备令牌头。所有对官方登录接口的请求统一走它。
+async fn login_headers(variant: WbVariant, authorized: bool) -> HashMap<String, String> {
+    let device_token = if variant == WbVariant::Cn {
+        device_token::current().await
+    } else {
+        None
+    };
+    login_headers_with_device(variant, authorized, device_token.as_deref())
 }
 
 /// 申请 state 的 URL（域名、前缀、platform 全部取自档位）。
@@ -59,7 +123,8 @@ fn oauth_account_url(variant: WbVariant, state: &str) -> String {
 pub async fn oauth_start(variant: WbVariant) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    let headers = login_headers(variant, false).await;
+    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -151,7 +216,8 @@ pub async fn oauth_poll(login_id: &str) -> Value {
     };
 
     let url = oauth_token_url(variant, &state);
-    let resp = http_request(&url, "GET", None, None).await;
+    let poll_headers = login_headers(variant, false).await;
+    let resp = http_request(&url, "GET", None, Some(&poll_headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -174,7 +240,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
 
     // 拉取账号信息
     let account_url = oauth_account_url(variant, &state);
-    let mut headers = HashMap::new();
+    let mut headers = login_headers(variant, true).await;
     headers.insert(
         "Authorization".to_string(),
         format!("Bearer {access_token}"),
@@ -246,6 +312,9 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         "auth_raw": data,
         "profile_raw": acc_data,
         "createdAt": now_ms(),
+        // 刚拿到的 token 不需要立刻轮换；不写的话新登录会被保活当成「从未刷新」
+        // 立即再刷一轮 refresh token（上游判重用并吊销）。
+        "refreshedAt": now_ms(),
     });
 
     let account = match account::save_collected_account(account) {
@@ -382,5 +451,131 @@ mod tests {
         assert!(domain_mismatch_error(WbVariant::Cn, "www.codebuddy.cn").is_none());
         assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.cn").is_none());
         assert!(domain_mismatch_error(WbVariant::Cn, "").is_none());
+    }
+
+    const NO_AUTH_HEADERS: [&str; 5] = [
+        "X-No-Authorization",
+        "X-No-User-Id",
+        "X-No-Enterprise-Id",
+        "X-No-Department-Info",
+        "X-No-Tenant-Id",
+    ];
+
+    const TRACE_HEADERS: [&str; 6] = [
+        "traceparent",
+        "b3",
+        "X-B3-TraceId",
+        "X-B3-SpanId",
+        "X-B3-Sampled",
+        "X-Trace-ID",
+    ];
+
+    #[test]
+    fn login_headers_with_device_carry_official_identity_for_cn() {
+        let headers = login_headers_with_device(WbVariant::Cn, false, Some("v3:device-token"));
+        assert_eq!(
+            headers.get("Accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some(official::desktop_user_agent(WbVariant::Cn).as_str())
+        );
+        assert_eq!(headers.get("X-Product").map(String::as_str), Some("SaaS"));
+        assert_eq!(
+            headers.get("X-Domain").map(String::as_str),
+            Some("www.codebuddy.cn")
+        );
+        assert_eq!(
+            headers.get("X-Device-Token").map(String::as_str),
+            Some("v3:device-token")
+        );
+        assert!(
+            !headers.contains_key("X-Device-Token-Error"),
+            "有设备令牌时不得同时带降级头"
+        );
+        for key in NO_AUTH_HEADERS {
+            assert_eq!(
+                headers.get(key).map(String::as_str),
+                Some("true"),
+                "未授权登录请求缺少 {key}"
+            );
+        }
+        for key in TRACE_HEADERS {
+            assert!(
+                headers.get(key).is_some_and(|value| !value.is_empty()),
+                "登录请求缺少 trace 头 {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_headers_without_device_token_degrade_only_on_cn() {
+        for token in [None, Some(""), Some("   ")] {
+            let headers = login_headers_with_device(WbVariant::Cn, false, token);
+            assert!(
+                !headers.contains_key("X-Device-Token"),
+                "无设备令牌不得带空的 X-Device-Token"
+            );
+            assert_eq!(
+                headers.get("X-Device-Token-Error").map(String::as_str),
+                Some("TURING_UNAVAILABLE")
+            );
+        }
+
+        // 国际版不带任何设备令牌头（即使传了令牌）。
+        let ai = login_headers_with_device(WbVariant::Ai, false, Some("v3:device-token"));
+        assert!(!ai.contains_key("X-Device-Token"));
+        assert!(!ai.contains_key("X-Device-Token-Error"));
+        assert_eq!(
+            ai.get("X-Domain").map(String::as_str),
+            Some("www.workbuddy.ai")
+        );
+        assert!(ai
+            .get("User-Agent")
+            .is_some_and(|user_agent| user_agent.starts_with("workbuddy-ai/")));
+    }
+
+    #[test]
+    fn login_headers_only_mark_x_no_headers_when_unauthorized() {
+        let authorized = login_headers_with_device(WbVariant::Cn, true, Some("v3:device-token"));
+        for key in NO_AUTH_HEADERS {
+            assert!(
+                !authorized.contains_key(key),
+                "已授权请求不得带 {key}"
+            );
+        }
+        let unauthorized = login_headers_with_device(WbVariant::Cn, false, Some("v3:device-token"));
+        for key in NO_AUTH_HEADERS {
+            assert!(unauthorized.contains_key(key), "未授权请求必须带 {key}");
+        }
+        // 两个档位未授权时都带 5 个 X-No-*。
+        let unauthorized_ai = login_headers_with_device(WbVariant::Ai, false, None);
+        for key in NO_AUTH_HEADERS {
+            assert!(unauthorized_ai.contains_key(key), "国际版未授权请求必须带 {key}");
+        }
+    }
+
+    /// 真机冒烟：只验证官方 `/auth/state` 接受新的身份头并返回 state（不扫码、
+    /// 不换 token、不入库）。默认忽略，需要时手动跑：
+    /// `cargo test -p wb-switch-core --lib oauth::tests::oauth_start_accepts_official_headers -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn oauth_start_accepts_official_headers() {
+        let started = oauth_start(WbVariant::Cn).await.expect("auth/state 应返回 state");
+        assert!(
+            started
+                .get("loginId")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty()),
+            "loginId 不能为空"
+        );
+        assert!(
+            started
+                .get("verificationUri")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty()),
+            "verificationUri 不能为空"
+        );
     }
 }
