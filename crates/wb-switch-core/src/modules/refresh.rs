@@ -16,8 +16,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crate::modules::account::{
-    build_auth_headers, get_str, is_envelope, load_accounts, secret_value, upsert_account,
-    variant_of,
+    build_auth_headers, credentials_marker, get_str, has_plaintext_credentials, is_envelope,
+    is_envelope_value, load_accounts, secret_value, upsert_account, variant_of,
 };
 use crate::modules::auth_file::{auth_file_path, is_logged_out_path};
 use crate::modules::config::{
@@ -365,17 +365,10 @@ fn account_expires_at(account: &Value) -> Option<i64> {
 }
 
 /// 账号库刷新标记 = `max(refreshedAt, auth_raw.auth.lastRefreshTime)`（归一化毫秒）。
+///
+/// 直接复用 `account::credentials_marker`：桌面快照与 API 明文比代次必须同一口径。
 fn store_refresh_marker(account: &Value) -> Option<i64> {
-    let raw_marker = account.get("auth_raw").and_then(|raw| {
-        raw.get("auth")
-            .and_then(|auth| auth.get("lastRefreshTime"))
-            .or_else(|| raw.get("lastRefreshTime"))
-    });
-    [norm_ts(account.get("refreshedAt")), norm_ts(raw_marker)]
-        .into_iter()
-        .flatten()
-        .filter(|timestamp| *timestamp > 0)
-        .max()
+    credentials_marker(account)
 }
 
 /// live 是否存在「严格更新」的证据（同 uid 且非空，时间/过期任一更大）。
@@ -401,9 +394,85 @@ fn live_is_newer(account: &Value, live: &LiveCredentials) -> bool {
     newer_refresh || newer_expires
 }
 
-/// 用 live 凭据回填账号记录：token/过期/刷新时间/auth_raw/profile_raw，
-/// 并清掉失效标记（live 已是新一代有效凭据）。
+/// live 凭据是否携带加密信封（access_token 或 refresh_token 任一为信封对象）。
+fn live_credentials_are_enveloped(creds: &LiveCredentials) -> bool {
+    is_envelope_value(&creds.access_token)
+        || creds
+            .refresh_token
+            .as_ref()
+            .is_some_and(is_envelope_value)
+}
+
+/// 从 live 认证文件构造 `desktop_credentials` 快照（供切号写 live 取最新一代）。
+fn desktop_snapshot_from_live(live_root: &Value, creds: &LiveCredentials) -> Value {
+    let mut snapshot = serde_json::Map::new();
+    snapshot.insert("access_token".to_string(), creds.access_token.clone());
+    if let Some(refresh_token) = &creds.refresh_token {
+        snapshot.insert("refresh_token".to_string(), refresh_token.clone());
+    }
+    if let Some(expires_at) = creds.expires_at {
+        snapshot.insert("expiresAt".to_string(), json!(expires_at));
+    }
+    if let Some(refresh_expires_at) = creds.refresh_expires_at {
+        snapshot.insert("refreshExpiresAt".to_string(), json!(refresh_expires_at));
+    }
+    // 只认正的刷新时间：0/缺失不是有效刷新标记，不得写进快照。
+    if let Some(last_refresh_time) = creds.last_refresh_time.filter(|timestamp| *timestamp > 0) {
+        snapshot.insert("refreshedAt".to_string(), json!(last_refresh_time));
+    }
+    let token_type = live_root
+        .get("auth")
+        .and_then(|auth| get_str(auth, "tokenType"))
+        .unwrap_or_else(|| "Bearer".to_string());
+    snapshot.insert("token_type".to_string(), Value::String(token_type));
+    // auth_raw 保留 live 原根：导出时作为 auth 源，保住客户端认识的字段。
+    snapshot.insert("auth_raw".to_string(), live_root.clone());
+    Value::Object(snapshot)
+}
+
+/// live 是信封且账号库桌面快照已覆盖同一代（快照标记 >= live 刷新时间）→ true。
+///
+/// 用于避免每个保活周期 / 每次切号都重复写同一份快照；live 无刷新时间时不跳过。
+fn desktop_snapshot_covers_live(account: &Value, live: &LiveCredentials) -> bool {
+    if !live_credentials_are_enveloped(live) {
+        return false;
+    }
+    let Some(live_marker) = live.last_refresh_time else {
+        return false;
+    };
+    account
+        .get("desktop_credentials")
+        .and_then(credentials_marker)
+        .is_some_and(|snapshot_marker| snapshot_marker >= live_marker)
+}
+
+/// 用 live 凭据回填账号记录。
+///
+/// - 桌面信封 + 账号仍有明文 API 凭据：只写 `desktop_credentials` 快照并返回，
+///   不改 API 字段、不清失效标记——信封永不覆盖明文，否则签到/积分等失效；
+/// - 其余情况沿用 API 回填（token/过期/刷新时间/auth_raw/profile_raw 并清失效标记）；
+///   live 明文即最新一代，回填后移除旧桌面快照。
 fn apply_live_credentials(account: &mut Value, live_root: &Value, creds: &LiveCredentials) {
+    let live_is_envelope = live_credentials_are_enveloped(creds);
+    if live_is_envelope && has_plaintext_credentials(account) {
+        // 旧快照保护：新快照无有效标记不得顶掉有标记的旧快照，且只有
+        // 「不旧于旧快照」（new >= old）才覆盖，避免陈旧 live 倒灌回旧一代。
+        let snapshot = desktop_snapshot_from_live(live_root, creds);
+        let old_marker = account
+            .get("desktop_credentials")
+            .and_then(credentials_marker);
+        let new_marker = credentials_marker(&snapshot);
+        let replace_snapshot = match old_marker {
+            None => true,
+            Some(old) => new_marker.is_some_and(|new| new >= old),
+        };
+        if replace_snapshot {
+            if let Some(map) = account.as_object_mut() {
+                map.insert("desktop_credentials".to_string(), snapshot);
+            }
+        }
+        return;
+    }
     let Some(map) = account.as_object_mut() else {
         return;
     };
@@ -438,6 +507,19 @@ fn apply_live_credentials(account: &mut Value, live_root: &Value, creds: &LiveCr
     }
     for key in REFRESH_FAILURE_KEYS {
         map.remove(key);
+    }
+    if !live_is_envelope {
+        // live 明文即最新一代：仅当旧桌面快照不更新（无快照，或 old <= live）才作废；
+        // live 缺刷新标记或比旧快照还旧时保留旧快照，不让缺标记的 live 抹掉新一代桌面凭据。
+        let old_marker = map.get("desktop_credentials").and_then(credentials_marker);
+        let live_marker = creds.last_refresh_time.filter(|timestamp| *timestamp > 0);
+        let drop_snapshot = match old_marker {
+            None => true,
+            Some(old) => live_marker.is_some_and(|live| old <= live),
+        };
+        if drop_snapshot {
+            map.remove("desktop_credentials");
+        }
     }
 }
 
@@ -637,6 +719,10 @@ pub fn adopt_live_credentials_to_store(variant: WbVariant) -> Option<String> {
     if !live_is_newer(&account, &live) {
         return None;
     }
+    // 信封快照已覆盖同一代：不再重复写同一份快照（否则每轮保活/切号都无谓 upsert）。
+    if desktop_snapshot_covers_live(&account, &live) {
+        return None;
+    }
     apply_live_credentials(&mut account, &root, &live);
     if let Err(error) = upsert_account(&account) {
         eprintln!(
@@ -702,6 +788,11 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
             let account_uid = get_str(&account, "uid").unwrap_or_default();
             if !account_uid.is_empty() && account_uid == live.uid {
                 if live_is_newer(&account, &live) {
+                    // 信封快照已覆盖同一代：无需重复 adopt，按「活跃客户端占用」跳过。
+                    if desktop_snapshot_covers_live(&account, &live) {
+                        account["refresh_outcome"] = json!("skipped_active_client");
+                        return account;
+                    }
                     apply_live_credentials(&mut account, root, &live);
                     let result = persist_refresh_account(&mut account);
                     account = fold_persist_outcome(account, result);
@@ -740,6 +831,13 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
             account = fold_persist_outcome(account, result);
         }
         account["refresh_outcome"] = json!("skipped_envelope");
+        return account;
+    }
+
+    // 3.5 桌面快照比 API 明文更新：旧明文 RT 已被客户端轮换，发出去只会换来
+    //     12153 吊销并误标 needs_relogin，这里直接跳过（切号写 live 会用快照）。
+    if crate::modules::account::desktop_snapshot_is_newer(&account) {
+        account["refresh_outcome"] = json!("skipped_desktop_snapshot");
         return account;
     }
 
@@ -880,6 +978,8 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
         for key in REFRESH_FAILURE_KEYS {
             map.remove(key);
         }
+        // 工具刷出的明文是最新一代：旧客户端桌面快照随之作废。
+        map.remove("desktop_credentials");
     }
     let result = persist_refresh_account(&mut account);
     account = fold_persist_outcome(account, result);
@@ -904,6 +1004,7 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
     if (account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
         && !is_legacy_transient_relogin(&account))
         || has_envelope_credentials(&account)
+        || crate::modules::account::desktop_snapshot_is_newer(&account)
         || get_str(&account, "refresh_token").is_none()
     {
         return account;
@@ -986,6 +1087,11 @@ pub async fn run_keepalive_cycle() -> Value {
         }
         if has_envelope_credentials(&acc) {
             results.push(json!({"email": email, "status": "skipped_envelope"}));
+            continue;
+        }
+        // 桌面快照比 API 明文更新：旧明文 RT 已被客户端轮换，发了只会被吊销。
+        if crate::modules::account::desktop_snapshot_is_newer(&acc) {
+            results.push(json!({"email": email, "status": "skipped_desktop_snapshot"}));
             continue;
         }
         if in_temp_failure_cooldown(&acc, now) {
@@ -1257,8 +1363,14 @@ mod tests {
         for key in REFRESH_FAILURE_KEYS {
             assert!(adopted.get(key).is_none(), "回填后必须清除 {key}");
         }
+        assert!(
+            adopted.get("desktop_credentials").is_none(),
+            "明文 live 即最新一代，不写桌面快照"
+        );
 
-        // 同 uid 更新信封 → true，信封原样写回（不降级成字符串）。
+        // 同 uid 更新信封 → true。明文 store 的 API 字段不再被信封覆盖，
+        // 信封只写 desktop_credentials 快照（切号写 live 时按代次取最新一代），
+        // 失效标记与 profile_raw 也原样保留。
         let envelope_at = json!({"$wbEncrypted": 1, "envelope": "enc-at"});
         let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "enc-rt"});
         let envelope_root = live_root(
@@ -1273,9 +1385,34 @@ mod tests {
         assert!(live_is_newer(&store, &envelope_creds));
         let mut envelope_adopted = store.clone();
         apply_live_credentials(&mut envelope_adopted, &envelope_root, &envelope_creds);
-        assert_eq!(envelope_adopted["access_token"], envelope_at);
-        assert_eq!(envelope_adopted["refresh_token"], envelope_rt);
-        assert!(has_envelope_credentials(&envelope_adopted));
+        assert_eq!(envelope_adopted["access_token"], "STORE-AT");
+        assert_eq!(envelope_adopted["refresh_token"], "STORE-RT");
+        assert_eq!(envelope_adopted["expiresAt"], base + 3_600_000);
+        assert_eq!(envelope_adopted["refreshedAt"], base);
+        assert_eq!(envelope_adopted["needs_relogin"], true);
+        assert_eq!(
+            envelope_adopted["profile_raw"]["nickname"], "Old Nick",
+            "信封只进快照，不得改写 profile_raw"
+        );
+        let snapshot = &envelope_adopted["desktop_credentials"];
+        assert_eq!(snapshot["access_token"], envelope_at);
+        assert_eq!(snapshot["refresh_token"], envelope_rt);
+        assert_eq!(snapshot["refreshedAt"], base + 8_000_000);
+        assert_eq!(snapshot["auth_raw"], envelope_root);
+
+        // 纯信封 store（无明文凭据）沿用既有 API 回填：信封原样写回，不额外写快照。
+        let mut envelope_store = json!({
+            "id": "acc-env",
+            "uid": "uid-1",
+            "access_token": {"$wbEncrypted": 1, "envelope": "old-enc-at"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "old-enc-rt"},
+        });
+        assert!(!has_plaintext_credentials(&envelope_store));
+        apply_live_credentials(&mut envelope_store, &envelope_root, &envelope_creds);
+        assert_eq!(envelope_store["access_token"], envelope_at);
+        assert_eq!(envelope_store["refresh_token"], envelope_rt);
+        assert!(has_envelope_credentials(&envelope_store));
+        assert!(envelope_store.get("desktop_credentials").is_none());
 
         // 不同 uid / 相等 / 旧 → false。
         let other_uid = live_root(
@@ -2038,5 +2175,257 @@ mod tests {
         let mut missing = json!({"id": "a"});
         clear_expired_expires_at_without_new_expiry(&mut missing, now);
         assert!(missing.get("expiresAt").is_none());
+    }
+
+    /// 信封 live 落到明文账号：只写 desktop_credentials 快照，
+    /// API 明文（含过期时间/刷新标记/auth_raw）、profile_raw 与失效标记一律不动。
+    #[test]
+    fn apply_live_credentials_keeps_plaintext_and_stores_snapshot_without_clearing_failure_markers()
+    {
+        let base = 1_700_000_000_000_i64;
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "ENV-AT"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "ENV-RT"});
+        let live_root_value = live_root(
+            "uid-1",
+            envelope_at.clone(),
+            envelope_rt.clone(),
+            json!(base + 7_200_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base),
+        );
+        let creds = read_live_credentials(&live_root_value).unwrap();
+        let original_api = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "PLAIN-AT",
+            "refresh_token": "PLAIN-RT",
+            "expiresAt": base + 3_600_000,
+            "refreshExpiresAt": base + 86_400_000,
+            "refreshedAt": base - 3_600_000,
+            "auth_raw": {"auth": {"lastRefreshTime": base - 3_600_000}},
+            "profile_raw": {"localOnly": "keep", "nickname": "旧昵称"},
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): revoked",
+            "session_revoked": true,
+            "refresh_failed_at": base - 1_000,
+            "refresh_failed_reason": "旧失败",
+        });
+        let mut account = original_api.clone();
+        apply_live_credentials(&mut account, &live_root_value, &creds);
+
+        for key in [
+            "access_token",
+            "refresh_token",
+            "expiresAt",
+            "refreshExpiresAt",
+            "refreshedAt",
+            "auth_raw",
+            "profile_raw",
+        ] {
+            assert_eq!(account[key], original_api[key], "{key} 不得被信封改动");
+        }
+        for key in REFRESH_FAILURE_KEYS {
+            assert_eq!(account[key], original_api[key], "信封快照不得改动/清除 {key}");
+        }
+
+        let snapshot = &account["desktop_credentials"];
+        assert_eq!(snapshot["access_token"], envelope_at);
+        assert_eq!(snapshot["refresh_token"], envelope_rt);
+        assert_eq!(snapshot["expiresAt"], base + 7_200_000);
+        assert_eq!(snapshot["refreshExpiresAt"], base + 30 * 86_400_000_i64);
+        assert_eq!(snapshot["refreshedAt"], base);
+        assert_eq!(snapshot["token_type"], "Bearer", "live 缺 tokenType 时缺省 Bearer");
+        assert_eq!(snapshot["auth_raw"], live_root_value);
+    }
+
+    /// 明文 live 即最新一代：回填 API 字段并移除旧桌面快照。
+    #[test]
+    fn apply_live_credentials_plaintext_live_updates_api_and_drops_snapshot() {
+        let base = 1_700_000_000_000_i64;
+        let root = live_root(
+            "uid-1",
+            json!("LIVE-PLAIN-AT"),
+            json!("LIVE-PLAIN-RT"),
+            json!(base + 7_200_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base),
+        );
+        let creds = read_live_credentials(&root).unwrap();
+        let mut account = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "STORE-AT",
+            "refresh_token": "STORE-RT",
+            "refreshedAt": base - 3_600_000,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV"},
+                "refreshedAt": base - 3_600_000,
+                "auth_raw": {"auth": {"lastRefreshTime": base - 3_600_000}},
+            },
+            "needs_relogin": true,
+            "needs_relogin_reason": "旧失败",
+        });
+        apply_live_credentials(&mut account, &root, &creds);
+
+        assert_eq!(account["access_token"], "LIVE-PLAIN-AT");
+        assert_eq!(account["refresh_token"], "LIVE-PLAIN-RT");
+        assert_eq!(account["refreshedAt"], base);
+        assert_eq!(account["auth_raw"], root);
+        assert!(
+            account.get("desktop_credentials").is_none(),
+            "live 明文已是最新一代，旧桌面快照必须移除: {account}"
+        );
+        assert!(account.get("needs_relogin").is_none());
+    }
+
+    /// 信封快照分支旧快照保护：新快照无有效标记或比旧快照旧时，必须保留旧快照。
+    #[test]
+    fn envelope_snapshot_without_marker_does_not_replace_marked_old_snapshot() {
+        let base = 1_700_000_000_000_i64;
+        let old_snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV-RT"},
+            "refreshedAt": base,
+            "auth_raw": {"auth": {"lastRefreshTime": base}},
+        });
+        let api_account = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "PLAIN-AT",
+            "refresh_token": "PLAIN-RT",
+            "refreshedAt": base - 60_000,
+            "desktop_credentials": old_snapshot.clone(),
+        });
+        let envelope_root = |envelope: &str, last_refresh_time: i64| {
+            live_root(
+                "uid-1",
+                json!({"$wbEncrypted": 1, "envelope": format!("{envelope}-AT")}),
+                json!({"$wbEncrypted": 1, "envelope": format!("{envelope}-RT")}),
+                json!(base + 7_200_000),
+                json!(base + 30 * 86_400_000_i64),
+                json!(last_refresh_time),
+            )
+        };
+
+        // live 信封无刷新标记（lastRefreshTime=0）→ 新快照无有效标记，不得顶掉旧快照。
+        let unmarked_root = envelope_root("UNMARKED-ENV", 0);
+        let unmarked_creds = read_live_credentials(&unmarked_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &unmarked_root, &unmarked_creds);
+        assert_eq!(
+            account["desktop_credentials"], old_snapshot,
+            "无标记新快照不得顶掉有标记旧快照: {account}"
+        );
+        assert_eq!(account["access_token"], "PLAIN-AT");
+        assert_eq!(account["refresh_token"], "PLAIN-RT");
+
+        // 带标记但比旧快照旧（old > new）→ 陈旧 live 不得倒灌回旧一代。
+        let stale_root = envelope_root("STALE-ENV", base - 60_000);
+        let stale_creds = read_live_credentials(&stale_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &stale_root, &stale_creds);
+        assert_eq!(
+            account["desktop_credentials"], old_snapshot,
+            "比旧快照旧的新快照不得覆盖: {account}"
+        );
+
+        // 同代（new == old）可覆盖（重写同一代无妨）。
+        let same_root = envelope_root("SAME-ENV", base);
+        let same_creds = read_live_credentials(&same_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &same_root, &same_creds);
+        assert_eq!(
+            account["desktop_credentials"]["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "SAME-ENV-AT"})
+        );
+        assert_eq!(account["desktop_credentials"]["refreshedAt"], base);
+        assert_eq!(account["desktop_credentials"]["auth_raw"], same_root);
+
+        // 严格更新（new > old）必须覆盖。
+        let newer_root = envelope_root("NEWER-ENV", base + 60_000);
+        let newer_creds = read_live_credentials(&newer_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &newer_root, &newer_creds);
+        assert_eq!(
+            account["desktop_credentials"]["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "NEWER-ENV-AT"})
+        );
+        assert_eq!(account["desktop_credentials"]["refreshedAt"], base + 60_000);
+        assert_eq!(account["desktop_credentials"]["auth_raw"], newer_root);
+        assert_eq!(account["access_token"], "PLAIN-AT", "API 明文仍不得被信封覆盖");
+    }
+
+    /// 明文 live 分支旧快照保护：live 缺刷新标记或比旧快照旧时保留旧快照，
+    /// 仅当 old <= live（或本来无快照）才移除。
+    #[test]
+    fn plaintext_live_without_marker_keeps_newer_desktop_snapshot() {
+        let base = 1_700_000_000_000_i64;
+        let old_snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "NEWER-ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "NEWER-ENV-RT"},
+            "refreshedAt": base,
+            "auth_raw": {"auth": {"lastRefreshTime": base}},
+        });
+        let api_account = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "PLAIN-AT",
+            "refresh_token": "PLAIN-RT",
+            "refreshedAt": base - 3_600_000,
+            "desktop_credentials": old_snapshot.clone(),
+        });
+        let plain_root = |last_refresh_time: i64| {
+            live_root(
+                "uid-1",
+                json!("LIVE-PLAIN-AT"),
+                json!("LIVE-PLAIN-RT"),
+                json!(base + 7_200_000),
+                json!(base + 30 * 86_400_000_i64),
+                json!(last_refresh_time),
+            )
+        };
+
+        // live 明文缺刷新标记（lastRefreshTime=0）：无法证明是新一代 → 保留旧快照。
+        let unmarked_root = plain_root(0);
+        let unmarked_creds = read_live_credentials(&unmarked_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &unmarked_root, &unmarked_creds);
+        assert_eq!(account["access_token"], "LIVE-PLAIN-AT", "API 字段照常回填");
+        assert_eq!(
+            account["desktop_credentials"], old_snapshot,
+            "live 缺标记不得抹掉更新代次的快照: {account}"
+        );
+
+        // live 明文有标记但比旧快照旧（live < old）：同样保留旧快照。
+        let stale_root = plain_root(base - 60_000);
+        let stale_creds = read_live_credentials(&stale_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &stale_root, &stale_creds);
+        assert_eq!(
+            account["desktop_credentials"], old_snapshot,
+            "比旧快照旧的 live 明文不得抹掉旧快照: {account}"
+        );
+
+        // 同代（old == live）→ 旧快照已非更新一代，可移除。
+        let same_root = plain_root(base);
+        let same_creds = read_live_credentials(&same_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &same_root, &same_creds);
+        assert!(
+            account.get("desktop_credentials").is_none(),
+            "同代 live 明文即最新一代，旧快照移除: {account}"
+        );
+
+        // live 严格更新（old < live）→ 必须移除旧快照。
+        let newer_root = plain_root(base + 60_000);
+        let newer_creds = read_live_credentials(&newer_root).unwrap();
+        let mut account = api_account.clone();
+        apply_live_credentials(&mut account, &newer_root, &newer_creds);
+        assert_eq!(account["access_token"], "LIVE-PLAIN-AT");
+        assert_eq!(account["refreshedAt"], base + 60_000);
+        assert!(
+            account.get("desktop_credentials").is_none(),
+            "live 明文更新一代必须移除旧快照: {account}"
+        );
     }
 }

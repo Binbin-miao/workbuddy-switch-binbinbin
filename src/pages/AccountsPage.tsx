@@ -696,6 +696,8 @@ export default function AccountsPage() {
         toast.info("当前账号正由 WorkBuddy 使用，已跳过刷新", { description: label });
       } else if (outcome === "skipped_envelope") {
         toast.info("凭据由官方客户端加密托管，已跳过刷新", { description: label });
+      } else if (outcome === "skipped_desktop_snapshot") {
+        toast.info("该账号最新凭据由官方客户端托管，已跳过刷新", { description: label });
       } else if (outcome.startsWith("skipped_")) {
         toast.info("已跳过刷新", { description: label });
       } else {

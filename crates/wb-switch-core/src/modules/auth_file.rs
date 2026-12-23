@@ -196,7 +196,12 @@ fn recorded_refresh_time(acc: &Value, auth: &Map<String, Value>, now: i64) -> i6
 }
 
 /// 从账号库记录构造官方 auth 字段。对照 server.py `build_auth_obj`。
+///
+/// 凭据相关字段全部取自 `account::effective_auth_account`：桌面快照比 API 明文
+/// 更新时写 live 用快照（客户端已轮换的新一代），否则用账号 API 字段。
 pub fn build_auth_obj(acc: &Value) -> Value {
+    let effective = crate::modules::account::effective_auth_account(acc);
+    let acc = &effective;
     let mut obj: Map<String, Value> = Map::new();
     let raw = acc.get("auth_raw");
     if let Some(Value::Object(m)) = raw {
@@ -848,6 +853,84 @@ mod tests {
                 assert_eq!(build_auth_obj(&account)["lastRefreshTime"], expected);
             }
         }
+    }
+
+    /// 桌面快照比 API 明文更新：写 live 取快照（客户端轮换出的最新一代信封），
+    /// 旧 API 明文/旧过期时间/旧刷新标记不得被导出进 live。
+    #[test]
+    fn build_auth_obj_prefers_newer_desktop_snapshot_over_plaintext() {
+        let api_marker = 1_700_000_000_000_i64;
+        let snapshot_marker = api_marker + 60_000;
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "ENV-AT"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "ENV-RT"});
+        let account = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "nickname": "明文账号",
+            "access_token": "API-AT",
+            "refresh_token": "API-RT",
+            "expiresAt": api_marker + 3_600_000,
+            "refreshExpiresAt": api_marker + 86_400_000,
+            "refreshedAt": api_marker,
+            "auth_raw": {"auth": {"accessToken": "API-AT", "lastRefreshTime": api_marker}},
+            "desktop_credentials": {
+                "access_token": envelope_at,
+                "refresh_token": envelope_rt,
+                "expiresAt": snapshot_marker + 3_600_000,
+                "refreshExpiresAt": snapshot_marker + 86_400_000,
+                "refreshedAt": snapshot_marker,
+                "token_type": "Bearer",
+                "auth_raw": {
+                    "account": {"uid": "uid-1"},
+                    "auth": {
+                        "accessToken": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+                        "refreshToken": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+                        "expiresAt": snapshot_marker + 3_600_000,
+                        "refreshExpiresAt": snapshot_marker + 86_400_000,
+                        "lastRefreshTime": snapshot_marker,
+                        "tokenType": "Bearer",
+                    },
+                },
+            },
+        });
+        let auth = build_auth_obj(&account);
+        assert_eq!(auth["accessToken"], envelope_at);
+        assert_eq!(auth["refreshToken"], envelope_rt);
+        assert_eq!(auth["lastRefreshTime"], snapshot_marker);
+        assert_eq!(auth["expiresAt"], snapshot_marker + 3_600_000);
+        assert_eq!(auth["refreshExpiresAt"], snapshot_marker + 86_400_000);
+        assert_eq!(auth["tokenType"], "Bearer");
+        // 非凭据字段仍来自账号记录，且导出不改写源记录。
+        assert_eq!(build_account_obj(&account)["nickname"], "明文账号");
+        assert_eq!(build_account_obj(&account)["uid"], "uid-1");
+        assert_eq!(account["access_token"], "API-AT", "导出不得改写账号记录");
+    }
+
+    /// API 明文比桌面快照更新：写 live 必须用明文，不能把旧信封写回。
+    #[test]
+    fn build_auth_obj_uses_plaintext_when_newer_than_snapshot() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let api_marker = snapshot_marker + 60_000;
+        let account = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "NEWER-PLAIN-AT",
+            "refresh_token": "NEWER-PLAIN-RT",
+            "expiresAt": api_marker + 3_600_000,
+            "refreshedAt": api_marker,
+            "auth_raw": {"auth": {"lastRefreshTime": api_marker}},
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV-AT"},
+                "refresh_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV-RT"},
+                "refreshedAt": snapshot_marker,
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        let auth = build_auth_obj(&account);
+        assert_eq!(auth["accessToken"], "NEWER-PLAIN-AT");
+        assert_eq!(auth["refreshToken"], "NEWER-PLAIN-RT");
+        assert_eq!(auth["lastRefreshTime"], api_marker);
+        assert_eq!(auth["expiresAt"], api_marker + 3_600_000);
     }
 
     #[test]

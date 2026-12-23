@@ -501,6 +501,123 @@ fn worker() {
                 .as_str()
                 .is_some_and(|reason| reason.contains("12153")));
         }
+        "desktop-snapshot-separation" => {
+            let base = config::now_ms() - 10 * 60_000;
+            let mut acc_a = account_fixture("acc-a", "fixture-user", "plain");
+            acc_a["access_token"] = json!("FAKE-AT-PLAIN");
+            acc_a["refresh_token"] = json!("FAKE-RT-PLAIN");
+            acc_a["refreshedAt"] = json!(base - 3_600_000);
+            account::save_accounts(&[acc_a]).unwrap();
+
+            // 模拟官方客户端轮换出的加密信封 live（同 uid、lastRefreshTime = base）：
+            // 用生产写入路径落 live，保证 auth 文件形状与真实客户端一致。
+            let envelope_at = json!({"$wbEncrypted": 1, "envelope": "FAKE-ENV-AT"});
+            let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "FAKE-ENV-RT"});
+            let live_fixture = json!({
+                "id": "acc-a",
+                "uid": "fixture-user",
+                "variant": "cn",
+                "nickname": "fake account",
+                "access_token": envelope_at,
+                "refresh_token": envelope_rt,
+                "expiresAt": 4102444800000_i64,
+                "refreshExpiresAt": 4102531200000_i64,
+                "refreshedAt": base,
+            });
+            auth_file::write_account_to_auth_file(&live_fixture, WbVariant::Cn).unwrap();
+
+            // 回填：信封只进 desktop_credentials 快照，账号库 API 明文原样保留。
+            let adopted = refresh::adopt_live_credentials_to_store(WbVariant::Cn);
+            assert_eq!(adopted.as_deref(), Some("fixture-user"));
+            let stored = account::find_account("acc-a").unwrap();
+            assert_eq!(stored["access_token"], "FAKE-AT-PLAIN");
+            assert_eq!(stored["refresh_token"], "FAKE-RT-PLAIN");
+            assert_eq!(stored["refreshedAt"], base - 3_600_000);
+            assert_eq!(stored["desktop_credentials"]["access_token"], envelope_at);
+            assert_eq!(stored["desktop_credentials"]["refresh_token"], envelope_rt);
+            assert_eq!(stored["desktop_credentials"]["refreshedAt"], base);
+            // 同一代快照已覆盖：重复调用不得再次 adopt。
+            assert_eq!(refresh::adopt_live_credentials_to_store(WbVariant::Cn), None);
+
+            let auth = auth_file::build_auth_obj(&stored);
+            assert_eq!(auth["accessToken"], envelope_at);
+            assert_eq!(auth["refreshToken"], envelope_rt);
+            assert_eq!(auth["lastRefreshTime"], base);
+
+            // 切到该账号（restart=false）：写入 live 的 accessToken 取快照信封，
+            // 与账号库里的 API 明文保持分离；adopt 已被快照覆盖，不重复回填。
+            let switched = switch::switch_account(
+                None,
+                "acc-a",
+                false,
+                false,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                false,
+                memory::PersonaMode::Safe,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(switched["ok"], true);
+            assert!(
+                switched.get("adoptedLiveUid").is_none(),
+                "快照已覆盖同代 live 时不应再 adopt: {switched}"
+            );
+            let exported = auth_file::read_auth_file(WbVariant::Cn).unwrap();
+            assert_eq!(exported["auth"]["accessToken"], envelope_at);
+            assert_eq!(exported["auth"]["refreshToken"], envelope_rt);
+            assert_eq!(exported["auth"]["lastRefreshTime"], base);
+            let after_switch = account::find_account("acc-a").unwrap();
+            assert_eq!(after_switch["access_token"], "FAKE-AT-PLAIN");
+            assert_eq!(after_switch["refresh_token"], "FAKE-RT-PLAIN");
+            assert_eq!(
+                after_switch["desktop_credentials"]["access_token"], envelope_at,
+                "写 live 不得改动桌面快照"
+            );
+
+            // live 文件缺失（切到别号 / 客户端登出）：桌面快照比 API 明文更新时，
+            // 旧明文 RT 已被客户端轮换，刷新必须直接跳过，不得真发请求换 12153 误标 needs_relogin。
+            std::fs::remove_file(&auth_path).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let skipped = runtime.block_on(refresh::refresh_account_token(after_switch.clone()));
+            assert_eq!(skipped["refresh_outcome"], "skipped_desktop_snapshot");
+            assert!(
+                skipped.get("refresh_error").is_none(),
+                "跳过不得带 refresh_error: {skipped}"
+            );
+            assert!(skipped.get("needs_relogin").is_none());
+            let preserved = account::find_account("acc-a").unwrap();
+            assert!(
+                preserved.get("needs_relogin").is_none(),
+                "桌面快照更新时不得误标 needs_relogin: {preserved}"
+            );
+            assert_eq!(preserved["access_token"], "FAKE-AT-PLAIN");
+            assert_eq!(preserved["refresh_token"], "FAKE-RT-PLAIN");
+            assert_eq!(preserved["refreshedAt"], base - 3_600_000);
+
+            // 工具刷新出更新明文（refreshedAt = base + 60000）：明文代次更新，
+            // build_auth_obj 必须优先明文，不再把旧信封写回 live。
+            let newer_marker = base + 60_000;
+            let mut refreshed = after_switch.clone();
+            refreshed["access_token"] = json!("FAKE-AT-NEWER");
+            refreshed["refresh_token"] = json!("FAKE-RT-NEWER");
+            refreshed["expiresAt"] = json!(4102531200000_i64);
+            refreshed["refreshedAt"] = json!(newer_marker);
+            account::upsert_account(&refreshed).unwrap();
+            let newer_stored = account::find_account("acc-a").unwrap();
+            assert_eq!(newer_stored["access_token"], "FAKE-AT-NEWER");
+            let newer_auth = auth_file::build_auth_obj(&newer_stored);
+            assert_eq!(newer_auth["accessToken"], "FAKE-AT-NEWER");
+            assert_eq!(newer_auth["refreshToken"], "FAKE-RT-NEWER");
+            assert_eq!(newer_auth["lastRefreshTime"], newer_marker);
+        }
         _ => panic!("Unknown mode"),
     }
 }
@@ -563,4 +680,9 @@ fn envelope_credentials_skip_refresh_and_clear_legacy_mislabel() {
 #[test]
 fn keepalive_migrates_legacy_transient_relogin_and_keeps_revoked() {
     run("legacy-relogin-migration");
+}
+
+#[test]
+fn desktop_snapshot_separates_from_plaintext_credentials() {
+    run("desktop-snapshot-separation");
 }

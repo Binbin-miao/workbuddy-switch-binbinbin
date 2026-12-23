@@ -15,35 +15,155 @@
 //! - **锁顺序**：`auth-state` → `accounts`（refresh / switch 先持 auth-state，
 //!   再进入本模块写路径）。任何调用方不得反向获取，避免 ABBA。
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::modules::config::{accounts_file, atomic_write, now_ms};
+use crate::modules::config::{accounts_file, atomic_write, norm_ts, now_ms};
 use crate::modules::session_link::{self, LockError};
 use crate::modules::variant::WbVariant;
+
+/// 判断任意 JSON 值是否为 WorkBuddy 5.6 加密信封对象（`{$wbEncrypted, envelope}`）。
+pub fn is_envelope_value(v: &Value) -> bool {
+    matches!(v, Value::Object(map) if map.contains_key("$wbEncrypted"))
+}
 
 /// 判断字段是否为 WorkBuddy 5.6 加密信封对象（`{$wbEncrypted, envelope}`）。
 ///
 /// 导出导入预览与采集共用同一判定，不要在调用方复制实现。
 pub fn is_envelope(v: &Value, key: &str) -> bool {
-    matches!(v.get(key), Some(Value::Object(map)) if map.contains_key("$wbEncrypted"))
+    v.get(key).is_some_and(is_envelope_value)
 }
 
-/// 是否持有未过期的明文 access_token（OAuth 扫码所得形态）。
-/// 无 expiresAt 时视为有效（保守：不因缺字段丢弃明文凭据）。
-fn has_unexpired_plain_token(acc: &Value) -> bool {
-    let Some(Value::String(s)) = acc.get("access_token") else {
+/// 账号是否持有明文 API 凭据（`access_token` 或 `refresh_token` 为非空字符串）。
+///
+/// 不看是否过期：过期明文仍属于「API 凭据」，桌面信封只能进 `desktop_credentials`
+/// 快照，绝不能覆盖它——否则签到 / 积分等必须用明文 token 的功能会永久失效。
+pub fn has_plaintext_credentials(acc: &Value) -> bool {
+    ["access_token", "refresh_token"]
+        .iter()
+        .any(|key| matches!(acc.get(*key), Some(Value::String(s)) if !s.trim().is_empty()))
+}
+
+/// 凭据代次标记 = `max(norm_ts(refreshedAt), norm_ts(auth_raw.auth.lastRefreshTime))`，
+/// 只保留 >0 的有效时间戳；没有任何标记返回 None。
+///
+/// 与 `refresh::store_refresh_marker` 同口径：判断桌面快照与 API 明文谁更新时
+/// 必须用同一把尺子，否则两侧会各判各的、交替覆盖。
+pub fn credentials_marker(acc: &Value) -> Option<i64> {
+    let raw_marker = acc.get("auth_raw").and_then(|raw| {
+        raw.get("auth")
+            .and_then(|auth| auth.get("lastRefreshTime"))
+            .or_else(|| raw.get("lastRefreshTime"))
+    });
+    [norm_ts(acc.get("refreshedAt")), norm_ts(raw_marker)]
+        .into_iter()
+        .flatten()
+        .filter(|timestamp| *timestamp > 0)
+        .max()
+}
+
+/// 桌面快照是否比账号当前 API 凭据更新：快照无有效标记 → false；
+/// API 无标记且快照有 → true；否则比较标记大小。
+pub fn desktop_snapshot_is_newer(acc: &Value) -> bool {
+    let Some(snapshot_marker) = acc
+        .get("desktop_credentials")
+        .and_then(credentials_marker)
+    else {
         return false;
     };
-    if s.trim().is_empty() {
-        return false;
-    }
-    match acc.get("expiresAt").and_then(|v| v.as_i64()) {
-        Some(exp) => exp > now_ms(),
+    match credentials_marker(acc) {
+        Some(api_marker) => snapshot_marker > api_marker,
         None => true,
+    }
+}
+
+/// 七个凭据相关字段：切号写 live 时整组取自同一个代次来源，避免明文/信封混拼。
+const CREDENTIAL_KEYS: [&str; 7] = [
+    "access_token",
+    "refresh_token",
+    "expiresAt",
+    "refreshExpiresAt",
+    "refreshedAt",
+    "token_type",
+    "auth_raw",
+];
+
+/// 返回切号写 live 用的「effective 凭据源」副本。
+///
+/// 桌面快照更新时以账号记录为底、整组替换为快照里存在的凭据字段；快照缺失的键
+/// 不回退旧 API 值——旧代 token 混进新一代登录态会被上游判重放 / 401。
+pub fn effective_auth_account(acc: &Value) -> Value {
+    if !desktop_snapshot_is_newer(acc) {
+        return acc.clone();
+    }
+    let mut effective = acc.clone();
+    let Some(map) = effective.as_object_mut() else {
+        return effective;
+    };
+    for key in CREDENTIAL_KEYS {
+        map.remove(key);
+    }
+    if let Some(snapshot) = acc.get("desktop_credentials").and_then(Value::as_object) {
+        for key in CREDENTIAL_KEYS {
+            if let Some(value) = snapshot.get(key) {
+                map.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    effective
+}
+
+/// 从扁平的账号/采集记录构造 `desktop_credentials` 快照（只取 7 个凭据键）。
+///
+/// `access_token` 缺失或无效时返回 `Null`（没有可保存的桌面凭据）；
+/// `refreshedAt` 只保留 >0；无 `auth_raw` 时用 `{auth:{lastRefreshTime}}` 留下
+/// 最小代次标记，避免快照因缺标记永远被判为「不更新」。
+pub fn snapshot_from_record(record: &Value) -> Value {
+    let Some(access_token) = secret_value(record, "access_token") else {
+        return Value::Null;
+    };
+    let refreshed_at = norm_ts(record.get("refreshedAt")).filter(|timestamp| *timestamp > 0);
+    let mut snapshot = Map::new();
+    snapshot.insert("access_token".to_string(), access_token);
+    if let Some(refresh_token) = secret_value(record, "refresh_token") {
+        snapshot.insert("refresh_token".to_string(), refresh_token);
+    }
+    for key in ["expiresAt", "refreshExpiresAt"] {
+        if let Some(value) = record.get(key).filter(|value| !value.is_null()) {
+            snapshot.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(timestamp) = refreshed_at {
+        snapshot.insert("refreshedAt".to_string(), json!(timestamp));
+    }
+    if let Some(token_type) = get_str(record, "token_type") {
+        snapshot.insert("token_type".to_string(), Value::String(token_type));
+    }
+    let auth_raw = match record.get("auth_raw").filter(|value| value.is_object()) {
+        Some(raw) => raw.clone(),
+        None => match refreshed_at {
+            Some(timestamp) => json!({"auth": {"lastRefreshTime": timestamp}}),
+            None => return Value::Object(snapshot),
+        },
+    };
+    snapshot.insert("auth_raw".to_string(), auth_raw);
+    Value::Object(snapshot)
+}
+
+/// 采集记录的新桌面快照是否应替换已有快照：新快照须有有效标记且严格更新；
+/// 已有记录没有快照视为旧。不更新时返回 None。
+fn snapshot_replaces_desktop(record: &Value, existing: &Value) -> Option<Value> {
+    let snapshot = snapshot_from_record(record);
+    let new_marker = credentials_marker(&snapshot)?;
+    match existing
+        .get("desktop_credentials")
+        .and_then(credentials_marker)
+    {
+        Some(old_marker) if new_marker <= old_marker => None,
+        _ => Some(snapshot),
     }
 }
 
@@ -385,18 +505,21 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         let existing = &accounts[first_index];
 
         // WorkBuddy 5.6 加密态保护：本机重导入得到的是加密信封 token；若已有
-        // 记录仍持有未过期的明文 token（OAuth 扫码所得），不得让信封覆盖明文
-        // —— 否则 UI 每次自动 importLocal 都会把扫码凭据冲掉，签到/积分等
-        // 需要明文 token 的功能随之失效。明文过期后才放行信封接管。
-        if is_envelope(&collected, "access_token") && has_unexpired_plain_token(existing) {
-            if get_str(existing, "id").is_some() {
-                return existing.clone();
-            }
-            // 凭据保护短路时也修复缺失的本地 id，但不动任何 token 或展示字段。
+        // 记录持有明文 API 凭据（OAuth 扫码所得，不论是否过期），不得让信封
+        // 覆盖明文——否则 UI 每次自动 importLocal 都会把扫码凭据冲掉，签到/积分
+        // 等需要明文 token 的功能随之失效。桌面信封只进 `desktop_credentials`
+        // 快照（供切号写 live 取最新一代），API 字段与失效标记一律不动。
+        if is_envelope(&collected, "access_token") && has_plaintext_credentials(existing) {
             let mut preserved = existing.clone();
-            preserved["id"] = get_str(&collected, "id")
-                .map(Value::String)
-                .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
+            if let Some(snapshot) = snapshot_replaces_desktop(&collected, existing) {
+                preserved["desktop_credentials"] = snapshot;
+            }
+            if get_str(&preserved, "id").is_none() {
+                // 凭据保护短路时也修复缺失的本地 id，但不动任何 token 或展示字段。
+                preserved["id"] = get_str(&collected, "id")
+                    .map(Value::String)
+                    .unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string()));
+            }
             accounts[first_index] = preserved.clone();
             return preserved;
         }
@@ -436,6 +559,13 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                     if let Some(value) = existing.get("refreshedAt").filter(|value| !value.is_null())
                     {
                         obj.insert("refreshedAt".to_string(), value.clone());
+                    }
+                }
+                // 凭据未变且采集自身未带快照：保留已有桌面快照；凭据变化时旧快照
+                // 随旧凭据一起作废，绝不沿用。
+                if obj.get("desktop_credentials").is_none() {
+                    if let Some(snapshot) = existing.get("desktop_credentials") {
+                        obj.insert("desktop_credentials".to_string(), snapshot.clone());
                     }
                 }
             }
@@ -879,6 +1009,52 @@ mod tests {
     }
 
     #[test]
+    fn collected_reimport_keeps_desktop_snapshot_only_when_credentials_unchanged() {
+        let snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "refreshedAt": 222,
+            "auth_raw": {"auth": {"lastRefreshTime": 222}},
+        });
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+            "refreshedAt": 111,
+            "desktop_credentials": snapshot.clone(),
+        })];
+
+        // 凭据未变：重复采集（自身不带快照）必须保留已有桌面快照。
+        let unchanged = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "plain-at",
+                "refresh_token": "plain-rt",
+            }),
+        );
+        assert_eq!(unchanged["desktop_credentials"], snapshot);
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+
+        // 凭据变化：旧桌面快照随旧凭据作废，绝不沿用。
+        let rotated = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "plain-at",
+                "refresh_token": "rotated-rt",
+            }),
+        );
+        assert_eq!(rotated["refresh_token"], "rotated-rt");
+        assert!(
+            rotated.get("desktop_credentials").is_none(),
+            "凭据变化后旧桌面快照必须作废: {rotated}"
+        );
+        assert!(accounts[0].get("desktop_credentials").is_none());
+    }
+
+    #[test]
     fn new_collected_account_gets_refreshed_at_baseline() {
         let mut accounts: Vec<Value> = vec![];
         let before = now_ms();
@@ -1101,6 +1277,7 @@ mod tests {
     #[test]
     fn envelope_reimport_keeps_unexpired_plain_oauth_token() {
         let envelope = json!({"$wbEncrypted": 1, "envelope": "enc"});
+        let marker = 1_700_000_000_000_i64;
         let mut accounts = vec![json!({
             "id": "a-1",
             "uid": "uid-1",
@@ -1110,12 +1287,14 @@ mod tests {
             "expiresAt": crate::modules::config::now_ms() + 86_400_000_i64,
         })];
         // UI 自动 importLocal 会拿本机加密态重采集同一 uid：
-        // 不得让信封覆盖仍未过期的明文 token（否则签到/积分失效）。
+        // 不得让信封覆盖仍未过期的明文 token（否则签到/积分失效），
+        // 信封只作为桌面快照落库供切号写 live 用。
         let collected = json!({
             "uid": "uid-1",
             "nickname": envelope,
             "access_token": {"$wbEncrypted": 1, "envelope": "a"},
             "refresh_token": {"$wbEncrypted": 1, "envelope": "r"},
+            "auth_raw": {"auth": {"lastRefreshTime": marker}},
         });
         let saved = upsert_collected_account(&mut accounts, collected);
 
@@ -1123,6 +1302,20 @@ mod tests {
         assert_eq!(saved["access_token"], "plain-token");
         assert_eq!(saved["refresh_token"], "plain-refresh");
         assert_eq!(saved["nickname"], "明文昵称");
+        assert_eq!(
+            saved["desktop_credentials"]["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "a"})
+        );
+        assert_eq!(
+            saved["desktop_credentials"]["refresh_token"],
+            json!({"$wbEncrypted": 1, "envelope": "r"})
+        );
+        assert_eq!(
+            saved["desktop_credentials"]["auth_raw"]["auth"]["lastRefreshTime"],
+            marker
+        );
+        assert_eq!(credentials_marker(&saved["desktop_credentials"]), Some(marker));
+        assert_eq!(accounts[0], saved, "返回对象与落库记录必须一致");
     }
 
     #[test]
@@ -1147,8 +1340,10 @@ mod tests {
         assert_eq!(accounts[0]["id"], saved["id"]);
     }
 
+    /// 明文即使已过期也属于「API 凭据」：信封不得接管 API 字段，只写桌面快照。
     #[test]
-    fn envelope_reimport_takes_over_after_plain_token_expired() {
+    fn envelope_reimport_preserves_expired_plaintext_and_stores_desktop_snapshot() {
+        let marker = 1_700_000_000_000_i64;
         let mut accounts = vec![json!({
             "id": "a-1",
             "uid": "uid-1",
@@ -1158,12 +1353,188 @@ mod tests {
         let collected = json!({
             "uid": "uid-1",
             "access_token": {"$wbEncrypted": 1, "envelope": "a"},
+            "refreshedAt": marker,
         });
         let saved = upsert_collected_account(&mut accounts, collected);
 
         assert_eq!(accounts.len(), 1);
-        // 明文已过期：信封接管（切换仍可用，由 WorkBuddy 自解）。
-        assert!(saved.get("access_token").and_then(|v| v.as_str()).is_none());
+        assert_eq!(
+            saved["access_token"], "stale-plain",
+            "过期明文仍是 API 凭据，不得被信封覆盖"
+        );
+        assert_eq!(accounts[0]["access_token"], "stale-plain");
+        assert_eq!(
+            saved["desktop_credentials"]["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "a"})
+        );
+        assert_eq!(saved["desktop_credentials"]["refreshedAt"], marker);
+        assert_eq!(
+            saved["desktop_credentials"]["auth_raw"]["auth"]["lastRefreshTime"], marker,
+            "无 auth_raw 时快照必须带最小代次标记"
+        );
+    }
+
+    #[test]
+    fn effective_auth_account_prefers_newer_desktop_snapshot() {
+        let api_marker = 1_700_000_000_000_i64;
+        let snapshot_marker = api_marker + 60_000;
+        let account = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "domain": "www.codebuddy.cn",
+            "access_token": "API-AT",
+            "refresh_token": "API-RT",
+            "expiresAt": api_marker + 3_600_000,
+            "refreshExpiresAt": api_marker + 86_400_000,
+            "refreshedAt": api_marker,
+            "token_type": "Bearer",
+            "profile_raw": {"nickname": "API 昵称"},
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+                "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+                "expiresAt": snapshot_marker + 3_600_000,
+                "refreshedAt": snapshot_marker,
+                "token_type": "Bearer",
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        assert!(desktop_snapshot_is_newer(&account));
+        let effective = effective_auth_account(&account);
+        assert_eq!(
+            effective["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "ENV-AT"})
+        );
+        assert_eq!(
+            effective["refresh_token"],
+            json!({"$wbEncrypted": 1, "envelope": "ENV-RT"})
+        );
+        assert_eq!(effective["expiresAt"], snapshot_marker + 3_600_000);
+        assert!(
+            effective.get("refreshExpiresAt").is_none(),
+            "快照缺的键不得回退旧 API 值: {effective}"
+        );
+        assert_eq!(effective["refreshedAt"], snapshot_marker);
+        assert_eq!(effective["token_type"], "Bearer");
+        assert_eq!(
+            effective["auth_raw"]["auth"]["lastRefreshTime"],
+            snapshot_marker
+        );
+        // 非凭据字段（uid/profile/domain）仍来自账号记录。
+        assert_eq!(effective["uid"], "uid-1");
+        assert_eq!(effective["domain"], "www.codebuddy.cn");
+        assert_eq!(effective["profile_raw"]["nickname"], "API 昵称");
+        assert_eq!(account["access_token"], "API-AT", "源记录不得被改写");
+    }
+
+    #[test]
+    fn effective_auth_account_uses_plaintext_when_newer() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let api_marker = snapshot_marker + 60_000;
+        let account = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "NEWER-PLAIN-AT",
+            "refresh_token": "NEWER-PLAIN-RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "OLD-ENV-AT"},
+                "refreshedAt": snapshot_marker,
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        assert!(!desktop_snapshot_is_newer(&account));
+        assert_eq!(effective_auth_account(&account), account, "API 明文更新时整份沿用账号记录");
+
+        // 标记相等（非严格更新）→ 仍用 API 明文。
+        let mut equal = account.clone();
+        equal["refreshedAt"] = json!(snapshot_marker);
+        assert!(!desktop_snapshot_is_newer(&equal));
+        assert_eq!(effective_auth_account(&equal)["access_token"], "NEWER-PLAIN-AT");
+
+        // 快照无标记 → 永不判更新。
+        let mut no_marker = account.clone();
+        no_marker["desktop_credentials"] =
+            json!({"access_token": {"$wbEncrypted": 1, "envelope": "x"}});
+        assert!(!desktop_snapshot_is_newer(&no_marker));
+        assert_eq!(effective_auth_account(&no_marker)["access_token"], "NEWER-PLAIN-AT");
+
+        // API 无标记而快照有 → 快照更新。
+        let mut api_without_marker = account.clone();
+        api_without_marker.as_object_mut().unwrap().remove("refreshedAt");
+        assert!(desktop_snapshot_is_newer(&api_without_marker));
+        assert_eq!(
+            effective_auth_account(&api_without_marker)["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "OLD-ENV-AT"})
+        );
+    }
+
+    #[test]
+    fn snapshot_from_record_requires_access_token_and_keeps_marker() {
+        // access_token 是必备项：缺失/空串/普通对象都不构成快照。
+        for record in [
+            json!({"uid": "uid-1", "refresh_token": "RT", "refreshedAt": 123}),
+            json!({"uid": "uid-1", "access_token": "  ", "refreshedAt": 123}),
+            json!({"uid": "uid-1", "access_token": {"value": "not-envelope"}, "refreshedAt": 123}),
+        ] {
+            assert!(
+                snapshot_from_record(&record).is_null(),
+                "不得凭空构造快照: {record}"
+            );
+        }
+
+        // 只取 7 个凭据键，不把 uid/nickname/id 等账号字段带进快照；
+        // 无 auth_raw 时用 refreshedAt 生成最小代次标记。
+        let marker = 1_700_000_000_000_i64;
+        let snapshot = snapshot_from_record(&json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "nickname": "不落快照",
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "expiresAt": marker + 3_600_000,
+            "refreshExpiresAt": marker + 86_400_000,
+            "refreshedAt": marker,
+            "token_type": "Bearer",
+        }));
+        assert_eq!(
+            snapshot["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "ENV-AT"})
+        );
+        assert_eq!(
+            snapshot["refresh_token"],
+            json!({"$wbEncrypted": 1, "envelope": "ENV-RT"})
+        );
+        assert_eq!(snapshot["expiresAt"], marker + 3_600_000);
+        assert_eq!(snapshot["refreshExpiresAt"], marker + 86_400_000);
+        assert_eq!(snapshot["refreshedAt"], marker);
+        assert_eq!(snapshot["token_type"], "Bearer");
+        assert_eq!(
+            snapshot["auth_raw"],
+            json!({"auth": {"lastRefreshTime": marker}})
+        );
+        assert!(snapshot.get("uid").is_none());
+        assert!(snapshot.get("nickname").is_none());
+        assert!(snapshot.get("id").is_none());
+        assert_eq!(credentials_marker(&snapshot), Some(marker));
+
+        // refreshedAt<=0 不写入；已有 auth_raw 原样保留（代次标记来自它）。
+        let snapshot = snapshot_from_record(&json!({
+            "uid": "uid-1",
+            "access_token": "PLAIN-AT",
+            "refreshedAt": 0,
+            "auth_raw": {"auth": {"lastRefreshTime": marker}},
+        }));
+        assert!(snapshot.get("refreshedAt").is_none(), "0 不得写入快照: {snapshot}");
+        assert_eq!(
+            snapshot["auth_raw"],
+            json!({"auth": {"lastRefreshTime": marker}})
+        );
+        assert_eq!(credentials_marker(&snapshot), Some(marker));
+
+        // 既无 auth_raw 又无 refreshedAt：不伪造 auth_raw。
+        let snapshot = snapshot_from_record(&json!({"access_token": "AT"}));
+        assert!(snapshot.get("auth_raw").is_none());
+        assert_eq!(snapshot["access_token"], "AT");
     }
 
     #[test]
