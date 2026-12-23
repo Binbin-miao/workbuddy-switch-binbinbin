@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-switch-darwin-x64",
-  "version": "0.1.94",
+  "version": "0.1.95",
   "description": "workbuddy-switch platform binary (darwin-x64)",
   "os": [
     "darwin"
