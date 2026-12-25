@@ -932,6 +932,8 @@ export interface CreditExpiry {
   resources?: CreditResource[];
   /** 企业配额不限量：数字字段为 null、资源列表为空，不当作 0 展示。 */
   unlimited?: boolean;
+  /** 明文凭据已被客户端托管（旧明文失效）：展示中性托管提示，不按红色错误处理。 */
+  managed?: boolean;
   error?: string;
 }
 

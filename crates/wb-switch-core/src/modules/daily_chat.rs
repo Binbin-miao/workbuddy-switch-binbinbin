@@ -223,6 +223,10 @@ fn parse_streak_days(resp: &Value) -> Result<i64, String> {
 
 /// 读服务端连登天数：`GET {growth_base}/activity/growth/streak`。
 async fn read_streak_days(account: &Value) -> Result<i64, String> {
+    // 信封凭据 / 旧明文代次落后于桌面快照：回读也绝不拿旧令牌发请求。
+    if let Some(err) = crate::modules::account::envelope_token_error(account) {
+        return Err(err);
+    }
     let url = format!("{}/activity/growth/streak", growth_base(account));
     let mut headers = crate::modules::account::build_auth_headers(account);
     // 与同域调用（`growth_tasks` 的 `/v2/chat/completions`）对齐，补两个成长域头。
@@ -307,6 +311,17 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
 
     for (index, (key, account, phrase)) in pending.into_iter().enumerate() {
         let email = crate::modules::account::account_display_name(&account);
+        // 信封凭据 / 旧明文代次落后于桌面快照：连 ensure_fresh_token 与回读都不跑，
+        // 直接记一次失败（与下方失败行同键同形），避免旧令牌触发 401 与会话吊销。
+        // 只写结果不写日志：`sent_today` 只看成功行，下一轮会自然重试。
+        if let Some(error) = crate::modules::account::envelope_token_error(&account) {
+            failed += 1;
+            results.push(json!({
+                "email": email, "phrase": phrase, "ok": false, "error": error,
+                "verify": verify_state(None, None), "daysAfter": Value::Null,
+            }));
+            continue;
+        }
         // 每个账号单独成一个任务再 await：任一账号 panic 只会变成 `JoinError`，损失这一个
         // 账号；inline await 则是整个 `ensure_sent_today` unwind，顺着 `run_checkin_cycle`
         // 打穿 src-tauri 的后台 loop（无 catch_unwind、无外层重启）→ 签到一起停摆。
@@ -545,5 +560,96 @@ mod tests {
         assert_eq!(verify_state(None, Some(2)), "unknown");
         assert_eq!(verify_state(Some(2), None), "unknown");
         assert_eq!(verify_state(None, None), "unknown");
+    }
+
+    /// 旧明文 + 快照新：连登回读在发请求前短路，返回可读托管提示。
+    #[tokio::test]
+    async fn stale_plaintext_streak_read_short_circuits_with_managed_message() {
+        let api_marker = 1_700_000_000_000_i64;
+        let stale = json!({
+            "id": "stale-plain",
+            "variant": "cn",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        let err = read_streak_days(&stale)
+            .await
+            .expect_err("旧明文+快照新不得发连登回读请求");
+        assert!(err.contains("托管"), "应是托管提示：{err}");
+        assert!(!err.contains("OLD_AT"), "错误文案不得泄露 token：{err}");
+    }
+
+    /// 把 `WB_SWITCH_HOME` 指向临时目录并在 drop 时还原：测试绝不读写真实 `~/.wb-switch`。
+    struct HomeGuard {
+        previous: Option<std::ffi::OsString>,
+        root: PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "wb-daily-chat-{label}-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { previous, root }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, value),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 旧明文 + 快照新：`ensure_sent_today` 对该账号不发任何请求，逐账号记失败并带托管提示，
+    /// 且不伪造成功记录（下一轮仍会重试）。
+    #[tokio::test]
+    async fn ensure_sent_today_skips_managed_account_without_request() {
+        let _home = HomeGuard::new("managed-skip");
+        let api_marker = 1_700_000_000_000_i64;
+        let stale = json!({
+            "id": "stale-plain-daily",
+            "nickname": "托管测试号",
+            "variant": "cn",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        let value = ensure_sent_today(vec![stale], 0).await;
+        assert_eq!(value["sent"], 0);
+        assert_eq!(value["failed"], 1);
+        let results = value["results"].as_array().expect("results 应为数组");
+        assert_eq!(results.len(), 1);
+        let row = &results[0];
+        // 与既有失败行同键同形（verify 来自 verify_state(None, None)）。
+        assert_eq!(row["email"], "托管测试号");
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["verify"], "unknown");
+        assert!(row["daysAfter"].is_null());
+        let error = row["error"].as_str().expect("失败行应带 error");
+        assert!(error.contains("托管"), "失败原因应是托管提示：{error}");
+        assert!(!error.contains("OLD_AT"), "失败原因不得泄露 token：{error}");
+
+        // 不写成功记录：日志为空，`sent_today` 不认为今天已发。
+        let logs = load_logs();
+        assert!(logs.is_empty(), "托管账号不应落任何日志：{logs:?}");
+        assert!(!sent_today(&logs, "stale-plain-daily", &today_str()));
     }
 }

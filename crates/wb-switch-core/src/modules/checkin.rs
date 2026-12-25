@@ -200,6 +200,36 @@ fn status_from_response(resp: &Value) -> Option<Value> {
     }))
 }
 
+/// 网关 HTML 401/403 归一为可读文案：`normalize_error_body` 折出的中文短句、原始
+/// HTML 片段或空 message 且状态码为 401/403 时，改为可操作的重新登录提示；
+/// 其它业务文案原样返回。
+fn normalize_gateway_auth_message(code: i64, message: &str) -> String {
+    if !matches!(code, 401 | 403) {
+        return message.to_string();
+    }
+    let trimmed = message.trim();
+    let is_gateway_html = message.contains("服务端返回 HTML 错误页") || {
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("<html") || lower.starts_with("<!doctype") || lower.starts_with("<head")
+    };
+    if trimmed.is_empty() || is_gateway_html {
+        format!("账号凭据无效或已过期，请重新登录（HTTP {code}）")
+    } else {
+        message.to_string()
+    }
+}
+
+/// 归一响应 message：message 缺失（或为空）时按空串参与网关归一 —— 这样
+/// `{"code":401}` 无 message 也能归一成重新登录提示；归一结果仍为空才回落 `code=<code>`。
+fn checkin_message(code: i64, raw_message: &str) -> String {
+    let normalized = normalize_gateway_auth_message(code, raw_message);
+    if normalized.is_empty() {
+        format!("code={code}")
+    } else {
+        normalized
+    }
+}
+
 /// 查询签到状态：新接口 checkin-activity-status，失败回退 checkin-status。
 ///
 /// `checkin-activity-status` / `checkin-status` 是**国内版专有**接口；国际版没有
@@ -216,13 +246,14 @@ pub async fn get_checkin_status(account: &Value) -> Value {
             return status;
         }
         let code2 = resp2.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let raw_message = resp2
+            .get("message")
+            .or_else(|| resp2.get("msg"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         return json!({
             "ok": false,
-            "error": resp2.get("message")
-                .or_else(|| resp2.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(&format!("code={code2}"))
-                .to_string(),
+            "error": checkin_message(code2, raw_message),
         });
     }
     json!({
@@ -260,20 +291,21 @@ pub async fn perform_checkin(account: &Value) -> Value {
     if code == 0 || code == 200 {
         return json!({"ok": true, "raw": resp.get("data").cloned().unwrap_or_else(|| json!({}))});
     }
-    let msg = resp
+    let raw_msg = resp
         .get("message")
         .or_else(|| resp.get("msg"))
         .and_then(|v| v.as_str())
-        .unwrap_or(&format!("code={code}"))
-        .to_string();
+        .unwrap_or("");
+    let msg = checkin_message(code, raw_msg);
     // 幂等业务码（已签到）保持既有 `already` 语义，两档位一致。
-    if msg.contains("已签到") || msg.to_lowercase().contains("repeat") {
+    // 判据用归一前的原始 message：归一文案里带「已过期」等词，会被下面的 inactive 分支误判。
+    if raw_msg.contains("已签到") || raw_msg.to_lowercase().contains("repeat") {
         return json!({"ok": true, "already": true, "message": msg});
     }
     // 国际版「功能未开启 / 未开放 / 已过期 / inactive」= 该档位未开放签到，
     // 归类为新增结果 `inactive`：绝不伪造成 success。仅对国际版生效，
-    // 国内版保持既有 error 归类（零回归）。
-    if variant == WbVariant::Ai && is_inactive_message(&msg) {
+    // 国内版保持既有 error 归类（零回归）。同样按归一前的原始 message 判定。
+    if variant == WbVariant::Ai && is_inactive_message(raw_msg) {
         return json!({"ok": false, "inactive": true, "message": msg});
     }
     json!({"ok": false, "error": msg})
@@ -895,6 +927,14 @@ pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -
     summary
 }
 
+/// 日常对话目标账号：允许自动签到，且凭据可用。
+///
+/// 纯信封账号与「旧明文落后于桌面快照」的托管账号都由 [`envelope_token_error`]
+/// 统一拦下，与签到请求 / daily_chat 的守卫同口径。
+fn daily_chat_target(account: &Value, cfg: &Value) -> bool {
+    allows_auto_checkin(account, cfg) && envelope_token_error(account).is_none()
+}
+
 /// 签到后是否要顺手发「日常对话」，以及给谁发。
 ///
 /// 与自动签到同一批账号（国内版、未被排除）：活跃地图要求「当天完成一次对话」，
@@ -905,7 +945,7 @@ async fn maybe_daily_chat(accounts: &[Value], cfg: &Value) -> Option<Value> {
     }
     let targets: Vec<Value> = accounts
         .iter()
-        .filter(|account| allows_auto_checkin(account, cfg))
+        .filter(|account| daily_chat_target(account, cfg))
         .cloned()
         .collect();
     if targets.is_empty() {
@@ -961,6 +1001,152 @@ mod tests {
         assert_eq!(resp["code"], -2);
         let msg = resp["message"].as_str().expect("message 应为字符串");
         assert!(msg.contains("信封"), "错误文案应可读：{msg}");
+    }
+
+    /// 网关 HTML 401/403 归一为可读文案；普通业务文案保持不变。
+    #[test]
+    fn normalize_gateway_auth_message_rewrites_only_gateway_auth_errors() {
+        assert_eq!(
+            normalize_gateway_auth_message(401, "服务端返回 HTML 错误页：401 Authorization Required"),
+            "账号凭据无效或已过期，请重新登录（HTTP 401）"
+        );
+        assert_eq!(
+            normalize_gateway_auth_message(403, "<html><head><title>403 Forbidden</title></head></html>"),
+            "账号凭据无效或已过期，请重新登录（HTTP 403）"
+        );
+        assert_eq!(
+            normalize_gateway_auth_message(401, "  "),
+            "账号凭据无效或已过期，请重新登录（HTTP 401）"
+        );
+
+        // 普通业务文案（含 401/403 下的 JSON 业务错误）不修改。
+        for (code, message) in [
+            (500, "服务端返回 HTML 错误页：500 Internal Server Error"),
+            (401, "invalid_grant: refresh token revoked"),
+            (403, "今日已签到"),
+            (400, ""),
+        ] {
+            assert_eq!(normalize_gateway_auth_message(code, message), message);
+        }
+    }
+
+    /// `{"code":401}` 无 message：缺失 message 按空串参与归一 → 仍给出重新登录提示；
+    /// 非鉴权码才会回落到 `code=<code>`。
+    #[test]
+    fn missing_message_auth_errors_normalize_and_keep_code_fallback() {
+        assert_eq!(
+            normalize_gateway_auth_message(401, ""),
+            "账号凭据无效或已过期，请重新登录（HTTP 401）"
+        );
+        assert_eq!(
+            checkin_message(401, ""),
+            "账号凭据无效或已过期，请重新登录（HTTP 401）"
+        );
+        assert_eq!(
+            checkin_message(403, "  "),
+            "账号凭据无效或已过期，请重新登录（HTTP 403）"
+        );
+        // 非鉴权码无 message：保持既有 code=<code> 兜底。
+        assert_eq!(checkin_message(500, ""), "code=500");
+        assert_eq!(checkin_message(-1, ""), "code=-1");
+        // 有 message 且非网关形态：原样透传。
+        assert_eq!(checkin_message(400, "今日已签到"), "今日已签到");
+        assert_eq!(checkin_message(401, "invalid_grant"), "invalid_grant");
+    }
+
+    /// AI 分支的 inactive 判定只看归一前原始 message：网关 401 归一文案虽含「已过期」，
+    /// 但原始 HTML / 空 message 不属 inactive，绝不能被误判为 inactive。
+    #[test]
+    fn normalized_auth_message_is_not_treated_as_inactive() {
+        for raw in [
+            "服务端返回 HTML 错误页：401 Authorization Required",
+            "<html><head><title>401 Authorization Required</title></head></html>",
+            "",
+        ] {
+            let normalized = checkin_message(401, raw);
+            assert!(
+                normalized.contains("已过期"),
+                "归一文案本身带 inactive 词表关键字：{normalized}"
+            );
+            assert!(
+                !is_inactive_message(raw),
+                "原始 message 不是 inactive，不得误判：{raw:?}"
+            );
+        }
+        // 对照：真正的国际版业务文案仍按原逻辑命中 inactive。
+        assert!(is_inactive_message("签到活动已过期"));
+    }
+
+    /// 明文旧 + 快照新：签到入口也必须在发请求前短路，返回可读托管提示。
+    #[tokio::test]
+    async fn stale_plaintext_checkin_short_circuits_with_managed_message() {
+        let api_marker = 1_700_000_000_000_i64;
+        let account = json!({
+            "id": "stale-plain",
+            "variant": "cn",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        let result = perform_checkin(&account).await;
+        assert_eq!(result["ok"], false);
+        let err = result["error"].as_str().expect("error 应为字符串");
+        assert!(err.contains("托管"), "错误文案应说明托管态：{err}");
+        assert!(!err.contains("OLD_AT"), "错误文案不得泄露 token：{err}");
+
+        let status = get_checkin_status(&account).await;
+        assert_eq!(status["ok"], false);
+        let status_err = status["error"].as_str().expect("error 应为字符串");
+        assert!(status_err.contains("托管"), "状态查询同样短路：{status_err}");
+    }
+
+    /// 日常对话目标过滤：纯信封与「旧明文 + 快照新」账号都必须排除（与签到请求守卫同口径）。
+    #[test]
+    fn daily_chat_target_excludes_envelope_and_stale_plaintext_accounts() {
+        let cfg = json!({"chat_on_checkin": true});
+        let api_marker = 1_700_000_000_000_i64;
+        let normal = json!({
+            "id": "plain-ok",
+            "variant": "cn",
+            "access_token": "AT",
+            "refresh_token": "RT",
+            "refreshedAt": api_marker,
+        });
+        assert!(daily_chat_target(&normal, &cfg));
+
+        let stale_plaintext = json!({
+            "id": "stale-plain",
+            "variant": "cn",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        assert!(!daily_chat_target(&stale_plaintext, &cfg));
+
+        let envelope_only = json!({
+            "id": "envelope-only",
+            "variant": "cn",
+            "access_token": {"$wbEncrypted": true, "envelope": "…"},
+        });
+        assert!(!daily_chat_target(&envelope_only, &cfg));
+
+        // 排除名单与不支持签到的档位同样不进入日常对话目标。
+        assert!(!daily_chat_target(
+            &normal,
+            &json!({"excluded_account_ids": ["plain-ok"]})
+        ));
+        assert!(!daily_chat_target(
+            &json!({"id": "ai-1", "variant": "ai"}),
+            &cfg
+        ));
     }
 
     #[tokio::test]

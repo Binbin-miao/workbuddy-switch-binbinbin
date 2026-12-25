@@ -446,6 +446,10 @@ async fn chat_with_prompt_inner(
     prompt: &str,
     model: &str,
 ) -> Result<(String, String), String> {
+    // 信封凭据 / 旧明文代次落后于桌面快照：发请求前就短路，避免旧令牌触发 401 与会话吊销。
+    if let Some(err) = envelope_token_error(account) {
+        return Err(err);
+    }
     let conversation_id = new_conversation_id();
     let body = json!({
         "model": model,
@@ -528,6 +532,10 @@ async fn market_experts(
     expert_type: &str,
     keyword: Option<&str>,
 ) -> Result<Vec<MarketExpert>, String> {
+    // 信封凭据 / 旧明文代次落后于桌面快照：发请求前就短路，避免旧令牌触发 401 与会话吊销。
+    if let Some(err) = envelope_token_error(account) {
+        return Err(err);
+    }
     let mut body = Map::new();
     body.insert("page".into(), json!(1));
     body.insert("page_size".into(), json!(20));
@@ -1858,5 +1866,53 @@ mod tests {
             { "task_code": "t", "title": "x", "jump_url": "workbuddy://expert" }
         ]}));
         assert_eq!(tasks[0].jump_url, "workbuddy://expert");
+    }
+
+    /// 旧明文 + 快照新：真实对话与专家市场都必须在发请求前短路，返回可读托管提示。
+    /// 若守卫失效，这两个用例会真实发起网络请求（故断言「未发请求」即返回 Err）。
+    #[tokio::test]
+    async fn stale_plaintext_chat_and_market_short_circuit_with_managed_message() {
+        let api_marker = 1_700_000_000_000_i64;
+        let stale_plain = json!({
+            "id": "stale-plain",
+            "variant": "cn",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        let err = chat_with_prompt(&stale_plain, "你好")
+            .await
+            .expect_err("旧明文+快照新必须拦截对话");
+        assert!(err.contains("托管"), "对话应返回托管提示：{err}");
+        assert!(!err.contains("OLD_AT"), "错误文案不得泄露 token：{err}");
+
+        let market_err = market_experts_public(&stale_plain, "agent", None)
+            .await
+            .expect_err("旧明文+快照新必须拦截专家市场");
+        assert!(market_err.contains("托管"), "专家市场应返回托管提示：{market_err}");
+    }
+
+    /// 信封凭据同样在发请求前短路，走原有信封文案。
+    #[tokio::test]
+    async fn envelope_account_chat_and_market_short_circuit_with_envelope_message() {
+        let envelope = json!({
+            "id": "envelope-only",
+            "variant": "cn",
+            "access_token": {"$wbEncrypted": true, "envelope": "…"},
+            "refresh_token": {"$wbEncrypted": true, "envelope": "…"},
+        });
+        let err = chat_with_prompt(&envelope, "你好")
+            .await
+            .expect_err("信封凭据必须拦截对话");
+        assert!(err.contains("信封"), "信封走原文案：{err}");
+
+        let market_err = market_experts_public(&envelope, "agent", None)
+            .await
+            .expect_err("信封凭据必须拦截专家市场");
+        assert!(market_err.contains("信封"), "信封走原文案：{market_err}");
     }
 }

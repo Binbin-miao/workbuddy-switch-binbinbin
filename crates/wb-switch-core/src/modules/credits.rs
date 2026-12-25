@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, enterprise_id_of, envelope_token_error,
-    is_enterprise_account, variant_of,
+    account_display_name, build_auth_headers, desktop_snapshot_is_newer, enterprise_id_of,
+    envelope_token_error, is_envelope, is_enterprise_account, variant_of,
 };
 use crate::modules::config::{
     http_request, is_route_missing, load_checkin_config, now_ms, CHECKIN_API_PREFIX,
@@ -297,15 +297,34 @@ fn resource_summary(raw: &Value, now: i64) -> Value {
     })
 }
 
+/// 网关（APISIX / openresty 等）返回整页 HTML 时，`normalize_error_body` 折出的中文
+/// 文案或原始 HTML 片段；或响应没有给出任何 message。这类 401/403 与业务无关。
+fn is_gateway_html_or_empty_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || message.contains("服务端返回 HTML 错误页") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<html") || lower.starts_with("<!doctype") || lower.starts_with("<head")
+}
+
 fn response_error(response: &Value) -> String {
     let nested = response.get("data").filter(|value| value.is_object());
     let code = response_code(response).unwrap_or(-1);
-    response
+    let message_field = response
         .get("message")
         .or_else(|| response.get("msg"))
         .or_else(|| nested.and_then(|value| value.get("message")))
         .or_else(|| nested.and_then(|value| value.get("msg")))
-        .and_then(|value| value.as_str())
+        .and_then(|value| value.as_str());
+    // 网关 HTML 401/403 不再原样回显「服务端返回 HTML 错误页：401 Authorization Required」，
+    // 统一成可操作的可读文案。
+    if matches!(code, 401 | 403)
+        && is_gateway_html_or_empty_message(message_field.unwrap_or_default())
+    {
+        return format!("账号凭据无效或已过期，请重新登录（HTTP {code}）");
+    }
+    message_field
         .filter(|message| !message.trim().is_empty())
         .map(|message| message.chars().take(160).collect::<String>())
         .unwrap_or_else(|| format!("积分查询失败（code={code}）"))
@@ -771,12 +790,18 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
     // 加密信封凭据短路：明文解不出来，任何请求都只会发出空 Bearer 并换回网关 401。
     // 本入口同时覆盖新三路接口与旧接口回退两条取数链路，不再空跑请求。
     if let Some(error) = envelope_token_error(account) {
-        return json!({
+        let mut result = json!({
             "ok": false,
             "accountId": account.get("id").cloned().unwrap_or(Value::Null),
             "accountName": account_display_name(account),
             "error": error,
         });
+        // 明文代次落后于桌面快照：前端据此用中性托管提示，而非红色错误。
+        // 信封态维持原结构（不带 managed）。
+        if !is_envelope(account, "access_token") && desktop_snapshot_is_newer(account) {
+            result["managed"] = json!(true);
+        }
+        return result;
     }
 
     let now = now_ms();
@@ -1044,6 +1069,68 @@ mod tests {
         assert_eq!(resp["accountId"], "envelope-only");
         let msg = resp["error"].as_str().expect("error 应为字符串");
         assert!(msg.contains("信封"), "错误文案应可读：{msg}");
+        assert!(resp.get("managed").is_none(), "信封态不带 managed 标记");
+    }
+
+    /// 网关 HTML 401/403 归一为可读文案；非网关业务错误保留原 message。
+    #[test]
+    fn response_error_normalizes_gateway_html_auth_errors() {
+        for code in [401, 403] {
+            let normalized = response_error(&json!({
+                "code": code,
+                "message": "服务端返回 HTML 错误页：401 Authorization Required",
+            }));
+            assert!(
+                normalized.contains("重新登录"),
+                "{code} 应给出重新登录指引：{normalized}"
+            );
+            assert!(!normalized.contains("HTML"), "不得回显 HTML：{normalized}");
+            assert!(
+                normalized.contains(&format!("HTTP {code}")),
+                "文案应带 HTTP 状态：{normalized}"
+            );
+
+            // 原始 HTML 片段与空 message 同口径。
+            let raw_html = response_error(&json!({"code": code, "message": "<html><head><title>403</title></head></html>"}));
+            assert_eq!(raw_html, format!("账号凭据无效或已过期，请重新登录（HTTP {code}）"));
+            let empty = response_error(&json!({"code": code, "message": "  "}));
+            assert_eq!(empty, format!("账号凭据无效或已过期，请重新登录（HTTP {code}）"));
+        }
+
+        // 非网关 JSON 401 保留原 message。
+        assert_eq!(
+            response_error(&json!({"code": 401, "message": "invalid_grant: refresh token revoked"})),
+            "invalid_grant: refresh token revoked"
+        );
+        // 非 401/403 的 HTML 文案保持原逻辑。
+        assert!(response_error(&json!({"code": 500, "message": "服务端返回 HTML 错误页：500 Internal Server Error"}))
+            .contains("HTML"));
+    }
+
+    /// 明文旧 + 快照新：get_credit_expiry 返回 managed: true 的可读托管提示，
+    /// 在发请求前短路（纯内存对象断言）。
+    #[tokio::test]
+    async fn get_credit_expiry_marks_stale_plaintext_managed_without_request() {
+        let api_marker = 1_700_000_000_000_i64;
+        let account = json!({
+            "id": "stale-plain",
+            "nickname": "托管测试号",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": api_marker + 60_000,
+            },
+        });
+        let resp = get_credit_expiry(&account).await;
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["managed"], true);
+        assert_eq!(resp["accountId"], "stale-plain");
+        assert_eq!(resp["accountName"], "托管测试号");
+        let msg = resp["error"].as_str().expect("error 应为字符串");
+        assert!(msg.contains("托管"), "文案应说明托管态：{msg}");
+        assert!(!msg.contains("OLD_AT"), "错误文案不得泄露 token：{msg}");
     }
 
     #[test]

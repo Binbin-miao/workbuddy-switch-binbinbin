@@ -9,6 +9,7 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  Info,
   Loader2,
   Sparkles,
   RefreshCw,
@@ -888,8 +889,18 @@ function ResourceBreakdown({ credit, loading }: { credit?: CreditExpiry; loading
   }
   if (!credit.ok) {
     return (
-      <div className="flex items-start gap-2 px-4 py-8 text-sm text-destructive sm:px-5">
-        <CircleAlert className="mt-0.5 size-4 shrink-0" />
+      <div
+        className={
+          credit.managed === true
+            ? "flex items-start gap-2 px-4 py-8 text-sm text-muted-foreground sm:px-5"
+            : "flex items-start gap-2 px-4 py-8 text-sm text-destructive sm:px-5"
+        }
+      >
+        {credit.managed === true ? (
+          <Info className="mt-0.5 size-4 shrink-0" />
+        ) : (
+          <CircleAlert className="mt-0.5 size-4 shrink-0" />
+        )}
         <span>{credit.error || "积分资源查询失败"}</span>
       </div>
     );

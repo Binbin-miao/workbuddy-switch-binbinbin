@@ -1143,26 +1143,56 @@ async fn send_json(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
+            // 必须在读 body 前取头：body 消费后响应头不再可用。
+            // 同名头可能有多条：全部保留，任一条报 Bearer invalid/expired 即提升。
+            let www_authenticate: Vec<String> = resp
+                .headers()
+                .get_all(reqwest::header::WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .map(str::to_string)
+                .collect();
             let text = resp.text().await.unwrap_or_default();
             if status.is_success() {
                 serde_json::from_str(&text).unwrap_or(Value::Null)
             } else {
-                error_response_from_body(status.as_u16(), &text)
+                error_response_from_body_with_auth(status.as_u16(), &text, &www_authenticate)
             }
         }
         Err(e) => json!({"code": -1, "message": e.to_string()}),
     }
 }
 
-/// 非 2xx 响应统一成可分级对象。
+/// 非 2xx 响应统一成可分级对象（无响应头版本，等价于不带 `WWW-Authenticate`）。
 ///
 /// - JSON 对象错误体：保留原字段并补 `http_status`（业务 code 如 12153 不能丢）；
 /// - 非 JSON 错误体（典型是网关整页 HTML）：构造 `code/message/http_status`；
 /// - HTML 响应额外标 `html_response=true`：`normalize_error_body` 会把 HTML 折成
 ///   中文短句，分类若只看 `code` 会把网关 401 误判成业务吊销。
+///
+/// 网关 `WWW-Authenticate` 提升语义见 [`error_response_from_body_with_auth`]。
+#[cfg(test)]
 fn error_response_from_body(status: u16, text: &str) -> Value {
+    error_response_from_body_with_auth(status, text, &[])
+}
+
+/// 非 2xx 响应统一成可分级对象，并视 `WWW-Authenticate` 响应头提升吊销语义。
+///
+/// APISIX/3.9.1 等网关在会话被吊销时返回 `HTTP 401` + 整页 HTML，同时带
+/// `WWW-Authenticate: Bearer realm="copilot", error="invalid_token", …`。只看
+/// `html_response` 会把它当临时故障，因此当且仅当 `status == 401`、正文是 HTML
+/// 且响应头报了 `Bearer` 的 `invalid_token` / `expired_token` 时额外：
+/// - `message` 改为可操作的中文提示；
+/// - 写入 `auth_invalid_token=true`（供刷新失败分级判为吊销）。
+/// 其余情况（无头、非 Bearer、其它 error、403、5xx、JSON 响应体）行为不变。
+/// `WWW-Authenticate` 中任一同名头报了 `Bearer` invalid/expired 即提升。
+fn error_response_from_body_with_auth(
+    status: u16,
+    text: &str,
+    www_authenticate: &[String],
+) -> Value {
     let is_html = text.trim_start().starts_with('<');
-    match serde_json::from_str::<Value>(text) {
+    let mut response = match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(mut map)) => {
             map.insert("http_status".to_string(), json!(status));
             if is_html {
@@ -1181,7 +1211,138 @@ fn error_response_from_body(status: u16, text: &str) -> Value {
             }
             response
         }
+    };
+    if status == 401
+        && is_html
+        && www_authenticate
+            .iter()
+            .any(|header| www_authenticate_reports_invalid_bearer(Some(header.as_str())))
+    {
+        if let Some(map) = response.as_object_mut() {
+            map.insert(
+                "message".to_string(),
+                json!("登录已失效，请重新登录（HTTP 401）"),
+            );
+            map.insert("auth_invalid_token".to_string(), json!(true));
+        }
     }
+    response
+}
+
+/// 在引号外按 `delimiter` 切分响应头（引号内的逗号属于参数值本身）。
+fn split_header_outside_quotes(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            c if c == delimiter && !in_quotes => {
+                parts.push(&input[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+/// 解析 `key=value` 的参数值（值可带引号，引号内支持反斜杠转义），返回 `(值, 剩余)`。
+fn parse_auth_param_value(rest: &str) -> Option<(&str, &str)> {
+    let trimmed = rest.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => return Some((&after_open[..idx], &after_open[idx + 1..])),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let end = trimmed
+        .find(|c: char| c.is_whitespace() || c == ',')
+        .unwrap_or(trimmed.len());
+    (end > 0).then(|| (&trimmed[..end], &trimmed[end..]))
+}
+
+/// 去掉鉴权参数之间的空白与逗号分隔。
+fn trim_auth_separators(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || c == ',')
+}
+
+/// 扫描单个 challenge 片段（逗号分隔后的一段），命中 Bearer 的
+/// `error=invalid_token` / `error=expired_token` 返回 true。
+fn scan_auth_segment(segment: &str, in_bearer: &mut bool) -> bool {
+    let mut rest = trim_auth_separators(segment);
+    if rest.is_empty() {
+        return false;
+    }
+    let token_end = rest
+        .find(|c: char| c.is_whitespace() || c == '=' || c == ',')
+        .unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    let after_token = rest[token_end..].trim_start();
+    // 首 token 后紧跟 `=` 是当前 challenge 的参数（沿用上一个 scheme）；
+    // 否则首 token 是 scheme 名（Bearer / Basic …）。
+    if !after_token.starts_with('=') {
+        *in_bearer = token.eq_ignore_ascii_case("bearer");
+        rest = after_token;
+    }
+    if !*in_bearer {
+        return false;
+    }
+    while !rest.is_empty() {
+        rest = trim_auth_separators(rest);
+        if rest.is_empty() {
+            break;
+        }
+        let key_end = rest
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        let after_key = rest[key_end..].trim_start();
+        let Some(after_eq) = after_key.strip_prefix('=') else {
+            break;
+        };
+        let Some((value, tail)) = parse_auth_param_value(after_eq) else {
+            break;
+        };
+        if key.eq_ignore_ascii_case("error")
+            && (value.eq_ignore_ascii_case("invalid_token")
+                || value.eq_ignore_ascii_case("expired_token"))
+        {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+/// `WWW-Authenticate` 是否带有 `Bearer` 的 `invalid_token` / `expired_token` 鉴权错误。
+///
+/// 大小写不敏感；兼容带引号 / 不带引号的值、逗号或空白分隔的参数、以及多个 challenge
+/// （如 `Basic realm="a", Bearer error="invalid_token"`）。其它方案、其它 error、缺失或空头 → false。
+fn www_authenticate_reports_invalid_bearer(header: Option<&str>) -> bool {
+    let Some(raw) = header else {
+        return false;
+    };
+    let mut in_bearer = false;
+    split_header_outside_quotes(raw, ',')
+        .into_iter()
+        .any(|segment| scan_auth_segment(segment, &mut in_bearer))
 }
 
 /// 非 JSON 错误响应体归一化：网关（openresty / APISIX 等）的 401/5xx 常返回
@@ -1328,6 +1489,116 @@ mod tests {
         assert_eq!(plain_err["message"], "upstream unavailable");
         assert_eq!(plain_err["http_status"], 502);
         assert!(plain_err.get("html_response").is_none());
+    }
+
+    #[test]
+    fn www_authenticate_reports_invalid_bearer_matches_bearer_invalid_or_expired_token() {
+        // 本机实测 APISIX/3.9.1 吊销响应头。
+        for header in [
+            r#"Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again""#,
+            r#"Bearer realm="copilot", error="expired_token""#,
+            r#"Bearer realm="copilot", error=expired_token"#,
+            "Bearer error=invalid_token",
+            r#"bearer ERROR="Invalid_Token""#,
+            r#"Basic realm="a", Bearer error="invalid_token""#,
+            r#"Bearer realm="a" error="expired_token""#,
+            r#"Bearer, error="invalid_token""#,
+        ] {
+            assert!(
+                www_authenticate_reports_invalid_bearer(Some(header)),
+                "应识别为 Bearer invalid/expired_token：{header}"
+            );
+        }
+
+        for header in [
+            None,
+            Some(""),
+            Some(r#"Basic realm="x""#),
+            Some(r#"Bearer realm="x", error="insufficient_scope""#),
+            Some(r#"Bearer realm="x""#),
+            Some(r#"Basic realm="x", error="invalid_token""#),
+            Some(r#"Bearer realm="a", Digest realm="b", error="invalid_token""#),
+            Some(r#"Bearer realm="a,b", error="other""#),
+        ] {
+            assert!(
+                !www_authenticate_reports_invalid_bearer(header),
+                "不应识别为 Bearer invalid/expired_token：{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_response_body_with_auth_promotes_revoked_bearer_html_401() {
+        let html = "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n\
+                    <body>\r\n<center><h1>401 Authorization Required</h1></center>\r\n\
+                    <hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+        let header = r#"Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again""#;
+
+        // 401 + 网关 HTML + Bearer invalid_token → 提升为登录已失效。
+        let promoted = error_response_from_body_with_auth(401, html, &[header.to_string()]);
+        assert_eq!(promoted["code"], 401);
+        assert_eq!(promoted["http_status"], 401);
+        assert_eq!(promoted["html_response"], true);
+        assert_eq!(promoted["auth_invalid_token"], true);
+        assert_eq!(promoted["message"], "登录已失效，请重新登录（HTTP 401）");
+
+        // 同 HTML 无响应头：保持旧文案，不产生吊销标记。
+        let plain = error_response_from_body_with_auth(401, html, &[]);
+        assert_eq!(
+            plain["message"],
+            "服务端返回 HTML 错误页：401 Authorization Required"
+        );
+        assert_eq!(plain["html_response"], true);
+        assert!(plain.get("auth_invalid_token").is_none());
+        assert_eq!(plain, error_response_from_body(401, html));
+
+        // 同响应头 + 403：不改写。
+        let html_403 = "<html><head><title>403 Forbidden</title></head><body>403</body></html>";
+        let forbidden = error_response_from_body_with_auth(403, html_403, &[header.to_string()]);
+        assert_eq!(
+            forbidden["message"],
+            "服务端返回 HTML 错误页：403 Forbidden"
+        );
+        assert!(forbidden.get("auth_invalid_token").is_none());
+
+        // 同响应头 + JSON 401 响应体：保留业务字段，不改写 message。
+        let json_401 = error_response_from_body_with_auth(
+            401,
+            r#"{"code":12153,"message":"invalid_grant: refresh token revoked"}"#,
+            &[header.to_string()],
+        );
+        assert_eq!(json_401["code"], 12153);
+        assert_eq!(json_401["message"], "invalid_grant: refresh token revoked");
+        assert_eq!(json_401["http_status"], 401);
+        assert!(json_401.get("html_response").is_none());
+        assert!(json_401.get("auth_invalid_token").is_none());
+
+        // 多条同名头：第一条无关、第二条报 Bearer invalid_token → 仍提升。
+        let multi = error_response_from_body_with_auth(
+            401,
+            html,
+            &[
+                r#"Basic realm="x""#.to_string(),
+                r#"Bearer error="invalid_token""#.to_string(),
+            ],
+        );
+        assert_eq!(multi["message"], "登录已失效，请重新登录（HTTP 401）");
+        assert_eq!(multi["auth_invalid_token"], true);
+
+        // 多条同名头都不满足（只有无关方案）→ 不提升。
+        let multi_plain = error_response_from_body_with_auth(
+            401,
+            html,
+            &[
+                r#"Basic realm="x""#.to_string(),
+                r#"Bearer realm="y""#.to_string(),
+            ],
+        );
+        assert_eq!(
+            multi_plain["message"],
+            "服务端返回 HTML 错误页：401 Authorization Required"
+        );
+        assert!(multi_plain.get("auth_invalid_token").is_none());
     }
 
     fn local_timestamp_ms(year: i32, month: u32, day: u32, hour: u32) -> i64 {

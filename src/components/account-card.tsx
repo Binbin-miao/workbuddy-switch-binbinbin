@@ -753,8 +753,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">等待积分数据…</div>
         ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={credit.error}>
-            <Coins className="size-4 shrink-0" />
+          <div
+            className={cn(
+              "flex min-w-0 items-center gap-2 py-3 text-sm",
+              credit.managed === true ? "text-muted-foreground" : "text-destructive",
+            )}
+            title={credit.error}
+          >
+            {credit.managed === true ? <Info className="size-4 shrink-0" /> : <Coins className="size-4 shrink-0" />}
             <span className="min-w-0 truncate">{credit.error || "积分查询失败"}</span>
           </div>
         ) : (

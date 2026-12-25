@@ -768,17 +768,27 @@ fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
     accounts.push(appended);
 }
 
-/// WorkBuddy 5.6 加密信封凭据的可读错误：`access_token` 为信封形态时返回提示文案。
+/// 明文凭据不可用于 API 的统一拦截：`access_token` 为加密信封，或明文代次已落后于
+/// 桌面快照（被 WorkBuddy 客户端刷新轮换）时，返回可读错误文案；否则 `None`。
 ///
 /// 信封 token 无法解出明文，不能用于签到 / 积分 / 旅行等 API 请求；此前会经
 /// [`build_auth_headers`] 的 `unwrap_or_default()` 兜底成空 `Bearer`，被网关
-/// 401 后再把 HTML 错误页原样回显到界面（issue #94）。需要账号身份的请求
-/// 发出前应先用本函数短路。
+/// 401 后再把 HTML 错误页原样回显到界面（issue #94）。明文代次落后于桌面快照时，
+/// 旧令牌已被客户端轮换作废，继续使用不仅会 401，还可能让服务端把重放判作会话
+/// 吊销（波及当前登录代次）。需要账号身份的请求发出前应先用本函数短路。
 pub fn envelope_token_error(account: &Value) -> Option<String> {
     if is_envelope(account, "access_token") {
         return Some(
             "该账号凭据为 WorkBuddy 加密信封态，无法直接调用签到 / 积分 / Token 统计等接口；\
              切换功能不受影响，如需上述功能请删除该账号后改用「OAuth 扫码添加」获取明文凭据。"
+                .to_string(),
+        );
+    }
+    if desktop_snapshot_is_newer(account) {
+        return Some(
+            "该账号最新凭据由 WorkBuddy 客户端刷新并加密托管，账号库里的旧明文凭据已失效；\
+             为避免旧令牌触发会话吊销，已暂停积分 / 签到等接口调用。\
+             切换账号与客户端登录不受影响，如需恢复请在账号页重新扫码登录。"
                 .to_string(),
         );
     }
@@ -852,6 +862,57 @@ mod tests {
             envelope_token_error(&legacy).is_none(),
             "缺 access_token 的历史账号不在此拦截（保持既有行为）"
         );
+    }
+
+    /// 明文凭据代次落后于桌面快照（官方客户端已刷新轮换并加密托管）时，
+    /// 也必须在发请求前短路，避免旧令牌触发 401 与会话吊销。
+    #[test]
+    fn envelope_token_error_blocks_plaintext_older_than_desktop_snapshot() {
+        let api_marker = 1_700_000_000_000_i64;
+        let snapshot_marker = api_marker + 60_000;
+        let stale_plaintext = json!({
+            "id": "stale-plain",
+            "access_token": "OLD_AT",
+            "refresh_token": "OLD_RT",
+            "refreshedAt": api_marker,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+                "refreshedAt": snapshot_marker,
+            },
+        });
+        let err = envelope_token_error(&stale_plaintext).expect("旧明文应被拦截");
+        assert!(err.contains("托管"), "文案应说明已被客户端托管: {err}");
+        assert!(err.contains("重新扫码"), "文案应给出恢复指引: {err}");
+
+        // 明文更新（或刷新后标记追平）→ 不再拦截。
+        let mut fresh_plaintext = stale_plaintext.clone();
+        fresh_plaintext["refreshedAt"] = json!(snapshot_marker + 1);
+        assert!(envelope_token_error(&fresh_plaintext).is_none());
+        let mut equal_marker = stale_plaintext.clone();
+        equal_marker["refreshedAt"] = json!(snapshot_marker);
+        assert!(envelope_token_error(&equal_marker).is_none());
+
+        // 无桌面快照 → 保持明文可用。
+        let no_snapshot = json!({
+            "id": "plain-only",
+            "access_token": "AT",
+            "refresh_token": "RT",
+            "refreshedAt": api_marker,
+        });
+        assert!(envelope_token_error(&no_snapshot).is_none());
+
+        // 信封仍优先走原有信封文案。
+        let envelope_with_snapshot = json!({
+            "id": "envelope",
+            "access_token": {"$wbEncrypted": true, "envelope": "…"},
+            "refresh_token": {"$wbEncrypted": true, "envelope": "…"},
+            "refreshedAt": api_marker,
+            "desktop_credentials": {"refreshedAt": snapshot_marker},
+        });
+        let envelope_err =
+            envelope_token_error(&envelope_with_snapshot).expect("信封 access_token 应返回错误");
+        assert!(envelope_err.contains("信封"), "信封走原文案: {envelope_err}");
+        assert!(!envelope_err.contains("重新扫码"), "信封不混入托管文案: {envelope_err}");
     }
 
     #[test]

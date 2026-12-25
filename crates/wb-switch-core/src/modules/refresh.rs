@@ -195,12 +195,19 @@ fn response_message(resp: &Value) -> &str {
 }
 
 /// 把刷新响应分级。网关 HTML 401 与业务 JSON 401 都必须区分开：
-/// 前者是临时故障，后者才可能意味着 refresh token 被吊销。
+/// 前者是临时故障，后者才可能意味着 refresh token 被吊销；
+/// 例外：APISIX 会话吊销会返回 401 HTML + `WWW-Authenticate: Bearer … error="invalid_token"`，
+/// config 层已把这种响应标成 `auth_invalid_token`，按吊销而非临时故障处理。
 fn classify_refresh_failure(resp: &Value) -> RefreshFailure {
     let code = resp_code_value(resp);
     let http_status = resp_http_status(resp);
     let message = response_message(resp);
     let lower = message.to_ascii_lowercase();
+    // 带 Bearer invalid/expired_token 响应头的网关 401 HTML 是上游已吊销会话，
+    // 必须先于 `html_response` 的临时故障分支判定，避免把吊销误当抖动反复重试。
+    if resp.get("auth_invalid_token").and_then(Value::as_bool) == Some(true) {
+        return RefreshFailure::Revoked;
+    }
     let html_response = resp.get("html_response").and_then(Value::as_bool) == Some(true);
     if html_response
         || message.contains("服务端返回 HTML 错误页")
@@ -1303,6 +1310,39 @@ mod tests {
                 "message": "更新失败：凭据已被吊销"
             })),
             RefreshFailure::Revoked
+        );
+    }
+
+    /// APISIX 会话吊销响应（401 HTML + `WWW-Authenticate: Bearer … error="invalid_token"`）
+    /// 在 config 层被标成 `auth_invalid_token`：刷新分级必须判吊销，而不是按 HTML 临时故障。
+    #[test]
+    fn html_401_with_bearer_invalid_token_classifies_as_revoked() {
+        let revoked = json!({
+            "code": 401,
+            "message": "登录已失效，请重新登录（HTTP 401）",
+            "http_status": 401,
+            "html_response": true,
+            "auth_invalid_token": true
+        });
+        assert_eq!(classify_refresh_failure(&revoked), RefreshFailure::Revoked);
+
+        // 去掉 auth_invalid_token 标记：仍是网关 HTML 401 → 临时故障（锁住既有口径）。
+        let mut gateway_html = revoked.clone();
+        gateway_html
+            .as_object_mut()
+            .unwrap()
+            .remove("auth_invalid_token");
+        assert_eq!(
+            classify_refresh_failure(&gateway_html),
+            RefreshFailure::Temporary
+        );
+
+        // 只有标记为 true 才提升；false / 非布尔值不改变既有口径。
+        let mut explicit_false = gateway_html.clone();
+        explicit_false["auth_invalid_token"] = json!(false);
+        assert_eq!(
+            classify_refresh_failure(&explicit_false),
+            RefreshFailure::Temporary
         );
     }
 
