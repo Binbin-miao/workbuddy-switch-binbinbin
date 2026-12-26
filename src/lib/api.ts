@@ -1291,6 +1291,20 @@ export function updateSetAutoDownload(enabled: boolean): Promise<GithubConfig> {
   return call<GithubConfig>("update_set_auto_download", { enabled });
 }
 
+/** 开关「闲时自动更新」（PATCH 语义，只改这一个键）。 */
+export function updateSetIdleAutoUpdate(enabled: boolean): Promise<GithubConfig> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  if (isWebui()) return Promise.reject(new Error(UPDATE_UNSUPPORTED_MESSAGE));
+  return call<GithubConfig>("update_set_idle_auto_update", { enabled });
+}
+
+/** 设置「闲时自动更新」检查间隔（分钟；30~10080，越界由后端按边界处理）。 */
+export function updateSetCheckInterval(minutes: number): Promise<GithubConfig> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  if (isWebui()) return Promise.reject(new Error(UPDATE_UNSUPPORTED_MESSAGE));
+  return call<GithubConfig>("update_set_check_interval", { minutes });
+}
+
 export function checkUpdate(proxy?: string, force?: boolean): Promise<UpdateInfo> {
   return call("check_update", { proxy: proxy?.trim() || null, force: force ?? false });
 }

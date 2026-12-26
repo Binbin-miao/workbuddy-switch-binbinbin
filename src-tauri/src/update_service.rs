@@ -12,16 +12,19 @@
 //! 安装。Windows NSIS 安装器要求应用退出后才能完成安装，下载即安装等于强制自动重启；
 //! macOS 安装可能触发 `/Applications` 写授权，放在用户主动动作时语义才自然。
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_updater::UpdaterExt;
 
-use wb_switch_core::modules::config::now_secs;
+use wb_switch_core::modules::auth_transaction;
+use wb_switch_core::modules::config::{now_secs, store_dir};
 use wb_switch_core::modules::update;
 use wb_switch_core::modules::update_download;
 
@@ -29,6 +32,15 @@ use wb_switch_core::modules::update_download;
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// 后台检查间隔（30 分钟）。
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// 闲时模式下遇到账号事务 / 其它更新任务在跑：推迟 5 分钟再试，不计失败。
+const IDLE_BUSY_DEFER: Duration = Duration::from_secs(5 * 60);
+
+/// 待安装更新包缓存目录（`store_dir()/update-cache`）：下载并验签后的整包 + 元数据。
+const PENDING_DIR_NAME: &str = "update-cache";
+/// 更新包原始字节文件名（固定名，元数据里只能引用它，防止路径穿越）。
+const PENDING_PACKAGE_FILE: &str = "pending-package.bin";
+/// 待安装更新包元数据文件名。
+const PENDING_META_FILE: &str = "pending.json";
 
 const BUSY_MESSAGE: &str = "更新任务正在进行中，请稍候";
 const NO_PACKAGE_MESSAGE: &str = "没有可安装的更新包，请先下载更新包";
@@ -72,6 +84,8 @@ pub struct UpdateSnapshot {
     pub message: Option<String>,
     /// 最近一次检查完成时刻（秒）。
     pub checked_at: Option<i64>,
+    /// 简略更新说明（来自更新清单的 `notes`；无 / 已是最新时为 None）。
+    pub notes: Option<String>,
 }
 
 impl UpdateSnapshot {
@@ -82,6 +96,7 @@ impl UpdateSnapshot {
             percent: None,
             message: None,
             checked_at: None,
+            notes: None,
         }
     }
 }
@@ -274,7 +289,7 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
         if result.get("ok").and_then(Value::as_bool) != Some(true) {
             // 已有明确目标版本时（Available 被后台复查带进 Checking、或下载失败后
             // 再检查），失败不得清掉升级入口：否则 30 分钟后台检查一旦网络失败，
-            // 托盘会从「升级到 vX」变成「检查更新失败」。
+            // 托盘会从「升级到 vX」变成「检查更新失败」。notes 也随快照原样保留。
             if snapshot.latest.is_some()
                 && matches!(
                     snapshot.phase,
@@ -308,6 +323,12 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
             UpdatePhase::UpToDate
         };
         snapshot.latest = has_update.then_some(latest);
+        // 更新说明只跟随「有新版」的结果：已是最新说明清空；空串按 None 处理。
+        snapshot.notes = if has_update {
+            non_empty_notes(result.get("notes").and_then(Value::as_str))
+        } else {
+            None
+        };
         snapshot.message = None;
         snapshot.checked_at = result
             .get("checkedAt")
@@ -315,6 +336,19 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
             .or_else(|| Some(now_secs()));
         snapshot.clone()
     })
+}
+
+/// 取 trim 后非空的文本（更新说明空串一律等价于「没有说明」）。
+fn non_empty_notes(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// 版本号归一化：去空白、去前导 `v`（清单 / 插件 / 缓存文件口径可能不同）。
+fn normalize_version(raw: &str) -> String {
+    raw.trim().trim_start_matches('v').to_string()
 }
 
 /// 进入下载阶段（进度百分比由首个 chunk 回调填入，总量未知时保持 None）。
@@ -332,13 +366,20 @@ fn begin_download(latest: &str) -> UpdateSnapshot {
 }
 
 /// 下载完成：包已存入 `PACKAGE`，菜单转为「重启以完成升级」。
-fn mark_ready_to_restart(latest: &str) -> UpdateSnapshot {
+///
+/// `notes` 来自本次下载清单的 `body`（trim 后非空优先），空则沿用当前快照里的
+/// `notes`（检查阶段从清单读到的简略更新说明），供下次启动弹窗展示。
+fn mark_ready_to_restart_with_notes(latest: &str, notes: Option<&str>) -> UpdateSnapshot {
     MENU_PROGRESS_BUCKET.store(u8::MAX, Ordering::Release);
+    let explicit_notes = non_empty_notes(notes);
     with_snapshot(|snapshot| {
         snapshot.phase = UpdatePhase::ReadyToRestart;
         snapshot.latest = Some(latest.to_string());
         snapshot.percent = Some(100);
         snapshot.message = None;
+        if explicit_notes.is_some() {
+            snapshot.notes = explicit_notes.clone();
+        }
         snapshot.clone()
     })
 }
@@ -463,15 +504,35 @@ fn start_download_inner<R: Runtime>(app: &AppHandle<R>, auto: bool) -> Result<()
             Ok(Some(package)) => {
                 AUTO_DOWNLOAD_FAILURES.store(0, Ordering::Release);
                 let version = package.version.clone();
+                // 说明文本：优先本次下载清单的 body，空则沿用检查阶段快照里的 notes。
+                let notes = non_empty_notes(package.update.body.as_deref())
+                    .or_else(|| non_empty_notes(snapshot().notes.as_deref()));
+                // 先落盘再暂存内存：内存包重启即丢，落盘后下次启动才能恢复「待重启」。
+                // 落盘失败只记日志，绝不影响本次下载成功（用户仍可立即重启安装）。
+                if let Err(error) = persist_pending_package(&version, &package.bytes, notes.as_deref())
+                {
+                    eprintln!("[更新] 待安装更新包落盘失败（不影响本次下载）：{error}");
+                }
                 eprintln!("[更新] 下载完成 v{version}（{} 字节）", package.bytes.len());
                 store_package(package);
-                set_phase(&app, mark_ready_to_restart(&version));
-                reset_tooltip(&app);
-                notify(
+                set_phase(
                     &app,
-                    "更新已就绪",
-                    &format!("v{version} 已下载完成，点「重启以完成升级」后生效"),
+                    mark_ready_to_restart_with_notes(&version, notes.as_deref()),
                 );
+                reset_tooltip(&app);
+                // 闲时自动更新：下载完成不弹系统通知（不打断用户），
+                // 等下次打开应用时由启动弹窗询问是否立即重启并展示更新说明。
+                if auto && update::idle_auto_update_enabled() {
+                    eprintln!(
+                        "[更新] 闲时自动更新：v{version} 已下载就绪，跳过「更新已就绪」通知"
+                    );
+                } else {
+                    notify(
+                        &app,
+                        "更新已就绪",
+                        &format!("v{version} 已下载完成，点「重启以完成升级」后生效"),
+                    );
+                }
             }
             // 更新源已无可用包（版本已追平）。
             Ok(None) => {
@@ -560,23 +621,81 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     }
 }
 
-/// 后台定时检查：首次延迟 [`FIRST_CHECK_DELAY`]，之后每 [`CHECK_INTERVAL`] 一次。
+/// 后台定时检查：首次延迟 [`FIRST_CHECK_DELAY`]，之后按「到期时间」统一调度。
 ///
-/// 常驻循环随进程存活，轻量模式（WebView 销毁）与主窗口关闭时同样在跑；
-/// 未带 force 走 core 的 6 小时缓存，因此多数轮次不发网络请求。
+/// 默认模式（闲时自动更新关闭）：行为与旧实现逐项一致 —— 每 [`CHECK_INTERVAL`]
+/// 调一次 `check(app, None, false)`（走 core 6 小时缓存），成功时 `maybe_auto_download`，
+/// 连续失败按 [`check_delay`] 退避（30/60/120/240/360 分钟，上限 6 小时）。
 ///
-/// 发现新版本且用户没跳过时**自动转后台下载**（用户诉求："不是说后台下载吗"）。
+/// 闲时模式（闲时自动更新开启）：按用户所选周期（[`update::check_interval_minutes`]）
+/// 到期时先判 [`idle_for_update`]；忙则推迟 5 分钟再试且不计失败；空闲才用
+/// `force=true` 绕过 6 小时缓存真正去查，避免 1 小时的周期被缓存吃掉。
+///
+/// 常驻循环随进程存活，轻量模式（WebView 销毁）与主窗口关闭时同样在跑。
 pub fn spawn_periodic_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
-        // 连续失败计数：断网机器不该每 30 分钟重试一次 + 每轮发一条"发现新版本"。
+        // 启动恢复放在等待之后、进入主循环之前：上次下载落盘的待安装包在这里
+        // 重新拿到签名校验过的 Update 句柄并恢复「待重启」快照（失败只记日志）。
+        restore_pending_package(&app).await;
+        // 连续失败计数：断网机器不该周期重试 + 每轮发一条"发现新版本"。
         let mut consecutive_failures: u32 = 0;
+        // None = 还没尝试过（启动后首次立即到期）。
+        let mut last_attempt: Option<tokio::time::Instant> = None;
+        // 闲时模式遇到忙（账号事务 / 更新任务在跑）时的推迟截止时刻。
+        let mut deferred_until: Option<tokio::time::Instant> = None;
         loop {
+            let now = tokio::time::Instant::now();
+            // 每轮都重读配置：用户在设置里改开关 / 周期后最多 60 秒生效。
+            let idle_mode = update::idle_auto_update_enabled();
+            let period = if idle_mode {
+                Duration::from_secs(u64::from(update::check_interval_minutes()) * 60)
+            } else {
+                CHECK_INTERVAL
+            };
+
+            if idle_mode {
+                if let Some(until) = deferred_until {
+                    if now < until {
+                        sleep_in_steps(until.saturating_duration_since(now)).await;
+                        continue;
+                    }
+                    deferred_until = None;
+                }
+            }
+
+            // 到期判定：默认模式 = 上次完成 + check_delay(failures)；
+            // 闲时模式 = 上次完成 + min(周期, check_delay(failures))。
+            let delay = schedule_delay(idle_mode, consecutive_failures, period);
+            if let Some(at) = last_attempt {
+                let due = at + delay;
+                if now < due {
+                    sleep_in_steps(due.saturating_duration_since(now)).await;
+                    continue;
+                }
+            }
+
+            // 闲时不空闲 → 推迟 5 分钟再试，不计失败（不抢占账号事务）。
+            if idle_mode && !idle_for_update() {
+                eprintln!("[更新] 闲时自动更新：当前有账号事务或更新任务在跑，5 分钟后再试");
+                deferred_until = Some(tokio::time::Instant::now() + IDLE_BUSY_DEFER);
+                continue;
+            }
+
             // 注意顺序：`check` 内部持 BusyGuard 并在返回时释放；自动下载必须在它
             // 释放**之后**另起一次获取。BusyGuard 不可重入，在 check 内部调用
             // start_download 会 100% 被 BUSY 拒绝。
-            let result = check(&app, None, false).await;
+            // 闲时模式 force=true 绕过 core 的 6 小时缓存，保证短周期真的按周期查。
+            let result = check(&app, None, idle_mode).await;
             let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            // 闲时模式下若手动操作抢先占了更新互斥，`check` 会返回 BUSY：
+            // 按「忙」处理（不计失败、不推进 last_attempt），5 分钟后重试。
+            if idle_mode && !ok && is_busy_result(&result) {
+                eprintln!("[更新] 闲时自动更新：检查时遇到其它更新任务在跑，5 分钟后再试");
+                deferred_until = Some(tokio::time::Instant::now() + IDLE_BUSY_DEFER);
+                continue;
+            }
+            last_attempt = Some(tokio::time::Instant::now());
             if ok {
                 consecutive_failures = 0;
                 maybe_auto_download(&app, &result).await;
@@ -584,9 +703,57 @@ pub fn spawn_periodic_check(app: AppHandle) {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 eprintln!("[更新] 第 {consecutive_failures} 次连续失败，进入退避");
             }
-            tokio::time::sleep(check_delay(consecutive_failures)).await;
         }
     });
+}
+
+/// 检查结果是否为「更新任务互斥被占」（`check` 在 BusyGuard 拿不到时返回 BUSY）。
+fn is_busy_result(result: &Value) -> bool {
+    ["message", "error"]
+        .iter()
+        .any(|key| result.get(key).and_then(Value::as_str) == Some(BUSY_MESSAGE))
+}
+
+/// 统一调度的一小步睡眠：每次最多睡 60 秒，保证改配置后 ≤1 分钟生效。
+async fn sleep_in_steps(remaining: Duration) {
+    let step = remaining.min(Duration::from_secs(60));
+    // 防御：时钟精度导致 remaining 极小甚至为 0 时也要让出执行权。
+    let step = step.max(Duration::from_millis(1));
+    tokio::time::sleep(step).await;
+}
+
+/// 距下次检查的等待时长。默认模式与旧实现逐项一致；闲时模式退避不超过用户所选周期。
+fn schedule_delay(idle_mode: bool, consecutive_failures: u32, period: Duration) -> Duration {
+    if consecutive_failures == 0 {
+        // check_delay(0) 即 CHECK_INTERVAL；默认模式与 period 相同。
+        return period;
+    }
+    let backoff = check_delay(consecutive_failures);
+    if idle_mode {
+        // 周期比退避还短时（如 1 小时周期）不该被退避拉到 2 小时以后。
+        period.min(backoff)
+    } else {
+        backoff
+    }
+}
+
+/// 当前是否处于「闲时」：没有更新任务在跑、也没有账号事务（切号 / 刷新 / 导入等）在跑。
+///
+/// 账号事务持有 `auth-state.lock`；尝试拿锁成功即说明当前没人做账号操作，立刻释放。
+fn idle_for_update() -> bool {
+    if BUSY.load(Ordering::Acquire) {
+        return false;
+    }
+    if matches!(
+        snapshot().phase,
+        UpdatePhase::Checking | UpdatePhase::Downloading
+    ) {
+        return false;
+    }
+    if auth_transaction::try_auth().is_err() {
+        return false;
+    }
+    true
 }
 
 /// 下一轮检查的等待时长：正常 30 分钟；连续失败按 30/60/120/240/360 分钟退避，上限 6 小时。
@@ -610,7 +777,14 @@ async fn maybe_auto_download<R: Runtime>(app: &AppHandle<R>, result: &Value) {
     if crate::is_screenshot_demo() {
         return;
     }
-    if !update::auto_download_enabled() {
+    // 闲时开关本身也授权自动下载（用户开了「闲时自动更新」但没开普通自动下载时同样生效）。
+    let idle_auto_update = update::idle_auto_update_enabled();
+    if !update::auto_download_enabled() && !idle_auto_update {
+        return;
+    }
+    // 闲时模式下不空闲就不启动下载（下轮再试），绝不打断正在进行的账号操作。
+    if idle_auto_update && !idle_for_update() {
+        eprintln!("[更新] 闲时自动更新：当前有账号事务或更新任务在跑，跳过本次自动下载");
         return;
     }
     // 下载连续失败后先退避：清单能拉通不代表包能下（镜像对 JSON 与二进制策略可能不同）。
@@ -646,14 +820,220 @@ async fn maybe_auto_download<R: Runtime>(app: &AppHandle<R>, result: &Value) {
     match start_download_inner(app, true) {
         Ok(()) => {
             eprintln!("[更新] v{latest} 自动后台下载已启动");
-            notify(
-                app,
-                "发现新版本",
-                &format!("v{latest} 正在后台下载，完成后会提示你重启安装"),
-            );
+            if update::idle_auto_update_enabled() {
+                // 闲时模式：不弹「发现新版本」系统通知；下次启动弹窗询问是否重启。
+                eprintln!("[更新] 闲时自动更新：跳过「发现新版本」通知");
+            } else {
+                notify(
+                    app,
+                    "发现新版本",
+                    &format!("v{latest} 正在后台下载，完成后会提示你重启安装"),
+                );
+            }
         }
         // 用户可能刚在弹窗里手点了下载：BUSY 属正常拒绝，不重复、不报错。
         Err(error) => eprintln!("[更新] 自动下载未启动：{error}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 待安装更新包持久化（下载成功后落盘，下次启动恢复「待重启」）
+// ---------------------------------------------------------------------------
+
+/// 待安装更新包元数据（`pending.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingMeta {
+    /// 目标版本号（不带前导 `v`）。
+    version: String,
+    /// 简略更新说明（可为空串）。
+    notes: String,
+    /// 包文件名：只允许固定名 [`PENDING_PACKAGE_FILE`]（防路径穿越）。
+    file: String,
+    /// 下载完成时刻（Unix 秒）。
+    #[serde(default)]
+    downloaded_at: i64,
+}
+
+fn pending_dir() -> PathBuf {
+    store_dir().join(PENDING_DIR_NAME)
+}
+
+/// 解析 `pending.json`：版本号 trim 后非空、包文件名必须是固定名，否则一律拒绝。
+fn parse_pending_meta(text: &str) -> Option<PendingMeta> {
+    let mut meta: PendingMeta = serde_json::from_str(text).ok()?;
+    meta.version = normalize_version(&meta.version);
+    if meta.version.is_empty() {
+        return None;
+    }
+    // 只接受固定文件名：`../evil`、`C:\x`、其它名字都拒绝，避免读写缓存目录外的文件。
+    if meta.file != PENDING_PACKAGE_FILE {
+        return None;
+    }
+    meta.notes = meta.notes.trim().to_string();
+    Some(meta)
+}
+
+/// 缓存的待安装包是否比当前版本新（同版本 / 更旧都不算）。
+fn pending_version_is_newer(current: &str, pending: &str) -> bool {
+    update::compare_versions(pending, current) > 0
+}
+
+/// 先写临时文件再 rename：进程中途被杀也不会留下半截包被下次启动当成完整包。
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败：{error}"));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换文件失败：{error}"));
+    }
+    Ok(())
+}
+
+/// 把已验签的更新包字节 + 元数据落盘；任何失败只返回 Err（调用方只记日志，不影响下载）。
+fn persist_pending_package(version: &str, bytes: &[u8], notes: Option<&str>) -> Result<(), String> {
+    let version = normalize_version(version);
+    if version.is_empty() {
+        return Err("待安装更新包缺少版本号".to_string());
+    }
+    let dir = pending_dir();
+    std::fs::create_dir_all(&dir).map_err(|error| format!("创建更新缓存目录失败：{error}"))?;
+    write_atomic_bytes(&dir.join(PENDING_PACKAGE_FILE), bytes)?;
+    let meta = PendingMeta {
+        version,
+        notes: notes.unwrap_or("").trim().to_string(),
+        file: PENDING_PACKAGE_FILE.to_string(),
+        downloaded_at: now_secs(),
+    };
+    let text = serde_json::to_string_pretty(&meta)
+        .map_err(|error| format!("序列化待安装更新元数据失败：{error}"))?;
+    wb_switch_core::modules::config::atomic_write(&dir.join(PENDING_META_FILE), &text)
+        .map_err(|error| format!("写入待安装更新元数据失败：{error}"))?;
+    Ok(())
+}
+
+/// 清理待安装包与元数据；文件不存在视为成功（幂等）。
+fn clear_pending_package() {
+    let dir = pending_dir();
+    for name in [PENDING_META_FILE, PENDING_PACKAGE_FILE] {
+        if let Err(error) = std::fs::remove_file(dir.join(name)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[更新] 清理待安装更新文件 {name} 失败：{error}");
+            }
+        }
+    }
+}
+
+/// 启动时恢复上次下载好的待安装包：重新拿签名校验过的 `Update` 句柄并把快照置为
+/// 「待重启」，前端启动弹窗据此询问是否立即重启并展示更新说明。
+///
+/// 任何失败都不 panic、不置 Error：恢复失败只记日志，快照维持 Idle。
+async fn restore_pending_package<R: Runtime>(app: &AppHandle<R>) {
+    if crate::is_screenshot_demo() {
+        return;
+    }
+    let dir = pending_dir();
+    let package_path = dir.join(PENDING_PACKAGE_FILE);
+    let meta = std::fs::read_to_string(dir.join(PENDING_META_FILE))
+        .ok()
+        .and_then(|text| parse_pending_meta(&text));
+    let Some(meta) = meta else {
+        // 元数据缺失 / 损坏：残留的半截包一并清掉，避免缓存目录越积越大。
+        if package_path.exists() {
+            clear_pending_package();
+        }
+        return;
+    };
+    if !pending_version_is_newer(update::APP_VERSION, &meta.version) {
+        // 待安装包版本不高于当前版本（已升级过 / 同版本）：缓存过期，清掉。
+        clear_pending_package();
+        return;
+    }
+    let bytes = match std::fs::read(&package_path) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            clear_pending_package();
+            return;
+        }
+    };
+    // 有更新任务在跑：保留磁盘上的包，下次启动再恢复。
+    let Some(_busy) = BusyGuard::acquire() else {
+        eprintln!("[更新] 待安装更新包恢复跳过：当前已有更新任务在跑");
+        return;
+    };
+    match check_package(app, configured_proxy().as_deref()).await {
+        Ok(Some(update)) => {
+            let update_version = normalize_version(&update.version);
+            if update_version == meta.version {
+                // 磁盘读回的字节必须先重验签：缓存文件可能被篡改或写入不完整，
+                // 不能因为「上次下载时验过」就直接交给安装器。
+                let pubkey = match updater_pubkey(app) {
+                    Ok(pubkey) => pubkey,
+                    Err(error) => {
+                        eprintln!("[更新] 恢复待安装更新包失败（无法读取验签公钥，保留缓存）：{error}");
+                        return;
+                    }
+                };
+                if let Err(error) =
+                    update_download::verify_signature(&bytes, &update.signature, &pubkey)
+                {
+                    eprintln!("[更新] 缓存的待安装更新包验签失败，已清理：{error}");
+                    clear_pending_package();
+                    return;
+                }
+                // 更新源仍是同一个版本：从磁盘字节直接恢复成「待重启」。
+                // 说明优先本次清单的 body，空则沿用缓存里记录的 notes。
+                let notes = non_empty_notes(update.body.as_deref())
+                    .or_else(|| non_empty_notes(Some(meta.notes.as_str())));
+                let version = meta.version.clone();
+                store_package(DownloadedPackage {
+                    version: version.clone(),
+                    bytes,
+                    update,
+                });
+                set_phase(
+                    app,
+                    mark_ready_to_restart_with_notes(&version, notes.as_deref()),
+                );
+                eprintln!("[更新] 已从缓存恢复待安装更新包 v{version}");
+            } else {
+                // 缓存包与更新源不一致：清掉缓存；若更新源版本比缓存更新，
+                // 回到常规「可升级」快照（交给后续流程，不自动下载）。
+                clear_pending_package();
+                if update::compare_versions(&update_version, &meta.version) > 0 {
+                    let notes = update.body.as_deref().unwrap_or("");
+                    set_phase(
+                        app,
+                        apply_check_result(&json!({
+                            "ok": true,
+                            "latest": update_version,
+                            "hasUpdate": true,
+                            "notes": notes,
+                        })),
+                    );
+                }
+            }
+        }
+        // 更新源已无可用包（版本追平）：磁盘缓存作废。
+        Ok(None) => clear_pending_package(),
+        // 断网 / 清单失败：保留磁盘包与元数据，下次启动再试；快照维持 Idle。
+        Err(error) => {
+            eprintln!("[更新] 恢复待安装更新包失败（保留缓存，下次启动重试）：{error}");
+        }
     }
 }
 
@@ -1116,7 +1496,7 @@ mod tests {
         assert_eq!(advance_progress(30, Some(100)), Some(30));
         assert_eq!(snapshot().percent, Some(30));
 
-        let ready = mark_ready_to_restart("9.9.9");
+        let ready = mark_ready_to_restart_with_notes("9.9.9", None);
         assert_eq!(ready.phase, UpdatePhase::ReadyToRestart);
         assert_eq!(ready.percent, Some(100));
         assert_eq!(ready.latest.as_deref(), Some("9.9.9"));
@@ -1196,7 +1576,7 @@ mod tests {
             UpdatePhase::Downloading
         );
 
-        mark_ready_to_restart("9.9.9");
+        mark_ready_to_restart_with_notes("9.9.9", None);
         assert_eq!(begin_check().phase, UpdatePhase::ReadyToRestart);
         assert_eq!(
             apply_check_result(&json!({"ok": true, "latest": "9.9.10", "hasUpdate": true})).phase,
@@ -1292,11 +1672,13 @@ mod tests {
         assert_eq!(value["percent"], json!(null));
         assert_eq!(value["message"], json!(null));
         assert_eq!(value["checkedAt"], json!(null));
+        assert_eq!(value["notes"], json!(null));
 
-        let value = serde_json::to_value(mark_ready_to_restart("1.2.3")).unwrap();
+        let value = serde_json::to_value(mark_ready_to_restart_with_notes("1.2.3", None)).unwrap();
         assert_eq!(value["phase"], json!("readyToRestart"));
         assert_eq!(value["latest"], json!("1.2.3"));
         assert_eq!(value["percent"], json!(100));
+        assert_eq!(value["notes"], json!(null));
     }
 
     #[test]
@@ -1376,5 +1758,239 @@ mod tests {
         let third = install_candidate_control(&second);
         assert!(third.is_cancelled(), "取消是整条任务的意图，必须跨候选保留");
         drop(_active);
+    }
+
+    // ---------------------------------------------------------------------
+    // 闲时自动更新：快照 notes 契约 + 待安装包持久化（纯函数 + 临时目录沙箱）
+    // ---------------------------------------------------------------------
+
+    /// 快照 `notes` 字段名 / 值的契约：可用时写入、失败重查保留、下载完成优先覆盖、
+    /// 已是最新清空。
+    #[test]
+    fn snapshot_serializes_notes_with_camel_case_contract() {
+        let _guard = lock();
+        reset();
+        let available = apply_check_result(&json!({
+            "ok": true,
+            "latest": "0.1.98",
+            "hasUpdate": true,
+            "checkedAt": 1_700_000_000,
+            "notes": "  - 修复登录问题\n  - 提升下载稳定性  ",
+        }));
+        assert_eq!(available.phase, UpdatePhase::Available);
+        assert_eq!(
+            available.notes.as_deref(),
+            Some("- 修复登录问题\n  - 提升下载稳定性")
+        );
+        let value = serde_json::to_value(&available).unwrap();
+        assert_eq!(value["notes"], json!("- 修复登录问题\n  - 提升下载稳定性"));
+        assert!(value.get("Notes").is_none(), "字段名固定为 notes");
+
+        // 已有目标版本时复查失败：回到 Available 且不清掉已有 notes。
+        assert_eq!(begin_check().phase, UpdatePhase::Checking);
+        let snapshot = apply_check_result(&json!({
+            "ok": false,
+            "error": "网络请求失败",
+            "message": "网络请求失败（code=-1）",
+        }));
+        assert_eq!(snapshot.phase, UpdatePhase::Available);
+        assert_eq!(
+            snapshot.notes.as_deref(),
+            Some("- 修复登录问题\n  - 提升下载稳定性")
+        );
+
+        // 下载完成：本次 body 为空时沿用快照中的说明，序列化字段仍是 notes。
+        let ready = mark_ready_to_restart_with_notes("0.1.98", None);
+        assert_eq!(ready.phase, UpdatePhase::ReadyToRestart);
+        assert_eq!(
+            ready.notes.as_deref(),
+            Some("- 修复登录问题\n  - 提升下载稳定性")
+        );
+        let ready_value = serde_json::to_value(&ready).unwrap();
+        assert_eq!(
+            ready_value["notes"],
+            json!("- 修复登录问题\n  - 提升下载稳定性")
+        );
+
+        // 下载清单的 body 非空时优先覆盖。
+        let ready = mark_ready_to_restart_with_notes("0.1.98", Some("  本次更新说明  "));
+        assert_eq!(ready.notes.as_deref(), Some("本次更新说明"));
+
+        // 空白 notes 视为没有说明；已是最新时清空 notes。
+        reset();
+        let blank = apply_check_result(&json!({
+            "ok": true,
+            "latest": "0.1.98",
+            "hasUpdate": true,
+            "notes": "   ",
+        }));
+        assert_eq!(blank.phase, UpdatePhase::Available);
+        assert_eq!(blank.notes, None);
+        let up_to_date = apply_check_result(&json!({
+            "ok": true,
+            "latest": "0.1.98",
+            "hasUpdate": false,
+            "notes": "残留说明",
+        }));
+        assert_eq!(up_to_date.phase, UpdatePhase::UpToDate);
+        assert_eq!(up_to_date.notes, None);
+    }
+
+    /// 闲时模式下 `check` 因互斥被占返回 BUSY：必须能识别成「忙」而非失败。
+    #[test]
+    fn busy_check_result_is_detected_for_idle_retry() {
+        assert!(is_busy_result(&json!({
+            "ok": false,
+            "error": BUSY_MESSAGE,
+            "message": BUSY_MESSAGE,
+        })));
+        assert!(is_busy_result(&json!({
+            "ok": false,
+            "message": BUSY_MESSAGE,
+        })));
+        assert!(is_busy_result(&json!({
+            "ok": false,
+            "error": BUSY_MESSAGE,
+        })));
+        assert!(!is_busy_result(&json!({
+            "ok": false,
+            "error": "error sending request",
+            "message": "连不上 GitHub（网络不通或被拦截）",
+        })));
+        assert!(!is_busy_result(&json!({
+            "ok": true,
+            "hasUpdate": true,
+            "latest": "0.1.98",
+        })));
+    }
+
+    #[test]
+    fn parse_pending_meta_rejects_traversal_and_bad_json() {
+        let ok = parse_pending_meta(
+            r#"{"version":"0.1.98","notes":"修复问题","file":"pending-package.bin","downloaded_at":1798000000}"#,
+        )
+        .expect("合法元数据应解析成功");
+        assert_eq!(ok.version, "0.1.98");
+        assert_eq!(ok.notes, "修复问题");
+        assert_eq!(ok.file, "pending-package.bin");
+        assert_eq!(ok.downloaded_at, 1_798_000_000);
+
+        // downloaded_at 允许缺省（老 / 手写元数据）。
+        let defaults = parse_pending_meta(
+            r#"{"version":"v0.1.98","notes":"","file":"pending-package.bin"}"#,
+        )
+        .expect("缺省 downloaded_at 仍应解析");
+        assert_eq!(defaults.version, "0.1.98");
+        assert_eq!(defaults.downloaded_at, 0);
+
+        // 文件名只允许固定名：路径穿越、绝对路径、其它名字一律拒绝。
+        for file in [
+            "../evil",
+            "..\\evil",
+            "C:\\x",
+            "/etc/passwd",
+            "pending-package.bin.exe",
+            "sub/pending-package.bin",
+            "",
+        ] {
+            let text = format!(
+                r#"{{"version":"0.1.98","notes":"","file":{}}}"#,
+                serde_json::to_string(file).unwrap()
+            );
+            assert!(parse_pending_meta(&text).is_none(), "非法文件名必须拒绝：{file}");
+        }
+        // 缺 file 键同样拒绝。
+        assert!(parse_pending_meta(r#"{"version":"0.1.98","notes":""}"#).is_none());
+
+        // version 空白 / 非法 JSON / 非对象一律 None。
+        assert!(parse_pending_meta(
+            r#"{"version":"   ","notes":"","file":"pending-package.bin"}"#
+        )
+        .is_none());
+        assert!(parse_pending_meta("not json").is_none());
+        assert!(parse_pending_meta("[]").is_none());
+    }
+
+    #[test]
+    fn pending_version_is_newer_only_for_higher_version() {
+        assert!(pending_version_is_newer("0.1.97", "0.1.98"));
+        assert!(!pending_version_is_newer("0.1.97", "0.1.97"));
+        assert!(!pending_version_is_newer("0.1.97", "0.1.96"));
+        assert!(pending_version_is_newer("0.1.97", "v0.1.98"));
+        assert!(pending_version_is_newer("0.1.9", "0.1.10"), "按数字段比较而非字典序");
+    }
+
+    /// 把 `WB_SWITCH_HOME` 指向临时目录并在 drop 时还原：测试绝不读写真实 `~/.wb-switch`。
+    struct PendingHomeGuard {
+        previous: Option<std::ffi::OsString>,
+        root: PathBuf,
+    }
+
+    impl PendingHomeGuard {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "wb-update-service-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let previous = std::env::var_os(wb_switch_core::modules::config::HOME_ENV_VAR);
+            std::env::set_var(wb_switch_core::modules::config::HOME_ENV_VAR, &root);
+            Self { previous, root }
+        }
+    }
+
+    impl Drop for PendingHomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => {
+                    std::env::set_var(wb_switch_core::modules::config::HOME_ENV_VAR, value)
+                }
+                None => std::env::remove_var(wb_switch_core::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn persist_and_clear_pending_package_roundtrip() {
+        let _guard = lock();
+        let _home = PendingHomeGuard::new("pending");
+        let dir = pending_dir();
+        let meta_path = dir.join(PENDING_META_FILE);
+        let package_path = dir.join(PENDING_PACKAGE_FILE);
+
+        let bytes = b"fake-nsis-installer-bytes\x00\x01\x02".to_vec();
+        persist_pending_package("v0.1.98", &bytes, Some("  - 修复若干问题\n- 提升稳定性  "))
+            .expect("落盘应成功");
+        assert!(meta_path.exists(), "pending.json 必须存在");
+        assert!(package_path.exists(), "pending-package.bin 必须存在");
+        assert_eq!(std::fs::read(&package_path).unwrap(), bytes);
+
+        let meta = parse_pending_meta(&std::fs::read_to_string(&meta_path).unwrap())
+            .expect("落盘元数据必须可回读");
+        assert_eq!(meta.version, "0.1.98", "版本号不带前导 v");
+        assert_eq!(meta.notes, "- 修复若干问题\n- 提升稳定性");
+        assert_eq!(meta.file, "pending-package.bin");
+        assert!(meta.downloaded_at > 0);
+
+        clear_pending_package();
+        assert!(!meta_path.exists(), "清理后元数据应消失");
+        assert!(!package_path.exists(), "清理后更新包应消失");
+        // 再次清理（文件已不存在）同样不报错。
+        clear_pending_package();
+
+        // 空说明写入空串；版本号为空视为非法，不得留下文件。
+        assert!(persist_pending_package("   ", b"bytes", None).is_err());
+        assert!(!meta_path.exists());
+        persist_pending_package("0.1.99", b"x", None).expect("空说明也应可落盘");
+        let meta = parse_pending_meta(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta.notes, "");
+        clear_pending_package();
+        assert!(!meta_path.exists());
+        assert!(!package_path.exists());
     }
 }

@@ -1234,6 +1234,7 @@ mod tests {
                 percent,
                 message: None,
                 checked_at: None,
+                notes: None,
             };
 
         assert_eq!(

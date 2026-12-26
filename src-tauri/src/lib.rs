@@ -324,6 +324,8 @@ pub fn run() {
             commands::update_skip_version,
             commands::update_clear_skipped_version,
             commands::update_set_auto_download,
+            commands::update_set_idle_auto_update,
+            commands::update_set_check_interval,
             commands::relaunch_app,
             commands::get_launch_at_login_enabled,
             commands::set_launch_at_login_enabled,

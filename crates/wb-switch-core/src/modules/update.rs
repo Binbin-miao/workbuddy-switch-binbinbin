@@ -28,6 +28,26 @@ pub const GITHUB_REPO: &str = "workbuddy-switch-binbinbin";
 /// 设置页手动检查传 force=true 绕过缓存强制刷新。
 const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
 
+/// 闲时自动更新的检查周期（分钟）：默认每天（1440），合法范围 30 分钟 ~ 7 天。
+pub const DEFAULT_CHECK_INTERVAL_MINUTES: u32 = 1440;
+pub const MIN_CHECK_INTERVAL_MINUTES: u32 = 30;
+pub const MAX_CHECK_INTERVAL_MINUTES: u32 = 10080;
+
+/// 间隔归一化：非数字 / 缺省 → 默认 1440；合法数字越界 → clamp 到 [30, 10080]。
+///
+/// 读配置与写配置共用同一口径，保证界面上永远不会显示一个越界周期。
+fn normalize_check_interval_minutes(value: Option<&Value>) -> u32 {
+    match value.and_then(Value::as_f64) {
+        Some(minutes) if minutes.is_finite() => minutes
+            .round()
+            .clamp(
+                f64::from(MIN_CHECK_INTERVAL_MINUTES),
+                f64::from(MAX_CHECK_INTERVAL_MINUTES),
+            ) as u32,
+        _ => DEFAULT_CHECK_INTERVAL_MINUTES,
+    }
+}
+
 /// 进程级内存缓存，只缓存 ok=true 的结果；失败不写缓存。
 struct CachedCheck {
     checked_at: i64,
@@ -53,6 +73,10 @@ pub fn load_github_config() -> Value {
     let mut auto_download = true;
     // 用户明确跳过的版本号（如 "0.1.79"）；空 = 没有跳过任何版本。
     let mut skipped_version = String::new();
+    // 闲时自动更新开关：默认关闭（老配置没有该键 → false，绝不替用户悄悄打开）。
+    let mut idle_auto_update = false;
+    // 闲时检查周期（分钟）：默认每天（1440）；缺失/非数字按默认，数字越界按边界钳制。
+    let mut check_interval_minutes = DEFAULT_CHECK_INTERVAL_MINUTES;
     let f = github_config_file();
     let mut should_normalize = false;
     if f.exists() {
@@ -80,6 +104,11 @@ pub fn load_github_config() -> Value {
                 if let Some(value) = v.get("skipped_version").and_then(|v| v.as_str()) {
                     skipped_version = value.trim().to_string();
                 }
+                if let Some(value) = v.get("idle_auto_update").and_then(Value::as_bool) {
+                    idle_auto_update = value;
+                }
+                check_interval_minutes =
+                    normalize_check_interval_minutes(v.get("check_interval_minutes"));
                 // 只在需要清理历史 token 时写盘；`proxy_enabled` 缺失按 false 处理即可，
                 // 不在「读配置」时顺手改文件。
                 should_normalize = v.get("token").is_some();
@@ -101,6 +130,8 @@ pub fn load_github_config() -> Value {
         "proxy_enabled": proxy_enabled,
         "auto_download": auto_download,
         "skipped_version": skipped_version,
+        "idle_auto_update": idle_auto_update,
+        "check_interval_minutes": check_interval_minutes,
     });
     if should_normalize {
         let _ = atomic_write(
@@ -153,6 +184,35 @@ pub fn set_skipped_version(version: Option<&str>) -> std::io::Result<()> {
 pub fn set_auto_download(enabled: bool) -> std::io::Result<()> {
     let mut cfg = load_github_config();
     cfg["auto_download"] = json!(enabled);
+    save_github_config(&cfg)
+}
+
+/// 是否开启「闲时自动更新」。缺省 / 老配置没有该键 → `false`（默认关闭）。
+pub fn idle_auto_update_enabled() -> bool {
+    load_github_config()
+        .get("idle_auto_update")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// 开关「闲时自动更新」。PATCH 语义：只改这一个键。
+pub fn set_idle_auto_update(enabled: bool) -> std::io::Result<()> {
+    let mut cfg = load_github_config();
+    cfg["idle_auto_update"] = json!(enabled);
+    save_github_config(&cfg)
+}
+
+/// 当前生效的闲时检查周期（分钟）：总是返回 clamp 后的合法值（30~10080）。
+pub fn check_interval_minutes() -> u32 {
+    let cfg = load_github_config();
+    normalize_check_interval_minutes(cfg.get("check_interval_minutes"))
+}
+
+/// 设置闲时检查周期（分钟，越界按边界处理）。PATCH 语义：只改这一个键。
+pub fn set_check_interval_minutes(minutes: u32) -> std::io::Result<()> {
+    let mut cfg = load_github_config();
+    let clamped = normalize_check_interval_minutes(Some(&json!(minutes)));
+    cfg["check_interval_minutes"] = json!(clamped);
     save_github_config(&cfg)
 }
 
@@ -217,6 +277,19 @@ pub fn save_github_config(cfg: &Value) -> std::io::Result<()> {
             .trim()
             .to_string(),
     };
+    // 闲时自动更新两个键同样是 PATCH 语义：没带就保留磁盘上的值，
+    // 否则「保存代理地址」这类老调用会把用户已经打开的闲时开关悄悄关掉。
+    let idle_auto_update = match cfg.get("idle_auto_update").and_then(Value::as_bool) {
+        Some(value) => value,
+        None => disk
+            .get("idle_auto_update")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let check_interval_minutes = match cfg.get("check_interval_minutes") {
+        Some(value) => normalize_check_interval_minutes(Some(value)),
+        None => normalize_check_interval_minutes(disk.get("check_interval_minutes")),
+    };
     let clean = json!({
         "owner": owner,
         "repo": repo,
@@ -224,6 +297,8 @@ pub fn save_github_config(cfg: &Value) -> std::io::Result<()> {
         "proxy_enabled": proxy_enabled,
         "auto_download": auto_download,
         "skipped_version": skipped_version,
+        "idle_auto_update": idle_auto_update,
+        "check_interval_minutes": check_interval_minutes,
     });
     std::fs::create_dir_all(store_dir())?;
     atomic_write(
@@ -416,6 +491,13 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
             .get("pub_date")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        // 简略更新说明来自更新清单的 notes（gen-update-json.sh 写入）；缺省按空串。
+        let notes = manifest
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         let value = json!({
             "ok": true,
             "current": current,
@@ -426,6 +508,7 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
             "releaseUrl": release_url,
             "publishedAt": published_at,
             "checkedAt": now_secs(),
+            "notes": notes,
         });
         *CACHE.lock().unwrap() = Some(CachedCheck {
             checked_at: now_secs(),
@@ -447,6 +530,8 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
                 "releaseName": tag.clone(),
                 "releaseUrl": release_url,
                 "checkedAt": now_secs(),
+                // 302 兜底拿不到清单正文，没有更新说明。
+                "notes": "",
             });
             *CACHE.lock().unwrap() = Some(CachedCheck {
                 checked_at: now_secs(),
@@ -656,5 +741,178 @@ mod tests {
         );
         assert!(transport_hint(None, "无法解析发布版本标签").is_none());
         assert!(transport_hint(None, "更新清单解析失败").is_none());
+    }
+
+    // ---------------------------------------------------------------------
+    // 闲时自动更新：配置键、PATCH 语义、检查周期钳制
+    // ---------------------------------------------------------------------
+
+    /// 把 `WB_SWITCH_HOME` 指向临时目录并在 drop 时还原：测试绝不读写真实 `~/.wb-switch`。
+    struct HomeGuard {
+        previous: Option<std::ffi::OsString>,
+        root: PathBuf,
+    }
+
+    impl HomeGuard {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "wb-update-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { previous, root }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, value),
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// `WB_SWITCH_HOME` 是进程级全局变量：本模块里改写它的用例互相串行。
+    static HOME_ENV_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_home_env() -> std::sync::MutexGuard<'static, ()> {
+        HOME_ENV_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn idle_auto_update_and_check_interval_default_off_and_daily() {
+        let _guard = lock_home_env();
+        let _home = HomeGuard::new("defaults");
+        // 空目录：开关默认关闭、周期默认每天，load 返回值必须带这两个键。
+        assert!(!idle_auto_update_enabled());
+        assert_eq!(check_interval_minutes(), 1440);
+        let cfg = load_github_config();
+        assert_eq!(cfg["idle_auto_update"], json!(false));
+        assert_eq!(cfg["check_interval_minutes"], json!(1440));
+        // 空目录下读配置不应凭空写文件。
+        assert!(!github_config_file().exists());
+    }
+
+    #[test]
+    fn idle_auto_update_patch_semantics_and_roundtrip() {
+        let _guard = lock_home_env();
+        let _home = HomeGuard::new("patch");
+        // 先写一份带其它设置的配置，验证后续 PATCH 只改目标键。
+        save_github_config(&json!({
+            "owner": "owner-a",
+            "repo": "repo-a",
+            "proxy": "http://127.0.0.1:7897",
+            "proxy_enabled": true,
+            "auto_download": false,
+            "skipped_version": "0.1.50",
+        }))
+        .unwrap();
+
+        set_idle_auto_update(true).unwrap();
+        let cfg = load_github_config();
+        assert!(idle_auto_update_enabled());
+        assert_eq!(cfg["idle_auto_update"], json!(true));
+        assert_eq!(cfg["auto_download"], json!(false));
+        assert_eq!(cfg["skipped_version"], json!("0.1.50"));
+        assert_eq!(cfg["proxy_enabled"], json!(true));
+        assert_eq!(cfg["proxy"], json!("http://127.0.0.1:7897"));
+        assert_eq!(cfg["owner"], json!("owner-a"));
+        assert_eq!(cfg["repo"], json!("repo-a"));
+
+        set_check_interval_minutes(360).unwrap();
+        assert_eq!(check_interval_minutes(), 360);
+        assert!(idle_auto_update_enabled(), "改周期不得关掉闲时开关");
+        assert_eq!(load_github_config()["auto_download"], json!(false));
+
+        // 老调用方只发 owner/repo/proxy：不得把新键重置成默认值。
+        save_github_config(&json!({
+            "owner": "owner-b",
+            "repo": "repo-a",
+            "proxy": "",
+        }))
+        .unwrap();
+        let cfg = load_github_config();
+        assert_eq!(cfg["owner"], json!("owner-b"));
+        assert_eq!(cfg["idle_auto_update"], json!(true));
+        assert_eq!(cfg["check_interval_minutes"], json!(360));
+        assert_eq!(cfg["auto_download"], json!(false));
+        assert_eq!(cfg["skipped_version"], json!("0.1.50"));
+
+        // 显式带新键时按调用方的值覆盖。
+        save_github_config(&json!({
+            "owner": "owner-b",
+            "repo": "repo-a",
+            "proxy": "",
+            "idle_auto_update": false,
+            "check_interval_minutes": 60,
+        }))
+        .unwrap();
+        assert!(!idle_auto_update_enabled());
+        assert_eq!(check_interval_minutes(), 60);
+
+        // 关闭开关只改这一个键。
+        set_idle_auto_update(true).unwrap();
+        set_idle_auto_update(false).unwrap();
+        assert!(!idle_auto_update_enabled());
+        assert_eq!(check_interval_minutes(), 60);
+    }
+
+    #[test]
+    fn check_interval_minutes_clamped_and_roundtrip() {
+        let _guard = lock_home_env();
+        let _home = HomeGuard::new("interval");
+        // 写入越界值按边界钳制后再落盘。
+        set_check_interval_minutes(10).unwrap();
+        assert_eq!(check_interval_minutes(), 30);
+        assert_eq!(load_github_config()["check_interval_minutes"], json!(30));
+
+        set_check_interval_minutes(99999).unwrap();
+        assert_eq!(check_interval_minutes(), 10080);
+        assert_eq!(
+            load_github_config()["check_interval_minutes"],
+            json!(10080)
+        );
+
+        set_check_interval_minutes(60).unwrap();
+        assert_eq!(check_interval_minutes(), 60);
+
+        // 手改配置文件：非数字 / 缺失 → 默认 1440；越界数字 → clamp。
+        let file = github_config_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (raw, expected) in [
+            (r#"{"owner":"o","repo":"r","check_interval_minutes":"abc"}"#, 1440),
+            (r#"{"owner":"o","repo":"r","check_interval_minutes":null}"#, 1440),
+            (r#"{"owner":"o","repo":"r"}"#, 1440),
+            (r#"{"owner":"o","repo":"r","check_interval_minutes":5}"#, 30),
+            (r#"{"owner":"o","repo":"r","check_interval_minutes":-20}"#, 30),
+            (r#"{"owner":"o","repo":"r","check_interval_minutes":20000}"#, 10080),
+        ] {
+            std::fs::write(&file, raw).unwrap();
+            assert_eq!(check_interval_minutes(), expected, "配置：{raw}");
+            assert_eq!(
+                load_github_config()["check_interval_minutes"],
+                json!(expected),
+                "load 返回值应已归一化：{raw}"
+            );
+        }
+
+        // 手改开关为 true：读到 true（不因缺失周期而丢开关）。
+        std::fs::write(
+            &file,
+            r#"{"owner":"o","repo":"r","idle_auto_update":true}"#,
+        )
+        .unwrap();
+        assert!(idle_auto_update_enabled());
+        assert_eq!(check_interval_minutes(), 1440);
     }
 }

@@ -21,9 +21,12 @@ const IDLE_SNAPSHOT: UpdateSnapshot = {
   percent: null,
   message: null,
   checkedAt: null,
+  notes: null,
 };
 
 let snapshot: UpdateSnapshot = IDLE_SNAPSHOT;
+/** 首次 `update_state` 拉取是否已有结果（成功或失败都算）；模块级单例，不回退。 */
+let hydrated = false;
 const listeners = new Set<() => void>();
 let unlisten: (() => void) | undefined;
 /** 订阅代际：`start` / `stop` 都自增；迟到的 Promise 回调据此判断自己是否已作废。 */
@@ -31,6 +34,11 @@ let generation = 0;
 
 function publish(next: UpdateSnapshot) {
   snapshot = next;
+  for (const listener of listeners) listener();
+}
+
+function publishHydrated() {
+  hydrated = true;
   for (const listener of listeners) listener();
 }
 
@@ -43,6 +51,10 @@ function start() {
     })
     .catch(() => {
       // 拉取失败保持上一次快照：事件推送仍会覆盖它。
+    })
+    .finally(() => {
+      // 首次水合完成（成功或失败都算）：失败也不能让 hydrated 永远是 false。
+      if (current === generation && !hydrated) publishHydrated();
     });
   if (api.isWebui()) return;
   void listen<UpdateSnapshot>("update-state", (event) => {
@@ -77,7 +89,23 @@ function getSnapshot(): UpdateSnapshot {
   return snapshot;
 }
 
+function getHydrated(): boolean {
+  return hydrated;
+}
+
 /** 订阅当前更新状态快照（阶段 / 目标版本 / 下载进度 / 错误文案）。 */
 export function useUpdateState(): UpdateSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * 订阅更新状态快照 + 首次水合标志。
+ *
+ * `hydrated` 在首次 `update_state` 拉取有结果（成功或失败）后置 true 并通知；
+ * 启动弹窗据此只判定一次，避免把「运行期间后台下载完成」误当成启动时的待重启。
+ */
+export function useUpdateStateHydrated(): { snapshot: UpdateSnapshot; hydrated: boolean } {
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const hydrated = useSyncExternalStore(subscribe, getHydrated, getHydrated);
+  return { snapshot, hydrated };
 }

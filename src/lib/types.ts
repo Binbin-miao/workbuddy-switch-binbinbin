@@ -1161,6 +1161,10 @@ export interface GithubConfig {
   auto_download?: boolean;
   /** 用户明确跳过的版本号；空/缺省 = 没有跳过任何版本。 */
   skipped_version?: string;
+  /** 闲时自动更新开关：默认关闭（老配置缺该键 → false）。 */
+  idle_auto_update?: boolean;
+  /** 闲时自动更新检查间隔（分钟）：默认 1440（每天），后端按 30~10080 钳制。 */
+  check_interval_minutes?: number;
 }
 
 export interface UpdateInfo {
@@ -1172,6 +1176,8 @@ export interface UpdateInfo {
   releaseName?: string;
   releaseUrl?: string;
   publishedAt?: string;
+  /** 简略更新说明（更新清单 notes；302 兜底 / 无说明时为空串）。 */
+  notes?: string;
   error?: string;
   message?: string;
 }
@@ -1197,6 +1203,8 @@ export interface UpdateSnapshot {
   percent: number | null;
   message: string | null;
   checkedAt: number | null;
+  /** 简略更新说明（清单 notes）；可选，兼容旧后端 / 演示快照。 */
+  notes?: string | null;
 }
 
 /** CodeBuddy CN IDE（桌面客户端）状态；与 CodeBuddy CLI 独立。 */

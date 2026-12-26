@@ -5,6 +5,7 @@
 #   UPDATE_OS=windows UPDATE_ARCH=x86_64 sh scripts/gen-update-json.sh [owner] [repo]
 #   UPDATE_OS=linux UPDATE_ARCH=x86_64 UPDATE_BUNDLE=appimage|deb sh scripts/gen-update-json.sh [owner] [repo]
 # 可选：BUNDLE_DIR、UPDATE_ARCHIVE_NAME、UPDATE_KEYS、UPDATE_JSON_NAME
+# 可选：UPDATE_NOTES（更新说明文本）或 UPDATE_NOTES_FILE（文件路径，优先于 UPDATE_NOTES）
 set -e
 cd "$(dirname "$0")/.." || exit 1
 
@@ -112,10 +113,44 @@ for key in $PLATFORM_KEYS; do
 done
 
 mkdir -p "$BUNDLE_DIR"
+
+# 简略更新说明：UPDATE_NOTES_FILE 优先于 UPDATE_NOTES；都未设置时保持空串。
+NOTES_TEXT=""
+if [ -n "${UPDATE_NOTES_FILE:-}" ]; then
+  if [ -f "$UPDATE_NOTES_FILE" ]; then
+    NOTES_TEXT=$(cat "$UPDATE_NOTES_FILE")
+  else
+    echo "gen-update-json: 警告：UPDATE_NOTES_FILE 指向的文件不存在，已按空说明处理" >&2
+  fi
+elif [ -n "${UPDATE_NOTES:-}" ]; then
+  NOTES_TEXT="$UPDATE_NOTES"
+fi
+# 转义成 JSON 字符串（含引号）。python 的 json.dumps 默认 ensure_ascii=True，
+# 非 ASCII 字符输出为 \uXXXX，重定向到管道时也不受本机编码影响。
+# set -e 下转义失败（缺 python / Store 占位 / 本地代码页解码失败等）必须降级为空串，
+# 绝不能中断清单生成。
+NOTES_JSON='""'
+if [ -n "$NOTES_TEXT" ]; then
+  ESCAPED=""
+  if command -v python >/dev/null 2>&1; then
+    ESCAPED=$(printf '%s' "$NOTES_TEXT" | python -c 'import json, sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null) || ESCAPED=""
+  fi
+  if [ -z "$ESCAPED" ] && command -v python3 >/dev/null 2>&1; then
+    ESCAPED=$(printf '%s' "$NOTES_TEXT" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null) || ESCAPED=""
+  fi
+  case "$ESCAPED" in
+    \"*\") NOTES_JSON="$ESCAPED" ;;
+    *)
+      echo "gen-update-json: 警告：未能转义更新说明（缺少可用的 python 或转义失败），已按空说明处理" >&2
+      NOTES_JSON='""'
+      ;;
+  esac
+fi
+
 cat > "$JSON_FILE" << EOF
 {
   "version": "$VERSION",
-  "notes": "",
+  "notes": $NOTES_JSON,
   "pub_date": "$PUB_DATE",
   "platforms": {$PLATFORMS
   }

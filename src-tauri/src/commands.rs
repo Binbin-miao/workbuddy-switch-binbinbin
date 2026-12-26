@@ -1575,6 +1575,20 @@ pub fn update_set_auto_download(enabled: bool) -> Result<Value, String> {
     Ok(update::load_github_config())
 }
 
+/// 开关「闲时自动更新」。PATCH 语义，只改这一个键。
+#[tauri::command]
+pub fn update_set_idle_auto_update(enabled: bool) -> Result<Value, String> {
+    update::set_idle_auto_update(enabled).map_err(|e| e.to_string())?;
+    Ok(update::load_github_config())
+}
+
+/// 设置闲时自动更新的检查间隔（分钟；30~10080，越界按边界处理）。PATCH 语义。
+#[tauri::command]
+pub fn update_set_check_interval(minutes: u32) -> Result<Value, String> {
+    update::set_check_interval_minutes(minutes).map_err(|e| e.to_string())?;
+    Ok(update::load_github_config())
+}
+
 /// 启动当前应用的新进程并退出旧进程，用于更新安装完成后的立即重启。
 #[tauri::command]
 pub fn relaunch_app(_app: tauri::AppHandle) -> Result<(), String> {

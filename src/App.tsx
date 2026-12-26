@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes } from "react-router-dom";
 import { ArrowUp, HardDrive, Link2, ListChecks, Loader2, MessagesSquare, Play, Settings, Sparkles, User } from "lucide-react";
@@ -27,7 +27,7 @@ import { useSessionsNavEnabled } from "@/lib/nav-prefs";
 import { changeCompanionEnabled, useCompanionEnabled } from "@/lib/use-companion-enabled";
 import { useCreditAutoRefresh } from "@/lib/use-credit-auto-refresh";
 import { useRotateDeferredNotice } from "@/lib/use-rotate-deferred-notice";
-import { useUpdateState } from "@/lib/use-update-state";
+import { useUpdateStateHydrated } from "@/lib/use-update-state";
 import { useWorkbuddyStatusRefresh } from "@/lib/use-workbuddy-status-refresh";
 import { useAccountsStore } from "@/stores/accounts";
 
@@ -153,11 +153,48 @@ function CompanionDemoFooter() {
 
 function UpdateCenter({ running }: { running: boolean | undefined }) {
   const version = useAccountsStore((s) => s.status?.version);
-  const snapshot = useUpdateState();
+  const { snapshot, hydrated } = useUpdateStateHydrated();
   const [dialogOpen, setDialogOpen] = useState(false);
   const showCompanion = api.isDesktop() && !demoModeEnabled;
   // 演示模式只提供只读演示浮层，不渲染正式版的悬浮窗开关。
   const showCompanionDemo = demoModeEnabled;
+
+  /** 本次启动是否已完成「待重启」弹窗判定（只判定一次）。 */
+  const startupPromptDone = useRef(false);
+  /** 本次运行是否见过检查 / 可升级 / 下载阶段：见过说明之后的 readyToRestart 是运行期下载完成的。 */
+  const sawLiveUpdatePhase = useRef(false);
+
+  useEffect(() => {
+    if (
+      snapshot.phase === "checking" ||
+      snapshot.phase === "available" ||
+      snapshot.phase === "downloading"
+    ) {
+      sawLiveUpdatePhase.current = true;
+    }
+  }, [snapshot.phase]);
+
+  useEffect(() => {
+    if (!hydrated || startupPromptDone.current) return;
+    // 运行期后台下载完成不自动弹窗（侧栏入口照旧存在）。
+    if (sawLiveUpdatePhase.current) {
+      startupPromptDone.current = true;
+      return;
+    }
+    if (snapshot.phase === "readyToRestart") {
+      // 启动时已是「待重启」：自动弹窗询问是否立即重启，并展示更新说明。
+      startupPromptDone.current = true;
+      setDialogOpen(true);
+      return;
+    }
+    if (snapshot.phase === "idle") {
+      // 后端恢复待安装更新包（`restore_pending_package`）在启动后约 5 秒才执行，
+      // 首次水合时快照还是 idle：先不下结论，等恢复结果（readyToRestart / 其它阶段）。
+      return;
+    }
+    // 其它阶段（已是最新 / 检查失败等）：本次启动不再自动弹窗。
+    startupPromptDone.current = true;
+  }, [hydrated, snapshot.phase]);
 
   // 阶段由 Rust 更新服务经 `update-state` 推送（托盘同源），前端不再轮询检查。
   // 已知目标版本时，检查中 / 失败也要保留入口，与托盘「升级到 vX / 点击重试」对齐。

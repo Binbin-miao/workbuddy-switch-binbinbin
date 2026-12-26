@@ -1371,6 +1371,29 @@ function useAuthFile(): string | undefined {
   return useAccountsStore((s) => s.status?.authFile);
 }
 
+/** 闲时自动更新的检查周期选项（分钟 → 文案）；与后端 30~10080 的钳制口径一致。 */
+const CHECK_INTERVAL_OPTIONS = [
+  { value: 60, label: "每 1 小时" },
+  { value: 360, label: "每 6 小时" },
+  { value: 720, label: "每 12 小时" },
+  { value: 1440, label: "每天" },
+  { value: 4320, label: "每 3 天" },
+  { value: 10080, label: "每 7 天" },
+] as const;
+
+const DEFAULT_CHECK_INTERVAL = 1440;
+
+/** 后端只保证 30~10080 的合法分钟数：不在选项里时回落到「每天」，避免 Select 空显示。 */
+function normalizeCheckInterval(minutes: number | undefined): number {
+  return CHECK_INTERVAL_OPTIONS.some((option) => option.value === minutes)
+    ? (minutes as number)
+    : DEFAULT_CHECK_INTERVAL;
+}
+
+function checkIntervalLabel(minutes: number): string {
+  return CHECK_INTERVAL_OPTIONS.find((option) => option.value === minutes)?.label ?? "每天";
+}
+
 /** 自动更新：检查公开 GitHub Releases 源 + 安装签名更新。 */
 function UpdateCard() {
   const version = useAccountsStore((s) => s.status?.version);
@@ -1388,6 +1411,20 @@ function UpdateCard() {
   /** 发现新版本后自动后台下载；缺省开（老配置没有该键时也按开处理）。 */
   const [autoDownload, setAutoDownload] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
+  /** 闲时自动更新：默认关闭（老配置没有该键 → false）。 */
+  const [idleAutoUpdate, setIdleAutoUpdate] = useState(false);
+  const [idleSaving, setIdleSaving] = useState(false);
+  /** 闲时检查周期（分钟）：默认每天，非法值回落到 1440。 */
+  const [checkInterval, setCheckInterval] = useState(DEFAULT_CHECK_INTERVAL);
+  const [intervalSaving, setIntervalSaving] = useState(false);
+
+  /** 保存成功后的配置回填：同步自动更新相关开关与周期，避免旧返回值把界面带偏。 */
+  function applyAutoUpdateConfig(saved: GithubConfig) {
+    setGithubConfig(saved);
+    setAutoDownload(saved.auto_download ?? true);
+    setIdleAutoUpdate(saved.idle_auto_update ?? false);
+    setCheckInterval(normalizeCheckInterval(saved.check_interval_minutes ?? DEFAULT_CHECK_INTERVAL));
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -1395,10 +1432,9 @@ function UpdateCard() {
       .getGithubConfig()
       .then((config) => {
         if (cancelled) return;
-        setGithubConfig(config);
+        applyAutoUpdateConfig(config);
         setProxyUrl(config.proxy ?? "");
         setProxyEnabled(config.proxy_enabled ?? false);
-        setAutoDownload(config.auto_download ?? true);
       })
       .catch((e) => {
         if (!cancelled) toast.error("更新配置加载失败", { description: api.asError(e) });
@@ -1454,7 +1490,7 @@ function UpdateCard() {
         proxy: nextProxy,
         proxy_enabled: nextEnabled,
       });
-      setGithubConfig(saved);
+      applyAutoUpdateConfig(saved);
       setProxyUrl(saved.proxy ?? "");
       setProxyEnabled(saved.proxy_enabled ?? false);
       toast.success(successText);
@@ -1499,8 +1535,7 @@ function UpdateCard() {
     setAutoSaving(true);
     try {
       const saved = await api.updateSetAutoDownload(next);
-      setGithubConfig(saved);
-      setAutoDownload(saved.auto_download ?? true);
+      applyAutoUpdateConfig(saved);
       toast.success(next ? "已开启自动后台下载" : "已关闭自动后台下载");
     } catch (e) {
       toast.error("保存自动下载设置失败", { description: api.asError(e) });
@@ -1509,11 +1544,44 @@ function UpdateCard() {
     }
   }
 
+  /** 开关「闲时自动更新」：立即落盘，失败保持原状态（Switch 为受控组件，不做乐观修改）。 */
+  async function toggleIdleAutoUpdate(next: boolean) {
+    if (idleSaving) return;
+    setIdleSaving(true);
+    try {
+      const saved = await api.updateSetIdleAutoUpdate(next);
+      applyAutoUpdateConfig(saved);
+      toast.success(next ? "已开启闲时自动更新" : "已关闭闲时自动更新");
+    } catch (e) {
+      toast.error("保存闲时自动更新设置失败", { description: api.asError(e) });
+    } finally {
+      setIdleSaving(false);
+    }
+  }
+
+  /** 修改「闲时自动更新」检查间隔：立即落盘，失败回滚到改动前的选项。 */
+  async function changeCheckInterval(minutes: number) {
+    if (intervalSaving) return;
+    const previous = checkInterval;
+    setIntervalSaving(true);
+    setCheckInterval(minutes);
+    try {
+      const saved = await api.updateSetCheckInterval(minutes);
+      applyAutoUpdateConfig(saved);
+      toast.success(`检查间隔已更新为${checkIntervalLabel(normalizeCheckInterval(saved.check_interval_minutes ?? minutes))}`);
+    } catch (e) {
+      setCheckInterval(previous);
+      toast.error("保存检查间隔失败", { description: api.asError(e) });
+    } finally {
+      setIntervalSaving(false);
+    }
+  }
+
   /** 清除「已跳过版本」：下次发现同一版本会重新提示并自动下载。 */
   async function clearSkipped() {
     try {
       const saved = await api.updateClearSkippedVersion();
-      setGithubConfig(saved);
+      applyAutoUpdateConfig(saved);
       toast.success("已取消跳过，下次发现该版本会重新提示");
     } catch (e) {
       toast.error("取消跳过失败", { description: api.asError(e) });
@@ -1571,6 +1639,62 @@ function UpdateCard() {
               onCheckedChange={(next) => void toggleAutoDownload(next)}
               disabled={autoSaving}
             />
+          </DemoAction>
+        </SettingsFieldRow>
+
+        <SettingsFieldRow
+          label="闲时自动更新"
+          description={
+            idleAutoUpdate
+              ? `已开启：${checkIntervalLabel(checkInterval)}在后台检查并自动下载更新；只在没有切号/刷新等任务时执行，下载完成后不打断你，下次打开应用时弹窗询问是否立即重启并显示更新说明。`
+              : "默认关闭。开启后会按下方间隔在闲时自动检查并下载更新，下次打开应用时弹窗询问是否重启，并显示简略更新说明。"
+          }
+          htmlFor="update-idle-auto-update"
+          className="bg-muted/25"
+        >
+          <DemoAction>
+            <Switch
+              id="update-idle-auto-update"
+              aria-label="闲时自动更新"
+              checked={idleAutoUpdate}
+              onCheckedChange={(next) => void toggleIdleAutoUpdate(next)}
+              disabled={idleSaving}
+            />
+          </DemoAction>
+        </SettingsFieldRow>
+
+        <SettingsFieldRow
+          label="自动检查间隔"
+          description={
+            idleAutoUpdate
+              ? "闲时自动更新开启后，按这个间隔检查新版本（默认每天）。"
+              : "闲时自动更新开启后，按这个间隔检查新版本（默认每天）。当前开关关闭，开启闲时自动更新后生效。"
+          }
+          htmlFor="update-check-interval"
+          className="bg-muted/25"
+        >
+          <DemoAction>
+            <Select
+              value={String(checkInterval)}
+              onValueChange={(value) => void changeCheckInterval(Number(value))}
+              disabled={intervalSaving}
+            >
+              <SelectTrigger
+                id="update-check-interval"
+                size="sm"
+                className="w-full sm:w-40"
+                aria-label="自动检查间隔"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CHECK_INTERVAL_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={String(option.value)}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </DemoAction>
         </SettingsFieldRow>
 

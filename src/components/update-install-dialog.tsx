@@ -20,6 +20,19 @@ interface UpdateInstallDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
+/** 简略更新说明：空串不渲染；内容由调用方做长度保护。 */
+function UpdateNotes({ notes }: { notes: string }) {
+  if (!notes) return null;
+  return (
+    <div className="mt-2 space-y-1 border-t pt-2">
+      <div className="text-xs font-medium">更新说明</div>
+      <div className="max-h-40 overflow-y-auto whitespace-pre-line break-words text-xs text-muted-foreground">
+        {notes}
+      </div>
+    </div>
+  );
+}
+
 /**
  * 统一更新弹窗：只展示 Rust 更新状态机（与托盘菜单同源）的阶段与进度。
  *
@@ -37,6 +50,9 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
   const targetVersion = snapshot.latest ?? "新版本";
   const percent = snapshot.percent;
   const error = actionError ?? snapshot.message ?? "未知更新错误";
+  // 简略更新说明：trim 后非空才展示，超过 600 字符截断，避免超长说明撑爆弹窗。
+  const rawNotes = (snapshot.notes ?? "").trim();
+  const notesForDisplay = rawNotes.length > 600 ? `${rawNotes.slice(0, 600)}…` : rawNotes;
 
   useEffect(() => {
     if (!open) return;
@@ -152,7 +168,8 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
               "没有发现高于当前版本的签名更新包。"}
             {phase === "available" &&
               `发现新版本 v${targetVersion}，下载后由你决定何时重启安装。`}
-            {phase === "readyToRestart" && "更新包已下载，重启应用后完成安装并生效。"}
+            {phase === "readyToRestart" &&
+              `新版本 v${targetVersion} 已下载完成，是否立即重启完成升级？`}
             {phase === "error" && "自动更新未完成，你仍然可以从 GitHub Release 页面手动下载。"}
           </DialogDescription>
         </DialogHeader>
@@ -170,6 +187,7 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
             <p className="text-xs text-muted-foreground">
               开启「自动后台下载」时，发现新版本会自动开始下载；这里只是手动入口。下载在后台进行，关掉窗口不会中断。
             </p>
+            <UpdateNotes notes={notesForDisplay} />
           </div>
         )}
 
@@ -209,7 +227,8 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
 
         {phase === "readyToRestart" && (
           <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-800">
-            v{targetVersion} 已准备完成，重启应用后生效。
+            <p>v{targetVersion} 已准备完成，重启应用后生效。</p>
+            <UpdateNotes notes={notesForDisplay} />
           </div>
         )}
 
@@ -246,12 +265,12 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
           {phase === "readyToRestart" && (
             <>
               <Button variant="outline" onClick={() => onOpenChange(false)} disabled={restarting}>
-                立即关闭
+                稍后
               </Button>
               <DemoAction>
                 <Button onClick={() => void restartApp()} disabled={restarting}>
                   {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                  {restarting ? "正在重启…" : "重启以完成升级"}
+                  {restarting ? "正在重启…" : "立即重启"}
                 </Button>
               </DemoAction>
             </>
