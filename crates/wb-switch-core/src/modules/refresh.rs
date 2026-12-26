@@ -16,8 +16,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crate::modules::account::{
-    build_auth_headers, credentials_marker, get_str, has_plaintext_credentials, is_envelope,
-    is_envelope_value, load_accounts, secret_value, upsert_account, variant_of,
+    build_auth_headers, credentials_marker, get_str, has_dual_credentials,
+    has_plaintext_credentials, is_envelope, is_envelope_value, load_accounts, secret_value,
+    upsert_account, variant_of,
 };
 use crate::modules::auth_file::{auth_file_path, is_logged_out_path};
 use crate::modules::config::{
@@ -402,6 +403,52 @@ fn live_is_newer(account: &Value, live: &LiveCredentials) -> bool {
     newer_refresh || newer_expires
 }
 
+/// 双凭据账号的 live 信封是否比「客户端快照族」更新：基准 = `desktop_credentials`。
+///
+/// 与 [`live_is_newer`] 同一把尺子（uid 校验、lastRefreshTime / expiresAt 双侧证据），
+/// 只是基准换成客户端快照族的代次标记——工具明文族的标记与本族无关，拿它当基准会
+/// 让工具刷新（明文更新）把客户端轮换出的新一代信封误判成陈旧。
+fn live_is_newer_than_desktop(account: &Value, live: &LiveCredentials) -> bool {
+    let account_uid = get_str(account, "uid").unwrap_or_default();
+    if account_uid.is_empty() || live.uid.is_empty() || account_uid != live.uid {
+        return false;
+    }
+    let snapshot = account.get("desktop_credentials");
+    // 快照没有有效代次标记 → 无法证明 live 更新，直接判否。
+    let Some(store_marker) = snapshot.and_then(credentials_marker) else {
+        return false;
+    };
+    let newer_refresh = live
+        .last_refresh_time
+        .is_some_and(|timestamp| timestamp > store_marker);
+    let newer_expires = match (
+        live.expires_at,
+        snapshot.and_then(|snapshot| norm_ts(snapshot.get("expiresAt"))),
+    ) {
+        (Some(live_exp), Some(store_exp)) => live_exp > store_exp,
+        _ => false,
+    };
+    newer_refresh || newer_expires
+}
+
+/// 同 uid 的 live 是否「客户端占用」从而阻塞工具刷新。
+///
+/// 双凭据 + 客户端信封 live：客户端在它自己的信封族里轮换，工具走自己独立的明文族，
+/// 占用不阻塞工具刷新（只把客户端最新一代落进快照）。其余情况沿用单持有者语义。
+fn client_live_blocks_tool_refresh(account: &Value, live_is_enveloped: bool) -> bool {
+    !(has_dual_credentials(account) && live_is_enveloped)
+}
+
+/// adopt / 刷新第 2 步的 live 更新基准：双凭据 + 客户端信封 live 时取客户端快照族，
+/// 其余（单持有者，或双凭据但 live 是明文）沿用原有 [`live_is_newer`]。
+fn live_is_newer_for_adopt(account: &Value, live: &LiveCredentials) -> bool {
+    if has_dual_credentials(account) && live_credentials_are_enveloped(live) {
+        live_is_newer_than_desktop(account, live)
+    } else {
+        live_is_newer(account, live)
+    }
+}
+
 /// live 凭据是否携带加密信封（access_token 或 refresh_token 任一为信封对象）。
 fn live_credentials_are_enveloped(creds: &LiveCredentials) -> bool {
     is_envelope_value(&creds.access_token)
@@ -458,9 +505,12 @@ fn desktop_snapshot_covers_live(account: &Value, live: &LiveCredentials) -> bool
 ///
 /// - 桌面信封 + 账号仍有明文 API 凭据：只写 `desktop_credentials` 快照并返回，
 ///   不改 API 字段、不清失效标记——信封永不覆盖明文，否则签到/积分等失效；
+///   双凭据账号（工具明文族 + 客户端快照族并行）走的就是这条，双凭据标记保留；
 /// - 其余情况沿用 API 回填（token/过期/刷新时间/auth_raw/profile_raw 并清失效标记）；
-///   live 明文即最新一代，回填后移除旧桌面快照。
+///   live 明文即最新一代，回填后移除旧桌面快照（双凭据账号连带移除双凭据标记，
+///   两族回到同一明文族）。
 fn apply_live_credentials(account: &mut Value, live_root: &Value, creds: &LiveCredentials) {
+    let dual = has_dual_credentials(account);
     let live_is_envelope = live_credentials_are_enveloped(creds);
     if live_is_envelope && has_plaintext_credentials(account) {
         // 旧快照保护：新快照无有效标记不得顶掉有标记的旧快照，且只有
@@ -517,17 +567,37 @@ fn apply_live_credentials(account: &mut Value, live_root: &Value, creds: &LiveCr
         map.remove(key);
     }
     if !live_is_envelope {
-        // live 明文即最新一代：仅当旧桌面快照不更新（无快照，或 old <= live）才作废；
-        // live 缺刷新标记或比旧快照还旧时保留旧快照，不让缺标记的 live 抹掉新一代桌面凭据。
-        let old_marker = map.get("desktop_credentials").and_then(credentials_marker);
-        let live_marker = creds.last_refresh_time.filter(|timestamp| *timestamp > 0);
-        let drop_snapshot = match old_marker {
-            None => true,
-            Some(old) => live_marker.is_some_and(|live| old <= live),
-        };
-        if drop_snapshot {
+        if dual {
+            // 双凭据账号收到明文 live：客户端/工具已回到同一明文族，回退单持有者语义
+            // （强制作废快照，不看快照标记是否更新——另一族已无存在的意义）。
             map.remove("desktop_credentials");
+            map.remove("dual_credentials");
+        } else {
+            // live 明文即最新一代：仅当旧桌面快照不更新（无快照，或 old <= live）才作废；
+            // live 缺刷新标记或比旧快照还旧时保留旧快照，不让缺标记的 live 抹掉新一代桌面凭据。
+            let old_marker = map.get("desktop_credentials").and_then(credentials_marker);
+            let live_marker = creds.last_refresh_time.filter(|timestamp| *timestamp > 0);
+            let drop_snapshot = match old_marker {
+                None => true,
+                Some(old) => live_marker.is_some_and(|live| old <= live),
+            };
+            if drop_snapshot {
+                map.remove("desktop_credentials");
+            }
         }
+    }
+}
+
+/// 工具刷新成功落盘前的客户端快照清理策略。
+///
+/// - 单持有者：工具刷出的明文是最新一代，旧客户端桌面快照随之作废；
+/// - 双凭据：两族独立，工具刷新只替换工具明文族，客户端快照族与双凭据标记原样保留。
+fn clear_snapshot_after_tool_refresh(account: &mut Value) {
+    if has_dual_credentials(account) {
+        return;
+    }
+    if let Some(map) = account.as_object_mut() {
+        map.remove("desktop_credentials");
     }
 }
 
@@ -779,6 +849,8 @@ enum RefreshMode {
 
 /// 把 live 认证文件里同 uid 且严格更新的凭据回填到账号库。
 ///
+/// 双凭据账号 + 客户端信封 live 时，比较基准是账号的客户端快照族
+/// （[`live_is_newer_than_desktop`]），工具明文族更新与否不影响客户端轮换的采纳。
 /// 调用方必须持有 auth 事务锁（`switch_account` 已持有；保活循环在写入前获取），
 /// 保持 `auth-state → accounts` 锁顺序。缺失/未变/失败一律静默返回 None。
 pub fn adopt_live_credentials_to_store(variant: WbVariant) -> Option<String> {
@@ -792,7 +864,7 @@ pub fn adopt_live_credentials_to_store(variant: WbVariant) -> Option<String> {
     let mut account = load_accounts()
         .into_iter()
         .find(|acc| get_str(acc, "uid").as_deref() == Some(live.uid.as_str()))?;
-    if !live_is_newer(&account, &live) {
+    if !live_is_newer_for_adopt(&account, &live) {
         return None;
     }
     // 信封快照已覆盖同一代：不再重复写同一份快照（否则每轮保活/切号都无谓 upsert）。
@@ -863,29 +935,42 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
         if let Some(live) = read_live_credentials(root) {
             let account_uid = get_str(&account, "uid").unwrap_or_default();
             if !account_uid.is_empty() && account_uid == live.uid {
-                if live_is_newer(&account, &live) {
-                    // 信封快照已覆盖同一代：无需重复 adopt，按「活跃客户端占用」跳过。
-                    if desktop_snapshot_covers_live(&account, &live) {
-                        account["refresh_outcome"] = json!("skipped_active_client");
+                let live_env = live_credentials_are_enveloped(&live);
+                if client_live_blocks_tool_refresh(&account, live_env) {
+                    if live_is_newer(&account, &live) {
+                        // 信封快照已覆盖同一代：无需重复 adopt，按「活跃客户端占用」跳过。
+                        if desktop_snapshot_covers_live(&account, &live) {
+                            account["refresh_outcome"] = json!("skipped_active_client");
+                            return account;
+                        }
+                        apply_live_credentials(&mut account, root, &live);
+                        let result = persist_refresh_account(&mut account);
+                        account = fold_persist_outcome(account, result);
+                        account["refresh_outcome"] = json!("adopted");
+                        account["refresh_skipped"] = json!("live_owner");
+                        // 与成功刷新同一口径：Windows 下同步 CLI settings env。
+                        if cfg!(windows) {
+                            let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
+                                &account,
+                                previous_access_token.as_deref(),
+                            );
+                        }
                         return account;
                     }
+                    // 同 uid 且 live 不更新：官方客户端正在使用该账号，绝不抢着轮换。
+                    account["refresh_outcome"] = json!("skipped_active_client");
+                    return account;
+                }
+                // 双凭据 + 客户端信封 live：客户端在它自己的信封族里轮换，工具只用
+                // 自己独立的明文族。这里只把客户端最新一代落进快照，然后继续往下走
+                // 工具自己的刷新流程——绝不 return（否则工具明文族长期得不到刷新）。
+                if live_is_newer_than_desktop(&account, &live)
+                    && !desktop_snapshot_covers_live(&account, &live)
+                {
                     apply_live_credentials(&mut account, root, &live);
                     let result = persist_refresh_account(&mut account);
                     account = fold_persist_outcome(account, result);
-                    account["refresh_outcome"] = json!("adopted");
-                    account["refresh_skipped"] = json!("live_owner");
-                    // 与成功刷新同一口径：Windows 下同步 CLI settings env。
-                    if cfg!(windows) {
-                        let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(
-                            &account,
-                            previous_access_token.as_deref(),
-                        );
-                    }
-                    return account;
                 }
-                // 同 uid 且 live 不更新：官方客户端正在使用该账号，绝不抢着轮换。
-                account["refresh_outcome"] = json!("skipped_active_client");
-                return account;
             }
         }
     }
@@ -1061,9 +1146,9 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
         for key in REFRESH_FAILURE_KEYS {
             map.remove(key);
         }
-        // 工具刷出的明文是最新一代：旧客户端桌面快照随之作废。
-        map.remove("desktop_credentials");
     }
+    // 工具刷出的明文是最新一代：旧客户端桌面快照随之作废；双凭据账号保留客户端快照族。
+    clear_snapshot_after_tool_refresh(&mut account);
     let result = persist_refresh_account(&mut account);
     account = fold_persist_outcome(account, result);
     account["refresh_outcome"] = json!("refreshed");
@@ -2679,5 +2764,292 @@ mod tests {
             account.get("desktop_credentials").is_none(),
             "live 明文更新一代必须移除旧快照: {account}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 双凭据（工具独立明文族 + 客户端信封快照族）
+    // -----------------------------------------------------------------------
+
+    /// 双凭据账号快照（客户端信封族）与工具明文族并存的内存账号。
+    fn dual_account(snapshot_marker: i64, plain_marker: i64) -> Value {
+        json!({
+            "id": "acc-dual",
+            "uid": "uid-1",
+            "access_token": "TOOL-AT",
+            "refresh_token": "TOOL-RT",
+            "expiresAt": plain_marker + 3_600_000,
+            "refreshedAt": plain_marker,
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "SNAP-ENV-AT"},
+                "refresh_token": {"$wbEncrypted": 1, "envelope": "SNAP-ENV-RT"},
+                "expiresAt": snapshot_marker + 3_600_000,
+                "refreshedAt": snapshot_marker,
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        })
+    }
+
+    /// 双凭据 live 信封的更新基准 = 客户端快照族：工具明文族标记更新时旧
+    /// `live_is_newer` 判 false（把客户端新一代误判成陈旧），快照基准必须判 live 更新。
+    #[test]
+    fn live_is_newer_than_desktop_uses_snapshot_marker_for_dual() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let plain_marker = snapshot_marker + 100_000;
+        let dual = dual_account(snapshot_marker, plain_marker);
+        let envelope_live = |last_refresh_time: i64, expires_at: i64| {
+            live_root(
+                "uid-1",
+                json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-AT"}),
+                json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-RT"}),
+                json!(expires_at),
+                json!(expires_at + 30 * 86_400_000_i64),
+                json!(last_refresh_time),
+            )
+        };
+
+        // 快照标记 100 / 工具明文标记 200 / live 信封 150，且 live 过期时间更早
+        // （唯一证据是 lastRefreshTime）：快照基准判更新，明文基准判陈旧。
+        let newer = envelope_live(snapshot_marker + 50_000, snapshot_marker + 3_599_000);
+        let newer_creds = read_live_credentials(&newer).unwrap();
+        assert!(
+            live_is_newer_than_desktop(&dual, &newer_creds),
+            "快照基准下 live 150 > 快照 100 即更新"
+        );
+        assert!(
+            !live_is_newer(&dual, &newer_creds),
+            "工具明文基准会判 false（明文标记 200 更晚），这正是本次要修的口径"
+        );
+
+        // 只有 expiresAt 单向证据：lastRefreshTime 与快照同代，过期时间更大 → 仍判更新。
+        let expires_only = envelope_live(snapshot_marker, snapshot_marker + 3_601_000);
+        assert!(live_is_newer_than_desktop(
+            &dual,
+            &read_live_credentials(&expires_only).unwrap()
+        ));
+        assert!(!live_is_newer_than_desktop(
+            &dual,
+            &read_live_credentials(&envelope_live(
+                snapshot_marker,
+                snapshot_marker + 3_600_000
+            ))
+            .unwrap()
+        ), "同代（不严格更新）不算更新");
+
+        // uid 不匹配 → false。
+        let other_uid = live_root(
+            "uid-2",
+            json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-AT"}),
+            json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-RT"}),
+            json!(snapshot_marker + 3_601_000),
+            json!(snapshot_marker + 30 * 86_400_000_i64),
+            json!(snapshot_marker + 50_000),
+        );
+        assert!(!live_is_newer_than_desktop(
+            &dual,
+            &read_live_credentials(&other_uid).unwrap()
+        ));
+
+        // 快照无有效代次标记 → false（无证据不得判更新）。
+        let mut unmarked_snapshot = dual.clone();
+        unmarked_snapshot["desktop_credentials"] =
+            json!({"access_token": {"$wbEncrypted": 1, "envelope": "SNAP-ENV-AT"}});
+        assert!(!live_is_newer_than_desktop(
+            &unmarked_snapshot,
+            &newer_creds
+        ));
+        // 没有桌面快照同样 false。
+        let mut no_snapshot = dual.clone();
+        no_snapshot.as_object_mut().unwrap().remove("desktop_credentials");
+        assert!(!live_is_newer_than_desktop(&no_snapshot, &newer_creds));
+    }
+
+    /// 双凭据 + 客户端信封 live：adopt 基准换成快照族 → 采纳并只更新客户端快照族，
+    /// 工具明文族与双凭据标记原样保留。
+    #[test]
+    fn adopt_live_credentials_updates_snapshot_when_dual_plaintext_marker_is_newer() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let plain_marker = snapshot_marker + 100_000;
+        let live_marker = snapshot_marker + 50_000;
+        let dual = dual_account(snapshot_marker, plain_marker);
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-AT"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "LIVE-ENV-RT"});
+        let root = live_root(
+            "uid-1",
+            envelope_at.clone(),
+            envelope_rt.clone(),
+            json!(snapshot_marker + 3_599_000),
+            json!(snapshot_marker + 30 * 86_400_000_i64),
+            json!(live_marker),
+        );
+        let live = read_live_credentials(&root).unwrap();
+        assert!(live_credentials_are_enveloped(&live));
+        assert!(has_dual_credentials(&dual));
+
+        // adopt 的两道闸门：更新基准换成快照族；同代去重不得拦下（快照仍是旧一代）。
+        assert!(!live_is_newer(&dual, &live), "旧基准会拒绝采纳客户端新一代");
+        assert!(live_is_newer_for_adopt(&dual, &live));
+        assert!(!desktop_snapshot_covers_live(&dual, &live));
+
+        let mut account = dual.clone();
+        apply_live_credentials(&mut account, &root, &live);
+
+        assert_eq!(account["access_token"], "TOOL-AT", "工具明文族不得被信封覆盖");
+        assert_eq!(account["refresh_token"], "TOOL-RT");
+        assert_eq!(account["expiresAt"], plain_marker + 3_600_000);
+        assert_eq!(account["refreshedAt"], plain_marker);
+        assert!(has_dual_credentials(&account), "双凭据标记必须保留");
+        let snapshot = &account["desktop_credentials"];
+        assert_eq!(snapshot["access_token"], envelope_at, "客户端快照族被更新");
+        assert_eq!(snapshot["refresh_token"], envelope_rt);
+        assert_eq!(snapshot["refreshedAt"], live_marker);
+        assert_eq!(snapshot["auth_raw"], root);
+    }
+
+    /// 双凭据账号收到明文 live：两族回到同一明文族 → 移除双凭据标记并强制移除快照。
+    #[test]
+    fn apply_live_credentials_plaintext_live_clears_dual_and_snapshot() {
+        let base = 1_700_000_000_000_i64;
+        let root = live_root(
+            "uid-1",
+            json!("LIVE-PLAIN-AT"),
+            json!("LIVE-PLAIN-RT"),
+            json!(base + 7_200_000),
+            json!(base + 30 * 86_400_000_i64),
+            json!(base),
+        );
+        let creds = read_live_credentials(&root).unwrap();
+        assert!(!live_credentials_are_enveloped(&creds));
+
+        // 快照比 live 还新：单持有者会保留快照，双凭据仍必须强制清除。
+        let snapshot_marker = base + 60_000;
+        let mut dual = dual_account(snapshot_marker, base - 3_600_000);
+        assert!(has_dual_credentials(&dual));
+        apply_live_credentials(&mut dual, &root, &creds);
+        assert_eq!(dual["access_token"], "LIVE-PLAIN-AT");
+        assert_eq!(dual["refresh_token"], "LIVE-PLAIN-RT");
+        assert_eq!(dual["expiresAt"], base + 7_200_000);
+        assert_eq!(dual["refreshedAt"], base);
+        assert!(
+            dual.get("dual_credentials").is_none(),
+            "明文 live 使两族回到同一明文族，必须移除双凭据标记: {dual}"
+        );
+        assert!(
+            dual.get("desktop_credentials").is_none(),
+            "双凭据遇到明文 live 必须强制移除客户端快照: {dual}"
+        );
+
+        // 非双凭据保持原语义：快照比 live 更新（old > live）→ 旧快照保留。
+        let mut single = dual_account(snapshot_marker, base - 3_600_000);
+        single.as_object_mut().unwrap().remove("dual_credentials");
+        apply_live_credentials(&mut single, &root, &creds);
+        assert_eq!(single["access_token"], "LIVE-PLAIN-AT");
+        assert!(
+            single["desktop_credentials"].is_object(),
+            "单持有者：比 live 更新的旧快照必须保留: {single}"
+        );
+    }
+
+    /// 工具刷新成功落盘前的快照清理：双凭据保留客户端快照族与标记，单持有者清快照。
+    #[test]
+    fn refresh_success_snapshot_cleanup_respects_dual() {
+        let snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "SNAP-ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "SNAP-ENV-RT"},
+            "refreshedAt": 222,
+            "auth_raw": {"auth": {"lastRefreshTime": 222}},
+        });
+
+        let mut dual = json!({
+            "id": "acc-dual",
+            "uid": "uid-1",
+            "access_token": "TOOL-AT",
+            "refresh_token": "TOOL-RT",
+            "dual_credentials": true,
+            "desktop_credentials": snapshot.clone(),
+        });
+        clear_snapshot_after_tool_refresh(&mut dual);
+        assert_eq!(
+            dual["desktop_credentials"], snapshot,
+            "双凭据：工具刷新只换工具明文族，客户端快照族必须保留: {dual}"
+        );
+        assert_eq!(dual["dual_credentials"], true);
+        assert_eq!(dual["access_token"], "TOOL-AT");
+
+        let mut single = json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "access_token": "PLAIN-AT",
+            "refresh_token": "PLAIN-RT",
+            "desktop_credentials": snapshot.clone(),
+        });
+        clear_snapshot_after_tool_refresh(&mut single);
+        assert!(
+            single.get("desktop_credentials").is_none(),
+            "单持有者：工具刷出的明文是最新一代，旧桌面快照随之作废: {single}"
+        );
+        assert_eq!(single["access_token"], "PLAIN-AT", "只清快照，不动工具明文");
+        assert!(single.get("dual_credentials").is_none());
+
+        // 非对象记录不 panic。
+        let mut not_object = json!("not an object");
+        clear_snapshot_after_tool_refresh(&mut not_object);
+        assert_eq!(not_object, json!("not an object"));
+    }
+
+    /// 第 2 步「客户端 live 是否阻塞工具刷新」矩阵：只有单持有者语义才阻塞。
+    #[test]
+    fn client_live_blocks_tool_refresh_matrix() {
+        let dual = json!({"uid": "uid-1", "dual_credentials": true});
+        let single = json!({"uid": "uid-1"});
+        let explicitly_single = json!({"uid": "uid-1", "dual_credentials": false});
+
+        assert!(
+            !client_live_blocks_tool_refresh(&dual, true),
+            "双凭据 + 客户端信封 live：两族互不干扰，不得停在 skipped_active_client"
+        );
+        assert!(
+            client_live_blocks_tool_refresh(&dual, false),
+            "双凭据 + 明文 live：沿用单持有者判定（先回填/占用）"
+        );
+        assert!(client_live_blocks_tool_refresh(&single, true));
+        assert!(client_live_blocks_tool_refresh(&single, false));
+        assert!(client_live_blocks_tool_refresh(&explicitly_single, true));
+    }
+
+    /// 保活 / 惰性刷新守卫对双凭据自然放行：快照更新不再被当成「不可刷新」。
+    #[test]
+    fn dual_credentials_pass_refresh_guards() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let plain_marker = snapshot_marker - 60_000;
+        let dual = json!({
+            "id": "acc-dual",
+            "uid": "uid-1",
+            "access_token": "TOOL-AT",
+            "refresh_token": "TOOL-RT",
+            "expiresAt": snapshot_marker - 1_000,
+            "refreshedAt": plain_marker,
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "NEW-ENV-AT"},
+                "refreshedAt": snapshot_marker,
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        // 守卫链（ensure_fresh_token / run_keepalive_cycle 同一组条件）逐条放行。
+        assert!(!crate::modules::account::desktop_snapshot_is_newer(&dual));
+        assert!(!has_envelope_credentials(&dual), "工具明文族不是信封");
+        assert!(get_str(&dual, "refresh_token").is_some());
+        assert!(get_str(&dual, "needs_relogin").is_none());
+        assert_eq!(
+            auto_refresh_skip_reason(&dual, snapshot_marker),
+            None,
+            "已过期的双凭据工具明文必须放行自动刷新"
+        );
+
+        // 同一数据去掉 dual：旧守卫不得回归（快照更新 → 跳过桌面快照）。
+        let mut single = dual.clone();
+        single.as_object_mut().unwrap().remove("dual_credentials");
+        assert!(crate::modules::account::desktop_snapshot_is_newer(&single));
     }
 }

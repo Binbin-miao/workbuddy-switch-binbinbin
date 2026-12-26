@@ -47,7 +47,27 @@ pub fn has_plaintext_credentials(acc: &Value) -> bool {
         .any(|key| matches!(acc.get(*key), Some(Value::String(s)) if !s.trim().is_empty()))
 }
 
-/// 凭据代次标记 = `max(norm_ts(refreshedAt), norm_ts(auth_raw.auth.lastRefreshTime))`，
+/// 账号是否同时持有两套互不干扰的登录族：工具明文族（顶层 `access_token` /
+/// `refresh_token`）与客户端快照族（`desktop_credentials`，可为信封）。
+///
+/// 缺省/false 即旧的「单持有者」语义：两族共用一条代次链，快照更新就判明文失效。
+/// 双凭据账号两族各自刷新自己的族，快照更新不代表工具明文失效。
+pub fn has_dual_credentials(acc: &Value) -> bool {
+    acc.get("dual_credentials").and_then(Value::as_bool) == Some(true)
+}
+
+/// 桌面快照是否确有可用凭据（`access_token` 或 `refresh_token` 至少一个非空）。
+///
+/// 空壳快照（只剩 `refreshedAt` 之类）不构成「客户端快照族」，不得据此开启双凭据。
+fn desktop_snapshot_has_credentials(acc: &Value) -> bool {
+    let Some(snapshot) = acc.get("desktop_credentials") else {
+        return false;
+    };
+    secret_value(snapshot, "access_token").is_some()
+        || secret_value(snapshot, "refresh_token").is_some()
+}
+
+/// 凭据代次标记 = `max(norm_ts(refreshedAt), norm_ts(auth_raw.auth.lastRefreshTime))`,
 /// 只保留 >0 的有效时间戳；没有任何标记返回 None。
 ///
 /// 与 `refresh::store_refresh_marker` 同口径：判断桌面快照与 API 明文谁更新时
@@ -67,7 +87,13 @@ pub fn credentials_marker(acc: &Value) -> Option<i64> {
 
 /// 桌面快照是否比账号当前 API 凭据更新：快照无有效标记 → false；
 /// API 无标记且快照有 → true；否则比较标记大小。
+///
+/// 双凭据账号直接返回 false：两族独立，各自刷新自己的族，快照更新不代表工具明文失效
+/// （详见 [`has_dual_credentials`]）。
 pub fn desktop_snapshot_is_newer(acc: &Value) -> bool {
+    if has_dual_credentials(acc) {
+        return false;
+    }
     let Some(snapshot_marker) = acc
         .get("desktop_credentials")
         .and_then(credentials_marker)
@@ -91,12 +117,24 @@ const CREDENTIAL_KEYS: [&str; 7] = [
     "auth_raw",
 ];
 
+/// 切号写 live 时，凭据是否应整组取自桌面快照。
+///
+/// 两个来源：
+/// - 单持有者：快照比 API 明文更新（[`desktop_snapshot_is_newer`]）；
+/// - 双凭据：账号确有客户端快照族（[`desktop_snapshot_has_credentials`]）时，
+///   切号一律把客户端快照写回客户端，即使工具明文族的标记更新。
+fn desktop_snapshot_supplies_auth(acc: &Value) -> bool {
+    desktop_snapshot_is_newer(acc)
+        || (has_dual_credentials(acc) && desktop_snapshot_has_credentials(acc))
+}
+
 /// 返回切号写 live 用的「effective 凭据源」副本。
 ///
-/// 桌面快照更新时以账号记录为底、整组替换为快照里存在的凭据字段；快照缺失的键
+/// 桌面快照作凭据源时以账号记录为底、整组替换为快照里存在的凭据字段；快照缺失的键
 /// 不回退旧 API 值——旧代 token 混进新一代登录态会被上游判重放 / 401。
+/// 凭据源判定见 [`desktop_snapshot_supplies_auth`]（双凭据始终用客户端快照）。
 pub fn effective_auth_account(acc: &Value) -> Value {
-    if !desktop_snapshot_is_newer(acc) {
+    if !desktop_snapshot_supplies_auth(acc) {
         return acc.clone();
     }
     let mut effective = acc.clone();
@@ -398,6 +436,8 @@ pub fn account_meta(acc: &Value) -> Value {
         "isEnterprise": is_enterprise_account(acc),
         // 档位随元数据下发，供宿主按档位过滤列表（缺省国内版，历史数据零迁移）。
         "variant": variant_of(acc).as_str(),
+        // 双凭据标记（工具明文族 + 客户端快照族并行）：只读元数据，供后续展示/诊断。
+        "dualCredentials": has_dual_credentials(acc),
     })
 }
 
@@ -528,6 +568,7 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         let credentials_changed = secret_value(&collected, "access_token")
             != secret_value(existing, "access_token")
             || secret_value(&collected, "refresh_token") != secret_value(existing, "refresh_token");
+        let collected_has_plaintext = has_plaintext_credentials(&collected);
         if let Some(obj) = collected.as_object_mut() {
             if credentials_changed {
                 // 新采集/扫码登录代表拿到了一份新凭据：清掉旧的失效标记，
@@ -540,6 +581,22 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                     "refresh_failed_reason",
                 ] {
                     obj.remove(key);
+                }
+                // 双凭据：重新扫码只换工具明文族，客户端快照族（信封）原样保留，
+                // 两族此后各自刷新、互不覆盖。没有可用快照、或本次采集本身只有
+                // 信封（无工具明文族）时退回单持有者语义，不得凭历史快照置 dual。
+                let preserved_snapshot = (desktop_snapshot_has_credentials(existing)
+                    && collected_has_plaintext)
+                .then(|| existing.get("desktop_credentials").cloned())
+                .flatten();
+                match preserved_snapshot {
+                    Some(snapshot) => {
+                        obj.insert("desktop_credentials".to_string(), snapshot);
+                        obj.insert("dual_credentials".to_string(), json!(true));
+                    }
+                    None => {
+                        obj.remove("dual_credentials");
+                    }
                 }
             } else {
                 // 凭据未变：保留已有记录的失效状态，不让重复导入把它抹掉。
@@ -561,12 +618,15 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                         obj.insert("refreshedAt".to_string(), value.clone());
                     }
                 }
-                // 凭据未变且采集自身未带快照：保留已有桌面快照；凭据变化时旧快照
-                // 随旧凭据一起作废，绝不沿用。
+                // 凭据未变且采集自身未带快照：保留已有桌面快照。
                 if obj.get("desktop_credentials").is_none() {
                     if let Some(snapshot) = existing.get("desktop_credentials") {
                         obj.insert("desktop_credentials".to_string(), snapshot.clone());
                     }
+                }
+                // 双凭据标记随记录继承：重复采集不得把它洗回单持有者。
+                if !obj.contains_key("dual_credentials") && has_dual_credentials(existing) {
+                    obj.insert("dual_credentials".to_string(), json!(true));
                 }
             }
         }
@@ -1070,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn collected_reimport_keeps_desktop_snapshot_only_when_credentials_unchanged() {
+    fn collected_reimport_keeps_desktop_snapshot_and_marks_dual_on_new_credentials() {
         let snapshot = json!({
             "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
             "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
@@ -1086,7 +1146,7 @@ mod tests {
             "desktop_credentials": snapshot.clone(),
         })];
 
-        // 凭据未变：重复采集（自身不带快照）必须保留已有桌面快照。
+        // 凭据未变：重复采集（自身不带快照）必须保留已有桌面快照，且不开启双凭据。
         let unchanged = upsert_collected_account(
             &mut accounts,
             json!({
@@ -1097,8 +1157,10 @@ mod tests {
         );
         assert_eq!(unchanged["desktop_credentials"], snapshot);
         assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+        assert!(!has_dual_credentials(&unchanged), "凭据未变不产生双凭据标记");
 
-        // 凭据变化：旧桌面快照随旧凭据作废，绝不沿用。
+        // 凭据变化：旧桌面快照不再随旧凭据作废，而是作为独立的客户端快照族保留，
+        // 账号转为双凭据（工具明文族由本次新凭据接管）。
         let rotated = upsert_collected_account(
             &mut accounts,
             json!({
@@ -1108,11 +1170,252 @@ mod tests {
             }),
         );
         assert_eq!(rotated["refresh_token"], "rotated-rt");
-        assert!(
-            rotated.get("desktop_credentials").is_none(),
-            "凭据变化后旧桌面快照必须作废: {rotated}"
+        assert_eq!(
+            rotated["desktop_credentials"], snapshot,
+            "新登录只换工具明文族，客户端快照族原样保留: {rotated}"
         );
-        assert!(accounts[0].get("desktop_credentials").is_none());
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+        assert!(has_dual_credentials(&rotated), "两族并存即双凭据: {rotated}");
+        assert!(has_dual_credentials(&accounts[0]));
+    }
+
+    /// 双凭据：重新扫码只换工具明文族，客户端快照族与失效标记清理、刷新基线各归各位。
+    #[test]
+    fn dual_credentials_new_oauth_login_preserves_client_snapshot() {
+        let snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "refreshedAt": 222,
+            "auth_raw": {"auth": {"lastRefreshTime": 222}},
+        });
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+            "refreshedAt": 111,
+            "needs_relogin": true,
+            "needs_relogin_reason": "刷新失败(code=12153): revoked",
+            "session_revoked": true,
+            "refresh_failed_at": 100,
+            "refresh_failed_reason": "刷新失败(code=12153): revoked",
+            "desktop_credentials": snapshot.clone(),
+        })];
+        let before = now_ms();
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "new-plain-at",
+                "refresh_token": "new-plain-rt",
+            }),
+        );
+
+        assert!(has_dual_credentials(&saved), "新旧两族并存即双凭据: {saved}");
+        assert!(has_dual_credentials(&accounts[0]), "落库记录同样带双凭据标记");
+        assert_eq!(saved["desktop_credentials"], snapshot, "客户端快照族原样保留");
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+        assert_eq!(saved["access_token"], "new-plain-at", "工具明文族换成新凭据");
+        assert_eq!(saved["refresh_token"], "new-plain-rt");
+        for key in [
+            "needs_relogin",
+            "needs_relogin_reason",
+            "session_revoked",
+            "refresh_failed_at",
+            "refresh_failed_reason",
+        ] {
+            assert!(saved.get(key).is_none(), "新明文凭据入库后旧失效标记必须清除: {key}");
+            assert!(accounts[0].get(key).is_none(), "落库记录同样不得保留 {key}");
+        }
+        assert!(
+            saved["refreshedAt"].as_i64().is_some_and(|ts| ts >= before),
+            "新凭据入库必须补 refreshedAt 基线: {saved}"
+        );
+
+        // 无可用桌面快照的账号重扫：退回单持有者，不写 dual_credentials。
+        for snapshot_value in [Value::Null, json!({"refreshedAt": 222})] {
+            let mut single = vec![json!({
+                "id": "a-2",
+                "uid": "uid-2",
+                "access_token": "old-at",
+                "refresh_token": "old-rt",
+                "refreshedAt": 111,
+                "dual_credentials": true,
+                "desktop_credentials": snapshot_value,
+            })];
+            let rescanned = upsert_collected_account(
+                &mut single,
+                json!({
+                    "uid": "uid-2",
+                    "access_token": "newer-at",
+                    "refresh_token": "newer-rt",
+                }),
+            );
+            assert_eq!(rescanned["access_token"], "newer-at");
+            assert!(
+                rescanned.get("dual_credentials").is_none(),
+                "没有可用客户端快照必须退回单持有者: {rescanned}"
+            );
+            assert!(single[0].get("dual_credentials").is_none());
+        }
+    }
+
+    /// 双凭据切号写 live：即使工具明文族标记更新，也必须整组写回客户端快照。
+    #[test]
+    fn dual_credentials_effective_auth_prefers_client_snapshot() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let api_marker = snapshot_marker + 60_000;
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "ENV-AT"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "ENV-RT"});
+        let dual = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "TOOL-AT",
+            "refresh_token": "TOOL-RT",
+            "expiresAt": api_marker + 3_600_000,
+            "refreshedAt": api_marker,
+            "token_type": "Bearer",
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": envelope_at,
+                "refresh_token": envelope_rt,
+                "expiresAt": snapshot_marker + 3_600_000,
+                "refreshedAt": snapshot_marker,
+                "token_type": "Bearer",
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        let effective = effective_auth_account(&dual);
+        assert_eq!(effective["access_token"], envelope_at, "双凭据写 live 用客户端快照");
+        assert_eq!(effective["refresh_token"], envelope_rt);
+        assert_eq!(effective["expiresAt"], snapshot_marker + 3_600_000);
+        assert_eq!(effective["refreshedAt"], snapshot_marker);
+        assert!(
+            effective.get("refreshExpiresAt").is_none(),
+            "快照缺的键不得回退工具明文: {effective}"
+        );
+        assert_eq!(effective["auth_raw"]["auth"]["lastRefreshTime"], snapshot_marker);
+        assert_eq!(effective["uid"], "uid-1", "非凭据字段仍来自账号记录");
+        assert_eq!(dual["access_token"], "TOOL-AT", "源记录不得被改写");
+
+        // 同一数据去掉 dual：工具明文标记更新 → 仍用明文（旧逻辑不回归）。
+        let mut single = dual.clone();
+        single.as_object_mut().unwrap().remove("dual_credentials");
+        assert_eq!(effective_auth_account(&single), single);
+
+        // dual 但快照只有空壳（无凭据）→ 不替换，仍用工具明文。
+        let mut shell_snapshot = dual.clone();
+        shell_snapshot["desktop_credentials"] = json!({"refreshedAt": snapshot_marker});
+        assert_eq!(effective_auth_account(&shell_snapshot)["access_token"], "TOOL-AT");
+    }
+
+    /// 双凭据不被判「托管失效」：工具明文族的积分/签到/每日对话守卫必须放行。
+    #[test]
+    fn dual_credentials_not_treated_as_stale_managed() {
+        let api_marker = 1_700_000_000_000_i64;
+        let snapshot_marker = api_marker + 60_000;
+        let dual = json!({
+            "id": "dual",
+            "uid": "uid-1",
+            "access_token": "TOOL-AT",
+            "refresh_token": "TOOL-RT",
+            "refreshedAt": api_marker,
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+                "refreshedAt": snapshot_marker,
+                "auth_raw": {"auth": {"lastRefreshTime": snapshot_marker}},
+            },
+        });
+        assert!(
+            !desktop_snapshot_is_newer(&dual),
+            "双凭据两族独立：快照更新不代表工具明文失效"
+        );
+        assert!(
+            envelope_token_error(&dual).is_none(),
+            "双凭据的工具明文仍可用，积分/签到不得被停掉"
+        );
+        assert_eq!(account_meta(&dual)["dualCredentials"], true);
+
+        // 同一数据去掉 dual：旧单持有者语义不得回归（快照更新 → 判托管失效）。
+        let mut single = dual.clone();
+        single.as_object_mut().unwrap().remove("dual_credentials");
+        assert!(desktop_snapshot_is_newer(&single));
+        let managed = envelope_token_error(&single).expect("旧单持有者语义仍判托管");
+        assert!(managed.contains("托管"), "文案应说明已被客户端托管: {managed}");
+        assert_eq!(account_meta(&single)["dualCredentials"], false);
+
+        // 纯信封（无工具明文）：即使带 dual 标记，仍走信封文案。
+        let envelope_only = json!({
+            "id": "envelope",
+            "uid": "uid-2",
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+                "refreshedAt": snapshot_marker,
+            },
+        });
+        let envelope_err =
+            envelope_token_error(&envelope_only).expect("纯信封凭据仍不可用于 API");
+        assert!(envelope_err.contains("信封"), "信封走原文案: {envelope_err}");
+    }
+
+    /// 凭据未变的重复采集（含客户端信封重导入）必须保留双凭据标记与客户端快照。
+    #[test]
+    fn dual_credentials_preserved_on_unchanged_reimport() {
+        let snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "refreshedAt": 222,
+            "auth_raw": {"auth": {"lastRefreshTime": 222}},
+        });
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "tool-at",
+            "refresh_token": "tool-rt",
+            "refreshedAt": 111,
+            "dual_credentials": true,
+            "desktop_credentials": snapshot.clone(),
+        })];
+
+        // 同一份凭据重复采集：双凭据标记与客户端快照都保留。
+        let unchanged = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": "tool-at",
+                "refresh_token": "tool-rt",
+            }),
+        );
+        assert!(has_dual_credentials(&unchanged), "重复采集不得洗掉双凭据标记: {unchanged}");
+        assert_eq!(unchanged["desktop_credentials"], snapshot);
+        assert_eq!(accounts[0]["dual_credentials"], true);
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+
+        // 客户端信封重导入：保护分支原样保留工具明文与 dual 标记，只更新客户端快照族。
+        let newer_marker = 1_700_000_001_000_i64;
+        let saved = upsert_collected_account(
+            &mut accounts,
+            json!({
+                "uid": "uid-1",
+                "access_token": {"$wbEncrypted": 1, "envelope": "NEWER-ENV"},
+                "refresh_token": {"$wbEncrypted": 1, "envelope": "NEWER-ENV-RT"},
+                "refreshedAt": newer_marker,
+            }),
+        );
+        assert_eq!(saved["access_token"], "tool-at", "工具明文不得被信封覆盖");
+        assert_eq!(saved["refresh_token"], "tool-rt");
+        assert_eq!(saved["dual_credentials"], true, "信封保护分支保留双凭据标记");
+        assert_eq!(
+            saved["desktop_credentials"]["access_token"],
+            json!({"$wbEncrypted": 1, "envelope": "NEWER-ENV"}),
+            "更新的客户端快照替换旧快照: {}",
+            saved["desktop_credentials"]
+        );
+        assert_eq!(saved["desktop_credentials"]["refreshedAt"], newer_marker);
     }
 
     #[test]
@@ -2247,6 +2550,66 @@ mod tests {
         assert_eq!(load_accounts_from_path(&path).len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 纯信封采集（本次没有任何工具明文族）不得因历史客户端快照被标成双凭据：
+    /// 只有本次确实采到明文工具凭据时，才保留客户端快照并开启 dual_credentials。
+    #[test]
+    fn dual_credentials_not_set_for_envelope_only_collected() {
+        let snapshot = json!({
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "ENV-RT"},
+            "refreshedAt": 222,
+            "auth_raw": {"auth": {"lastRefreshTime": 222}},
+        });
+        // 已有记录只有客户端快照族，顶层没有可用明文：缺字段 / 空串 / 旧信封三种历史形态。
+        for top_level in [
+            json!({}),
+            json!({"access_token": "", "refresh_token": ""}),
+            json!({
+                "access_token": {"$wbEncrypted": 1, "envelope": "OLD-TOP-AT"},
+                "refresh_token": {"$wbEncrypted": 1, "envelope": "OLD-TOP-RT"},
+            }),
+        ] {
+            let mut existing = json!({
+                "id": "a-env",
+                "uid": "uid-env",
+                "refreshedAt": 111,
+                "desktop_credentials": snapshot.clone(),
+            });
+            for (key, value) in top_level.as_object().unwrap() {
+                existing[key] = value.clone();
+            }
+            let mut accounts = vec![existing];
+            assert!(!has_plaintext_credentials(&accounts[0]));
+
+            let new_at = json!({"$wbEncrypted": 1, "envelope": "NEW-ENV-AT"});
+            let new_rt = json!({"$wbEncrypted": 1, "envelope": "NEW-ENV-RT"});
+            let saved = upsert_collected_account(
+                &mut accounts,
+                json!({
+                    "uid": "uid-env",
+                    "access_token": new_at,
+                    "refresh_token": new_rt,
+                    "refreshedAt": 333,
+                }),
+            );
+
+            for record in [&saved, &accounts[0]] {
+                assert!(
+                    record.get("dual_credentials").and_then(Value::as_bool) != Some(true),
+                    "纯信封采集不得被标成双凭据: {record}"
+                );
+                assert!(!has_dual_credentials(record));
+                assert!(
+                    !has_plaintext_credentials(record),
+                    "不得把信封落成明文顶层凭据: {record}"
+                );
+                assert_eq!(record["access_token"], new_at, "顶层仍为本次信封原样");
+                assert_eq!(record["refresh_token"], new_rt);
+                assert_eq!(record["refreshedAt"], 333);
+            }
+        }
     }
 }
 

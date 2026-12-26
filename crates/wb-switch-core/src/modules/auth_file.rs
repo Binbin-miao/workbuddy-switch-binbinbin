@@ -197,8 +197,9 @@ fn recorded_refresh_time(acc: &Value, auth: &Map<String, Value>, now: i64) -> i6
 
 /// 从账号库记录构造官方 auth 字段。对照 server.py `build_auth_obj`。
 ///
-/// 凭据相关字段全部取自 `account::effective_auth_account`：桌面快照比 API 明文
-/// 更新时写 live 用快照（客户端已轮换的新一代），否则用账号 API 字段。
+/// 凭据相关字段全部取自 `account::effective_auth_account`：桌面快照作凭据源时
+/// （单持有者下快照比明文更新，或双凭据账号始终给客户端写客户端快照）写 live 用快照，
+/// 否则用账号 API 明文。
 pub fn build_auth_obj(acc: &Value) -> Value {
     let effective = crate::modules::account::effective_auth_account(acc);
     let acc = &effective;
@@ -904,6 +905,64 @@ mod tests {
         assert_eq!(build_account_obj(&account)["nickname"], "明文账号");
         assert_eq!(build_account_obj(&account)["uid"], "uid-1");
         assert_eq!(account["access_token"], "API-AT", "导出不得改写账号记录");
+    }
+
+    /// 双凭据账号：工具明文族标记更新、客户端快照族较旧，写 live 仍必须整组取客户端
+    /// 快照（切号不把工具明文写给客户端），明文 token 一个都不得漏进 live。
+    #[test]
+    fn build_auth_obj_dual_credentials_writes_desktop_envelope() {
+        let snapshot_marker = 1_700_000_000_000_i64;
+        let api_marker = snapshot_marker + 60_000;
+        let envelope_at = json!({"$wbEncrypted": 1, "envelope": "DUAL-ENV-AT"});
+        let envelope_rt = json!({"$wbEncrypted": 1, "envelope": "DUAL-ENV-RT"});
+        let account = json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "nickname": "双凭据账号",
+            "access_token": "TOOL-PLAIN-AT",
+            "refresh_token": "TOOL-PLAIN-RT",
+            "expiresAt": api_marker + 3_600_000,
+            "refreshedAt": api_marker,
+            "dual_credentials": true,
+            "auth_raw": {
+                "auth": {"accessToken": "TOOL-PLAIN-AT", "lastRefreshTime": api_marker},
+            },
+            "desktop_credentials": {
+                "access_token": envelope_at,
+                "refresh_token": envelope_rt,
+                "expiresAt": snapshot_marker + 3_600_000,
+                "refreshedAt": snapshot_marker,
+                "token_type": "Bearer",
+                "auth_raw": {
+                    "account": {"uid": "uid-1"},
+                    "auth": {
+                        "accessToken": {"$wbEncrypted": 1, "envelope": "DUAL-ENV-AT"},
+                        "refreshToken": {"$wbEncrypted": 1, "envelope": "DUAL-ENV-RT"},
+                        "expiresAt": snapshot_marker + 3_600_000,
+                        "lastRefreshTime": snapshot_marker,
+                        "tokenType": "Bearer",
+                    },
+                },
+            },
+        });
+        let auth = build_auth_obj(&account);
+        assert_eq!(auth["accessToken"], envelope_at);
+        assert_eq!(auth["refreshToken"], envelope_rt);
+        assert_eq!(auth["lastRefreshTime"], snapshot_marker);
+        assert_eq!(auth["expiresAt"], snapshot_marker + 3_600_000);
+        assert_eq!(auth["tokenType"], "Bearer");
+        let text = auth.to_string();
+        assert!(
+            !text.contains("TOOL-PLAIN-AT"),
+            "工具明文 access token 不得写进客户端 live: {text}"
+        );
+        assert!(
+            !text.contains("TOOL-PLAIN-RT"),
+            "工具明文 refresh token 不得写进客户端 live: {text}"
+        );
+        // 非凭据字段仍来自账号记录，且导出不改写源记录。
+        assert_eq!(build_account_obj(&account)["nickname"], "双凭据账号");
+        assert_eq!(account["access_token"], "TOOL-PLAIN-AT", "导出不得改写账号记录");
     }
 
     /// API 明文比桌面快照更新：写 live 必须用明文，不能把旧信封写回。
