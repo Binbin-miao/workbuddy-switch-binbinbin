@@ -208,8 +208,10 @@ async fn fetch() -> Result<String, String> {
 /// 其安装根的 `versions/*/WorkBuddy-app.exe` 中取最高版本；再退 `<安装根>/WorkBuddy-app.exe`。
 /// **不能只依赖缓存里的 `WorkBuddy.exe` 启动器路径**（`~/.wb-switch/workbuddy_exe.json`
 /// 记的通常正是启动器，它不是可用的 Node 宿主）。
+///
+/// `pub(crate)`：`at_rest` 模块要复用同一份 exe 定位来取 at-rest 密钥，不要各写一份。
 #[cfg(windows)]
-fn workbuddy_node_exe() -> Option<PathBuf> {
+pub(crate) fn workbuddy_node_exe() -> Option<PathBuf> {
     let exe = crate::modules::process::windows_workbuddy_exe_path(WbVariant::Cn)?;
     let file_name = exe.file_name().and_then(|name| name.to_str()).unwrap_or("");
     if is_workbuddy_app_exe_name(file_name) && exe.is_file() {

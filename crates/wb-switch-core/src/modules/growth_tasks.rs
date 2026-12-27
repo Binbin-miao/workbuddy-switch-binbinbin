@@ -98,6 +98,8 @@ async fn growth_json(
     body: Option<Value>,
     mp: bool,
 ) -> Result<Value, String> {
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     let mut headers = build_auth_headers(account);
     headers.insert(
         "X-Client-Platform".to_string(),
@@ -446,7 +448,10 @@ async fn chat_with_prompt_inner(
     prompt: &str,
     model: &str,
 ) -> Result<(String, String), String> {
-    // 信封凭据 / 旧明文代次落后于桌面快照：发请求前就短路，避免旧令牌触发 401 与会话吊销。
+    // 解不出客户端信封（或明文族更新）且命中信封 / 托管守卫：发请求前短路；
+    // 已解析副本走正常请求。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     if let Some(err) = envelope_token_error(account) {
         return Err(err);
     }
@@ -532,7 +537,10 @@ async fn market_experts(
     expert_type: &str,
     keyword: Option<&str>,
 ) -> Result<Vec<MarketExpert>, String> {
-    // 信封凭据 / 旧明文代次落后于桌面快照：发请求前就短路，避免旧令牌触发 401 与会话吊销。
+    // 解不出客户端信封（或明文族更新）且命中信封 / 托管守卫：发请求前短路；
+    // 已解析副本走正常请求。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     if let Some(err) = envelope_token_error(account) {
         return Err(err);
     }
@@ -1625,6 +1633,10 @@ async fn execute_task(account: &Value, action: &Action) -> TaskRunResult {
 ///
 /// 逐个任务走完整闭环，单条失败不影响其余。返回每条任务的结果与积分合计。
 pub async fn run_all(account: &Value) -> Value {
+    // 客户端信封账号「现解现用」：解析后的副本贯穿下游 `execute_task` / `list_tasks` /
+    // `claim_one`（副本无信封，再次解析立刻 None，不会重复 spawn）。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     if let Some(error) = envelope_token_error(account) {
         return json!({ "results": [], "error": error });
     }
@@ -1680,6 +1692,10 @@ pub async fn run_all(account: &Value) -> Value {
 
 /// 仅补领已达标但未领取的奖励（不触发任何动作）。
 pub async fn claim_only(account: &Value) -> Value {
+    // 客户端信封账号「现解现用」：解析后的副本贯穿下游 `list_tasks` / `claim_one`
+    // （副本无信封，再次解析立刻 None，不会重复 spawn）。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     if let Some(error) = envelope_token_error(account) {
         return json!({ "claimed": [], "error": error });
     }

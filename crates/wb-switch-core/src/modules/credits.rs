@@ -786,7 +786,20 @@ fn uses_three_endpoint_query(variant: WbVariant) -> bool {
 }
 
 /// 查询单账号的积分资源及到期时间。
+///
+/// 客户端信封账号先尝试「现解现用」解出客户端当前会话的明文 AT（见
+/// [`crate::modules::at_rest`]）：成功则拿请求副本走同一套查询逻辑（客户端会话由
+/// 官方客户端持续刷新、是当前最鲜凭据；同账号可多会话并存）。解不出来就原样回落——
+/// 纯信封账号的托管提示、双凭据账号的既有行为都不变。
 pub async fn get_credit_expiry(account: &Value) -> Value {
+    if let Some(resolved) = crate::modules::at_rest::client_backed_account(account).await {
+        return get_credit_expiry_inner(&resolved).await;
+    }
+    get_credit_expiry_inner(account).await
+}
+
+/// 查询主体：调用方已解析客户端信封，或在入口做过「信封 / 托管」短路。
+async fn get_credit_expiry_inner(account: &Value) -> Value {
     // 加密信封凭据短路：明文解不出来，任何请求都只会发出空 Bearer 并换回网关 401。
     // 本入口同时覆盖新三路接口与旧接口回退两条取数链路，不再空跑请求。
     if let Some(error) = envelope_token_error(account) {

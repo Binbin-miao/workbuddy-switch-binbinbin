@@ -140,6 +140,11 @@ fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bool {
 
 /// 发单次签到请求；遇到未授权且存在 refresh token 时刷新一次并重试。
 async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -> Value {
+    // 客户端信封账号「现解现用」：解得出就用客户端当前会话的明文 AT 发请求
+    // （客户端会话由官方客户端持续刷新，是当前最鲜凭据；同账号可多会话并存）；
+    // 解不出就原样回落（信封 / 托管守卫仍在）。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
     if let Some(err) = envelope_token_error(account) {
         return json!({"code": -2, "message": err});
@@ -345,6 +350,10 @@ pub async fn checkin_account(account: &Value) -> Value {
     if !variant_of(account).supports_checkin() {
         return json!({"result": "skipped", "reason": "unsupported_variant"});
     }
+    // 客户端信封账号「现解现用」：解得出就用客户端当前会话的明文 AT 走完整流程，
+    // 解不出就原样回落（托管提示 / 旧明文行为都不变）。
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let account = resolved.as_ref().unwrap_or(account);
     let cfg = load_checkin_config();
     let acc = ensure_fresh_token(account.clone(), &cfg).await;
     let variant = variant_of(&acc).as_str();
@@ -927,12 +936,15 @@ pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -
     summary
 }
 
-/// 日常对话目标账号：允许自动签到，且凭据可用。
+/// 日常对话目标账号：允许自动签到，且凭据可用（明文可用，或客户端信封可现解现用）。
 ///
-/// 纯信封账号与「旧明文落后于桌面快照」的托管账号都由 [`envelope_token_error`]
-/// 统一拦下，与签到请求 / daily_chat 的守卫同口径。
+/// 纯信封账号与「旧明文落后于桌面快照」的托管账号由 [`envelope_token_error`] 拦下；
+/// 但只要本机此刻能把客户端信封现解现用（[`crate::modules::at_rest::can_resolve_client_account`]），
+/// 它就与签到请求守卫同口径放行——真正的解析失败由 `ensure_sent_today` 的守卫兜底。
 fn daily_chat_target(account: &Value, cfg: &Value) -> bool {
-    allows_auto_checkin(account, cfg) && envelope_token_error(account).is_none()
+    allows_auto_checkin(account, cfg)
+        && (envelope_token_error(account).is_none()
+            || crate::modules::at_rest::can_resolve_client_account(account))
 }
 
 /// 签到后是否要顺手发「日常对话」，以及给谁发。
@@ -1104,10 +1116,14 @@ mod tests {
         assert!(status_err.contains("托管"), "状态查询同样短路：{status_err}");
     }
 
-    /// 日常对话目标过滤：纯信封与「旧明文 + 快照新」账号都必须排除（与签到请求守卫同口径）。
+    /// 日常对话目标过滤：纯信封与「旧明文 + 快照新」账号在 Windows（且未禁用信封解密）上
+    /// 可现解现用 → 放行；解不出时与签到请求守卫同口径排除。
+    ///
+    /// 夹具一律不带 `uid`：`can_resolve_client_account` 因此不会去读本机 live 认证文件。
     #[test]
-    fn daily_chat_target_excludes_envelope_and_stale_plaintext_accounts() {
+    fn daily_chat_target_gates_envelope_stale_and_excluded_accounts() {
         let cfg = json!({"chat_on_checkin": true});
+        let resoluble = cfg!(windows) && !crate::modules::at_rest::disabled_by_env();
         let api_marker = 1_700_000_000_000_i64;
         let normal = json!({
             "id": "plain-ok",
@@ -1129,22 +1145,26 @@ mod tests {
                 "refreshedAt": api_marker + 60_000,
             },
         });
-        assert!(!daily_chat_target(&stale_plaintext, &cfg));
+        assert_eq!(daily_chat_target(&stale_plaintext, &cfg), resoluble);
 
         let envelope_only = json!({
             "id": "envelope-only",
             "variant": "cn",
             "access_token": {"$wbEncrypted": true, "envelope": "…"},
         });
-        assert!(!daily_chat_target(&envelope_only, &cfg));
+        assert_eq!(daily_chat_target(&envelope_only, &cfg), resoluble);
 
-        // 排除名单与不支持签到的档位同样不进入日常对话目标。
+        // 排除名单与不支持签到的档位同样不进入日常对话目标（即便凭据可现解现用）。
         assert!(!daily_chat_target(
             &normal,
             &json!({"excluded_account_ids": ["plain-ok"]})
         ));
         assert!(!daily_chat_target(
-            &json!({"id": "ai-1", "variant": "ai"}),
+            &json!({
+                "id": "ai-1",
+                "variant": "ai",
+                "access_token": {"$wbEncrypted": true, "envelope": "…"},
+            }),
             &cfg
         ));
     }

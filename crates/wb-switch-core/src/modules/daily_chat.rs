@@ -311,10 +311,14 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
 
     for (index, (key, account, phrase)) in pending.into_iter().enumerate() {
         let email = crate::modules::account::account_display_name(&account);
-        // 信封凭据 / 旧明文代次落后于桌面快照：连 ensure_fresh_token 与回读都不跑，
-        // 直接记一次失败（与下方失败行同键同形），避免旧令牌触发 401 与会话吊销。
+        // 客户端信封账号「现解现用」：先解析出客户端当前会话的明文请求副本，再走守卫与派生。
+        // 解不出就保持原账号，由下方信封 / 托管守卫照旧拦截。
+        let resolved = crate::modules::at_rest::client_backed_account(&account).await;
+        let account = resolved.as_ref().unwrap_or(&account);
+        // 解不出客户端信封（或明文族更新 / 被禁用 / 非 Windows）且命中信封 / 托管守卫：
+        // 连 `ensure_fresh_token` 与回读都不跑，直接记一次失败（与下方失败行同键同形）。
         // 只写结果不写日志：`sent_today` 只看成功行，下一轮会自然重试。
-        if let Some(error) = crate::modules::account::envelope_token_error(&account) {
+        if let Some(error) = crate::modules::account::envelope_token_error(account) {
             failed += 1;
             results.push(json!({
                 "email": email, "phrase": phrase, "ok": false, "error": error,
@@ -325,6 +329,7 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
         // 每个账号单独成一个任务再 await：任一账号 panic 只会变成 `JoinError`，损失这一个
         // 账号；inline await 则是整个 `ensure_sent_today` unwind，顺着 `run_checkin_cycle`
         // 打穿 src-tauri 的后台 loop（无 catch_unwind、无外层重启）→ 签到一起停摆。
+        let account = account.clone(); // 供 spawn 移入（副本无 refresh_token，不会触发刷新）
         let task_cfg = cfg.clone();
         let job = tokio::spawn(async move {
             let account = crate::modules::refresh::ensure_fresh_token(account, &task_cfg).await;
