@@ -855,6 +855,64 @@ pub fn envelope_token_error(account: &Value) -> Option<String> {
     None
 }
 
+/// 判断响应是否属于「鉴权 token 失效」（需要刷新 token 后重试）。
+///
+/// 只认精确鉴权信号，避免业务提示（如「活动已过期」「token 数量已达上限」「4010 错误」）
+/// 或权限拒绝（`403`）触发无意义的 RT 刷新（12153 误标吊销）：
+/// - `code == 10085`（含字符串 `"10085"`，顶层 `code` 或 `data.code`）→ `false`（网关 WAF 指纹拦截）；
+/// - `auth_invalid_token == true`（网关 `WWW-Authenticate` 提升标记）→ `true`；
+/// - `http_status == 401` 或 `code == 401`（数值或字符串，顶层 `code` 或 `data.code`）→ `true`；
+/// - message / msg / data.message / data.msg 第一个非空字符串（转小写）包含精确短语：
+///   `invalid_token` / `expired_token` / `token expired` / `token is expired` /
+///   `token invalid` / `invalid access token` / `session has been revoked` → `true`；
+/// - 其余一律 `false`（含 `code == 403` / `http_status == 403`）。
+pub fn is_auth_token_invalid(resp: &Value) -> bool {
+    fn parse_code(v: &Value) -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
+    let codes = [
+        resp.get("code"),
+        resp.get("data").and_then(|data| data.get("code")),
+    ];
+    if codes.iter().flatten().filter_map(|v| parse_code(v)).any(|c| c == 10085) {
+        return false;
+    }
+    if resp.get("auth_invalid_token").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if resp.get("http_status").and_then(|v| parse_code(v)) == Some(401)
+        || codes.iter().flatten().filter_map(|v| parse_code(v)).any(|c| c == 401)
+    {
+        return true;
+    }
+    let data = resp.get("data");
+    let message = [
+        resp.get("message").and_then(Value::as_str),
+        resp.get("msg").and_then(Value::as_str),
+        data.and_then(|d| d.get("message")).and_then(Value::as_str),
+        data.and_then(|d| d.get("msg")).and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("")
+    .to_lowercase();
+    [
+        "invalid_token",
+        "expired_token",
+        "token expired",
+        "token is expired",
+        "token invalid",
+        "invalid access token",
+        "session has been revoked",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+}
+
 /// 构造与官方对齐的请求头。对照 server.py `build_auth_headers`。
 ///
 /// 注意：`access_token` 为加密信封对象时 `get_str` 取不到值，这里会产出空
@@ -901,6 +959,54 @@ pub fn import_local(variant: WbVariant) -> Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn is_auth_token_invalid_matches_only_precise_signals() {
+        for positive in [
+            json!({"code": 401}),
+            json!({"code": "401"}),
+            json!({"data": {"code": 401}}),
+            json!({"data": {"code": "401"}}),
+            json!({"http_status": 401}),
+            json!({"http_status": "401"}),
+            json!({"code": 401, "http_status": 401, "html_response": true}),
+            json!({"code": 0, "auth_invalid_token": true}),
+            json!({"message": "Invalid_Token"}),
+            json!({"msg": "expired_token"}),
+            json!({"data": {"message": "Token Expired"}}),
+            json!({"data": {"msg": "token is expired"}}),
+            json!({"message": "token invalid"}),
+            json!({"message": "invalid access token"}),
+            json!({"message": "Session has been revoked"}),
+            json!({"message": "", "data": {"msg": "token expired"}}),
+        ] {
+            assert!(is_auth_token_invalid(&positive), "应判为 token 失效: {positive}");
+        }
+
+        for negative in [
+            json!({"code": 10085, "msg": "请求不合法"}),
+            json!({"code": "10085", "http_status": 401}),
+            json!({"data": {"code": 10085}}),
+            json!({"code": 403, "http_status": 403, "message": "forbidden"}),
+            json!({"http_status": 403}),
+            json!({"code": 10011, "message": "活动已过期"}),
+            json!({"code": 1, "message": "签到活动已过期，请刷新"}),
+            json!({"code": 1, "message": "token 数量已达上限"}),
+            json!({"code": 1, "message": "4010 错误"}),
+            json!({"code": 1, "message": "错误码 40181"}),
+            json!({"code": 1, "message": "登录人数过多"}),
+            json!({"code": 1, "message": "登录已失效"}),
+            json!({"code": 1, "message": "token 过期"}),
+            json!({"code": 1, "message": "unauthorized operation"}),
+            json!({"code": 0, "message": "ok"}),
+            json!({}),
+        ] {
+            assert!(
+                !is_auth_token_invalid(&negative),
+                "不应误判为 token 失效: {negative}"
+            );
+        }
+    }
 
     /// 回归 issue #94：信封凭据要能被识别并给出可读错误，明文/缺字段不误报。
     #[test]

@@ -87,38 +87,52 @@ fn build_travel_headers(account: &Value) -> HashMap<String, String> {
 }
 
 fn is_unauthorized(resp: &Value) -> bool {
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 401 || code == 403 {
-        return true;
-    }
-    let msg = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|k| msg.contains(k))
+    account::is_auth_token_invalid(resp)
 }
 
-/// 发旅行接口请求；遇到未授权且存在 refresh token 时刷新一次并重试。
+/// 刷新结果是否仍可用于重发：未标重登/吊销、明文 AT 非空。
+fn can_retry_after_refresh(refreshed: &Value) -> bool {
+    refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+        && refreshed.get("session_revoked").and_then(Value::as_bool) != Some(true)
+        && refreshed
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.trim().is_empty())
+}
+
+/// 发旅行接口请求：已重登/吊销账号直接短路；优先解析客户端信封副本；
+/// 遇到精确鉴权失效且存在 refresh token 时刷新一次，刷新结果健康才重发。
 async fn travel_request(path: &str, method: &str, body: Option<Value>, account: &Value) -> Value {
+    // 原始账号已标重登/吊销：不发 HTTP、不刷新、不解密信封，直接返回失效原因。
+    if account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+        || account.get("session_revoked").and_then(Value::as_bool) == Some(true)
+    {
+        let message = account
+            .get("needs_relogin_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or("登录已失效，请重新登录");
+        return json!({"code": -2, "message": message});
+    }
+    let resolved = crate::modules::at_rest::client_backed_account(account).await;
+    let eff = resolved.as_ref().unwrap_or(account);
     // 加密信封凭据短路：不发空 Bearer，直接给出可读错误（issue #94）。
-    if let Some(err) = account::envelope_token_error(account) {
+    if let Some(err) = account::envelope_token_error(eff) {
         return json!({"code": -2, "message": err});
     }
     let url = format!("{WORKBUDDY_API_ENDPOINT}{path}");
-    let headers = build_travel_headers(account);
+    let headers = build_travel_headers(eff);
     let mut resp = http_request(&url, method, body.clone(), Some(&headers)).await;
     if is_unauthorized(&resp)
-        && !account
+        && eff
             .get("refresh_token")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .is_empty()
+            .is_some_and(|token| !token.trim().is_empty())
     {
-        let refreshed = refresh_account_token(account.clone()).await;
+        let refreshed = refresh_account_token(eff.clone()).await;
+        if !can_retry_after_refresh(&refreshed) {
+            return resp;
+        }
         let headers = build_travel_headers(&refreshed);
         resp = http_request(&url, method, body, Some(&headers)).await;
     }
@@ -1067,6 +1081,56 @@ mod tests {
         assert_eq!(resp["code"], -2);
         let msg = resp["message"].as_str().expect("message 应为字符串");
         assert!(msg.contains("信封"), "错误文案应可读：{msg}");
+    }
+
+    #[tokio::test]
+    async fn travel_request_short_circuits_relogin_or_revoked_without_decrypt_or_http() {
+        // 信封态 + needs_relogin：必须在 client_backed_account 解密之前短路，
+        // 若误走解密路径返回的会是信封不可读文案而非重登原因。
+        let custom_reason = json!({
+            "id": "relogin-custom",
+            "access_token": {"$wbEncrypted": 1, "envelope": "ENV"},
+            "needs_relogin": true,
+            "needs_relogin_reason": "上游会话已吊销（12153）",
+        });
+        let resp = travel_request("/v2/activity/growth/travel/status", "GET", None, &custom_reason).await;
+        assert_eq!(resp, json!({"code": -2, "message": "上游会话已吊销（12153）"}));
+
+        for account in [
+            json!({
+                "id": "relogin-empty-reason",
+                "needs_relogin": true,
+                "needs_relogin_reason": "   ",
+            }),
+            json!({"id": "revoked-only", "session_revoked": true}),
+        ] {
+            let resp = travel_request("/v2/activity/growth/travel/config", "GET", None, &account).await;
+            assert_eq!(resp, json!({"code": -2, "message": "登录已失效，请重新登录"}));
+        }
+    }
+
+    #[test]
+    fn travel_unauthorized_and_retry_health_checks_are_strict() {
+        assert!(is_unauthorized(&json!({"code": 401})));
+        assert!(is_unauthorized(&json!({"http_status": 401})));
+        assert!(is_unauthorized(&json!({"auth_invalid_token": true})));
+        assert!(!is_unauthorized(&json!({"code": 403})));
+        assert!(!is_unauthorized(&json!({"code": 10011, "message": "活动已过期"})));
+        assert!(!is_unauthorized(&json!({"code": 1, "message": "token 数量已达上限"})));
+        assert!(!is_unauthorized(&json!({"code": 1, "message": "4010 错误"})));
+        assert!(!is_unauthorized(&json!({"code": 10085})));
+
+        assert!(can_retry_after_refresh(&json!({"access_token": "NEW-AT"})));
+        assert!(!can_retry_after_refresh(&json!({
+            "access_token": "OLD-DEAD-AT",
+            "needs_relogin": true,
+        })));
+        assert!(!can_retry_after_refresh(&json!({
+            "access_token": "OLD-DEAD-AT",
+            "session_revoked": true,
+        })));
+        assert!(!can_retry_after_refresh(&json!({"access_token": "   "})));
+        assert!(!can_retry_after_refresh(&json!({"access_token": Value::Null})));
     }
 
     #[test]

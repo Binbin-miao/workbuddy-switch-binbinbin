@@ -190,6 +190,46 @@ fn can_resolve_with_live_root(account: &Value, live_root: Option<&Value>) -> boo
         && prefer_client_envelope_with(account, live_root)
 }
 
+/// 测试专用：串行化会修改 / 读取 `WB_SWITCH_DISABLE_AT_REST` 或密钥缓存的单测，防并发抖动。
+#[cfg(test)]
+pub(crate) static AT_REST_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 测试专用：把固定测试密钥种入本进程密钥缓存，返回用同一密钥封装的合成信封。
+///
+/// 供跨模块单测验证 `client_backed_account` 成功解出副本的分支：全程本地 AES-GCM，
+/// 命中缓存不 spawn Electron 子进程、不读真实密钥、不联网。信封里封的是假字符串。
+#[cfg(all(test, windows))]
+pub(crate) fn seed_test_key_and_envelope(plain_at: &str) -> Value {
+    let (key, key_id) = derive_at_rest_key("wb-switch-unit-test-at-rest-secret");
+    let suite = SUITE_AES_256_GCM;
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("测试 AES-256-GCM 初始化");
+    let nonce = [9u8; NONCE_LEN];
+    let aad = field_aad(suite, &key_id);
+    let mut buffer = plain_at.as_bytes().to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buffer)
+        .expect("测试信封加密");
+    let inner = json!({
+        "suite": suite,
+        "keyId": key_id,
+        "nonce": STANDARD.encode(nonce),
+        "authTag": STANDARD.encode(tag.as_slice()),
+        "ciphertext": STANDARD.encode(&buffer),
+    });
+    KEY_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .store_success(CachedKey {
+            key,
+            key_id,
+            at: Instant::now(),
+        });
+    json!({
+        "$wbEncrypted": 1,
+        "envelope": STANDARD.encode(inner.to_string().as_bytes()),
+    })
+}
+
 /// 尝试把账号解析成「客户端当前会话的明文请求副本」。
 ///
 /// - 无客户端信封 → 立刻 `None`（不 spawn 子进程）；
@@ -1245,6 +1285,7 @@ mod tests {
     /// 排障开关：置任意值即完全关闭信封解密（不 spawn、不改行为）。
     #[tokio::test]
     async fn client_backed_account_respects_disable_switch() {
+        let _serial = AT_REST_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("WB_SWITCH_DISABLE_AT_REST", "1");
         let _guard = EnvGuard("WB_SWITCH_DISABLE_AT_REST");
         assert!(disabled_by_env());

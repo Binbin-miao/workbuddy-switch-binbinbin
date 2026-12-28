@@ -961,9 +961,8 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
                     account["refresh_outcome"] = json!("skipped_active_client");
                     return account;
                 }
-                // 双凭据 + 客户端信封 live：客户端在它自己的信封族里轮换，工具只用
-                // 自己独立的明文族。这里只把客户端最新一代落进快照，然后继续往下走
-                // 工具自己的刷新流程——绝不 return（否则工具明文族长期得不到刷新）。
+                // 双凭据 + 客户端信封 live：客户端在它自己的信封族里轮换。这里先把客户端
+                // 最新一代落进快照，再继续往下走权威会话守卫——若信封族主导且可解，则不单独刷明文。
                 if live_is_newer_than_desktop(&account, &live)
                     && !desktop_snapshot_covers_live(&account, &live)
                 {
@@ -1015,6 +1014,18 @@ async fn refresh_account_token_with_mode(mut account: Value, mode: RefreshMode) 
         }
         let result = persist_refresh_account(&mut account);
         account = fold_persist_outcome(account, result);
+    }
+
+    // 4.5 客户端信封主导（确实能解出客户端明文副本）且工具顶层明文 RT 非空：
+    //     信封族已统一用于发请求，不再单独刷新顶层明文 RT（Manual 也不绕过）。
+    //     用 client_backed_account 而非纯 marker 判断，确保信封解不出时回落现有明文守卫。
+    if get_str(&account, "refresh_token").is_some()
+        && crate::modules::at_rest::client_backed_account(&account)
+            .await
+            .is_some()
+    {
+        account["refresh_outcome"] = json!("skipped_desktop_snapshot");
+        return account;
     }
 
     // 5. 非信封但缺少/空 refresh token：保持现行标记 needs_relogin。
@@ -1187,6 +1198,14 @@ pub async fn ensure_fresh_token(mut account: Value, cfg: &Value) -> Value {
         None => true,
     };
     if stale {
+        // 信封主导且确实可解：不单独刷新顶层明文 RT，直接返回原账号；
+        // 非信封主导或信封解不出时照常惰性刷新明文族。
+        if crate::modules::at_rest::client_backed_account(&account)
+            .await
+            .is_some()
+        {
+            return account;
+        }
         account = refresh_account_token(account).await;
     }
     account
@@ -1259,6 +1278,14 @@ pub async fn run_keepalive_cycle() -> Value {
         }
         // 桌面快照比 API 明文更新：旧明文 RT 已被客户端轮换，发了只会被吊销。
         if crate::modules::account::desktop_snapshot_is_newer(&acc) {
+            results.push(json!({"email": email, "status": "skipped_desktop_snapshot"}));
+            continue;
+        }
+        // 客户端信封主导且确实可解：跳过顶层明文 RT 保活（与发请求会话族保持一致）。
+        if crate::modules::at_rest::client_backed_account(&acc)
+            .await
+            .is_some()
+        {
             results.push(json!({"email": email, "status": "skipped_desktop_snapshot"}));
             continue;
         }
@@ -3051,5 +3078,135 @@ mod tests {
         let mut single = dual.clone();
         single.as_object_mut().unwrap().remove("dual_credentials");
         assert!(crate::modules::account::desktop_snapshot_is_newer(&single));
+    }
+
+    /// 隔离 `WB_SWITCH_HOME` 到临时目录，避免测试读写真实 `~/.wb-switch` 与 live auth 文件。
+    struct RefreshHomeGuard {
+        root: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RefreshHomeGuard {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "wb-switch-refresh-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("创建临时 home");
+            let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+            std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+            Self { root, previous }
+        }
+    }
+
+    impl Drop for RefreshHomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => {
+                    std::env::set_var(crate::modules::config::HOME_ENV_VAR, value)
+                }
+                None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn envelope_backed_dual_skips_plaintext_rt_refresh() {
+        let _serial = crate::modules::at_rest::AT_REST_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _home = RefreshHomeGuard::new("dual-envelope-authority");
+        let base = 1_700_000_000_000_i64;
+        let env_at = crate::modules::at_rest::seed_test_key_and_envelope("ENV-SESSION-AT");
+        let dual = json!({
+            "id": "dual-envelope-authority",
+            "uid": "uid-dual-envelope-authority",
+            "variant": "cn",
+            "access_token": "TOOL-PLAIN-AT",
+            "refresh_token": "TOOL-PLAIN-RT",
+            "refreshedAt": base,
+            "expiresAt": base,
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": env_at,
+                "refreshedAt": base + 60_000,
+                "auth_raw": {"auth": {"lastRefreshTime": base + 60_000}},
+            },
+        });
+
+        // 前置确认 fixture 确实解得出客户端明文副本（本地缓存测试密钥，零子进程、零网络）。
+        let resolved = crate::modules::at_rest::client_backed_account(&dual)
+            .await
+            .expect("客户端信封副本应可解出");
+        assert_eq!(resolved["access_token"], "ENV-SESSION-AT");
+        assert!(resolved.get("refresh_token").is_none());
+
+        // Auto 与 Manual 都不得绕过信封主导守卫去刷顶层明文 RT。
+        for refreshed in [
+            refresh_account_token(dual.clone()).await,
+            refresh_account_token_manual(dual.clone()).await,
+        ] {
+            assert_eq!(refreshed["refresh_outcome"], "skipped_desktop_snapshot");
+            assert_eq!(refreshed["access_token"], "TOOL-PLAIN-AT");
+            assert_eq!(refreshed["refresh_token"], "TOOL-PLAIN-RT");
+            assert!(refreshed.get("needs_relogin").is_none());
+            assert!(refreshed.get("refresh_error").is_none());
+        }
+
+        // 惰性刷新（已过期 stale=true）也不刷顶层明文 RT，原样返回账号。
+        let ensured = ensure_fresh_token(dual.clone(), &json!({"lazy_refresh_hours": 24})).await;
+        assert_eq!(ensured, dual);
+    }
+
+    #[tokio::test]
+    async fn undecryptable_envelope_falls_back_to_existing_plaintext_guards() {
+        let _serial = crate::modules::at_rest::AT_REST_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _home = RefreshHomeGuard::new("undecryptable-envelope-fallback");
+        // 预置测试缓存密钥（仅 Windows 需要），确保后续 fake 信封本地解不开、绝不 spawn 子进程。
+        #[cfg(windows)]
+        let _seed = crate::modules::at_rest::seed_test_key_and_envelope("SEED");
+
+        let base = 1_700_000_000_000_i64;
+        let undecryptable = json!({
+            "id": "undecryptable-snapshot",
+            "uid": "uid-undecryptable-snapshot",
+            "variant": "cn",
+            "access_token": "TOOL-PLAIN-AT",
+            "refresh_token": "TOOL-PLAIN-RT",
+            "refreshedAt": base,
+            "needs_relogin": true,
+            "needs_relogin_reason": "invalid_grant 12153",
+            "dual_credentials": true,
+            "desktop_credentials": {
+                "access_token": {"$wbEncrypted": 1, "envelope": "not-a-real-envelope"},
+                "refreshedAt": base + 60_000,
+            },
+        });
+        assert!(crate::modules::at_rest::client_backed_account(&undecryptable)
+            .await
+            .is_none());
+
+        // 信封解不出：新守卫不拦截，回落到第 4 步 needs_relogin 守卫（不发网络请求）。
+        let refreshed = refresh_account_token(undecryptable.clone()).await;
+        assert_eq!(refreshed["refresh_outcome"], "skipped_needs_relogin");
+        assert_eq!(refreshed["access_token"], "TOOL-PLAIN-AT");
+
+        let plain = json!({
+            "id": "plain-needs-relogin",
+            "access_token": "PLAIN-AT",
+            "refresh_token": "PLAIN-RT",
+            "needs_relogin": true,
+            "needs_relogin_reason": "invalid_grant 12153",
+        });
+        let plain_refreshed = refresh_account_token(plain).await;
+        assert_eq!(plain_refreshed["refresh_outcome"], "skipped_needs_relogin");
     }
 }

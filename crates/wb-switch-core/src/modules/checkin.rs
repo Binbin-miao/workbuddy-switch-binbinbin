@@ -29,7 +29,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, envelope_token_error, load_accounts, variant_of,
+    account_display_name, build_auth_headers, envelope_token_error, is_auth_token_invalid,
+    load_accounts, variant_of,
 };
 use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
@@ -104,28 +105,15 @@ impl Drop for AccountRunGuard {
     }
 }
 
-/// 判断是否因 token 失效被拒（用于触发刷新重试）。
+/// 判断是否因 token 失效被拒（用于触发刷新重试）：委托共享精确判定。
 fn is_unauthorized(resp: &Value) -> bool {
-    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 401 || code == 403 {
-        return true;
-    }
-    let msg = resp
-        .get("message")
-        .or_else(|| resp.get("msg"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|k| msg.contains(k))
+    is_auth_token_invalid(resp)
 }
 
 /// 该响应是否应在刷新/重试判定**之前**原样返回（国际版「未开启 / 未开放 / 已过期」类业务码）。
 ///
-/// 这类提示是业务结果，不是鉴权失败；而 `is_unauthorized` 的弱关键字含「过期」，
-/// 若不先短路就会白刷一次 token 并重发一次（刷新失败还会写 `needs_relogin`）。
-/// 国内版不做任何短路，语义逐字不变。
+/// 这类提示是业务结果，不是鉴权失败；保留国际版前置短路作为额外保护（国内版短路位置不变）。
+/// 收紧后的 `is_unauthorized` 不再把「已过期」或 403 当成 token 失效，两版都不会白刷 token。
 fn skips_refresh_before_retry(variant: WbVariant, resp: &Value) -> bool {
     if variant != WbVariant::Ai {
         return false;
@@ -164,6 +152,20 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
             .is_empty()
     {
         let refreshed = refresh_account_token(account.clone()).await;
+        // 刷新失败可能返回仍带旧死 AT 且标了 needs_relogin 的账号：不健康就不重发，保留原响应。
+        let refreshed_usable = refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+            && refreshed.get("session_revoked").and_then(Value::as_bool) != Some(true)
+            && refreshed
+                .get("access_token")
+                .and_then(Value::as_str)
+                .is_some_and(|token| !token.trim().is_empty())
+            && refreshed
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .is_some_and(|token| !token.trim().is_empty());
+        if !refreshed_usable {
+            return resp;
+        }
         let headers = build_auth_headers(&refreshed);
         resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     }
@@ -1350,10 +1352,10 @@ mod tests {
             assert!(is_inactive_message(msg), "{msg}");
         }
 
-        // 国内版语义逐字不变：「已过期」仍走既有 is_unauthorized 分支（允许刷新重试）。
+        // 国内版：不走国际版短路函数，但收紧后的 is_unauthorized 同样不把业务「已过期」当 token 失效。
         let cn_resp = json!({"code": 10011, "message": "签到活动已过期"});
         assert!(!skips_refresh_before_retry(WbVariant::Cn, &cn_resp));
-        assert!(is_unauthorized(&cn_resp));
+        assert!(!is_unauthorized(&cn_resp));
 
         // 国际版真正的鉴权失败仍然保留「一次刷新 + 一次重试」。
         assert!(!skips_refresh_before_retry(
@@ -1455,7 +1457,15 @@ mod tests {
     #[test]
     fn is_unauthorized_detects_code() {
         assert!(is_unauthorized(&json!({"code": 401})));
-        assert!(is_unauthorized(&json!({"code": 403})));
+        assert!(is_unauthorized(&json!({"http_status": 401})));
+        assert!(is_unauthorized(&json!({"auth_invalid_token": true})));
+        assert!(is_unauthorized(&json!({"data": {"code": 401}})));
+        assert!(!is_unauthorized(&json!({"code": 403})));
+        assert!(!is_unauthorized(&json!({"code": 10085})));
+        assert!(!is_unauthorized(&json!({"message": "活动已过期"})));
+        assert!(!is_unauthorized(&json!({"message": "token 数量已达上限"})));
+        assert!(!is_unauthorized(&json!({"message": "4010 错误"})));
+        assert!(!is_unauthorized(&json!({"message": "登录人数过多"})));
         assert!(!is_unauthorized(&json!({"code": 0})));
     }
 
