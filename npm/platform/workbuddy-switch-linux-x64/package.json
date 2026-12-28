@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-switch-linux-x64",
-  "version": "0.1.99",
+  "version": "0.2.0",
   "description": "workbuddy-switch platform binary (linux-x64)",
   "os": [
     "linux"
