@@ -400,16 +400,8 @@ pub async fn chat_for_request_id_public(
 /// 成长任务的默认开场白：短、确定、模型一句话就能答完，省额度。
 const DEFAULT_CHAT_PROMPT: &str = "1+1等于几？直接回答。";
 
-/// 成长任务沿用的通用模型。
+/// 成长任务与日常对话默认共用的「快速」档模型（`fast-model`，credits x0.15）。
 const GROWTH_CHAT_MODEL: &str = "fast-model";
-
-/// 日常对话（签到后补的那条）用的模型：Hy4 flash 当前限时免费，消耗倍率 0.00x。
-///
-/// 旧值 `hy3` 已从模型清单下线；`hy4flash`（同模型付费档，x0.03）可作直接替代。
-pub const DAILY_CHAT_MODEL: &str = "hy4flash-free";
-
-/// 免费模型下线 / 被拒时的兜底模型，保证签到流程不受影响。
-const FALLBACK_CHAT_MODEL: &str = GROWTH_CHAT_MODEL;
 
 /// 发一次真实对话，从 SSE 流里取服务端返回的 requestId。
 ///
@@ -421,25 +413,10 @@ async fn chat_for_request_id(account: &Value, expert_id: &str) -> Result<(String
 
 /// 用指定开场白发一次真实对话（签到后的「日常对话」走这里）。
 ///
-/// 默认走限时免费的 [`DAILY_CHAT_MODEL`]；服务端不认这个模型时退回通用模型，
-/// 只降级一次，不会无限重试。
-pub async fn chat_with_prompt(
-    account: &Value,
-    prompt: &str,
-) -> Result<(String, String), String> {
-    match chat_with_prompt_inner(account, "", prompt, DAILY_CHAT_MODEL).await {
-        Ok(outcome) => Ok(outcome),
-        Err(error) if model_rejected(&error) => {
-            eprintln!("[日常对话] 模型 {DAILY_CHAT_MODEL} 不可用（{error}），改用 {FALLBACK_CHAT_MODEL}");
-            chat_with_prompt_inner(account, "", prompt, FALLBACK_CHAT_MODEL).await
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// 400/422 才视为「模型不被接受」；401/429/5xx 换模型也没用，直接返回原错误。
-fn model_rejected(error: &str) -> bool {
-    error.contains("HTTP 400") || error.contains("HTTP 422")
+/// `hy4flash-free` 已从官方模型清单下架；按用户拍板默认走「快速」档
+/// [`GROWTH_CHAT_MODEL`]（`fast-model`，x0.15）。失败直接返回原错误，不换模型重试。
+pub async fn chat_with_prompt(account: &Value, prompt: &str) -> Result<(String, String), String> {
+    chat_with_prompt_inner(account, "", prompt, GROWTH_CHAT_MODEL).await
 }
 
 async fn chat_with_prompt_inner(
@@ -456,6 +433,14 @@ async fn chat_with_prompt_inner(
         return Err(err);
     }
     let conversation_id = new_conversation_id();
+    let message_id = new_message_id();
+    let conversation_request_id = new_message_id();
+    let variant = crate::modules::account::variant_of(account);
+    let device_token = if variant == crate::modules::variant::WbVariant::Cn {
+        crate::modules::device_token::current().await
+    } else {
+        None
+    };
     let body = json!({
         "model": model,
         "messages": [
@@ -468,23 +453,14 @@ async fn chat_with_prompt_inner(
         "stream_options": {"include_usage": true},
     });
 
-    let mut headers = build_auth_headers(account);
-    headers.insert("Accept".to_string(), "application/json".to_string());
-    headers.insert("Content-Type".to_string(), "application/json".to_string());
-    headers.insert("X-Product".to_string(), "SaaS".to_string());
-    headers.insert(
-        "User-Agent".to_string(),
-        crate::modules::growth_auto::desktop_ua(account),
+    let headers = chat_request_headers(
+        account,
+        expert_id,
+        &conversation_id,
+        &message_id,
+        &conversation_request_id,
+        device_token.as_deref(),
     );
-    headers.insert("X-Requested-With".to_string(), "XMLHttpRequest".to_string());
-    headers.insert("X-Conversation-ID".to_string(), conversation_id.clone());
-    headers.insert(
-        "X-Domain".to_string(),
-        crate::modules::growth_auto::report_host(account).to_string(),
-    );
-    if !expert_id.is_empty() {
-        headers.insert("X-Expert-Id".to_string(), expert_id.to_string());
-    }
 
     let url = format!("{}/v2/chat/completions", growth_base(account));
     let (status, _resp_headers, text) =
@@ -496,6 +472,74 @@ async fn chat_with_prompt_inner(
         Some(id) => Ok((conversation_id, id)),
         None => Err("对话返回里没有服务端 requestId".to_string()),
     }
+}
+
+/// 组装对齐官方 5.13.2 的对话请求头（纯函数，便于离线单测）。
+///
+/// 指纹要点：官方桌面 UA（覆盖 client 默认浏览器 UA）、`X-IDE-*` / `X-Agent-*`、
+/// trace 头、图灵 `X-Device-Token`（仅 Cn，缺失时给 `X-Device-Token-Error`），
+/// 且绝不带网页头 `X-Requested-With`。
+fn chat_request_headers(
+    account: &Value,
+    expert_id: &str,
+    conversation_id: &str,
+    message_id: &str,
+    conversation_request_id: &str,
+    device_token: Option<&str>,
+) -> HashMap<String, String> {
+    use crate::modules::variant::WbVariant;
+
+    let variant = crate::modules::account::variant_of(account);
+    let mut headers = build_auth_headers(account);
+    for (key, value) in [
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        ("X-Product", "SaaS".to_string()),
+        (
+            "User-Agent",
+            crate::modules::official::desktop_user_agent(variant),
+        ),
+        (
+            "X-Domain",
+            crate::modules::growth_auto::report_host(account).to_string(),
+        ),
+        ("X-Conversation-ID", conversation_id.to_string()),
+        ("X-Conversation-Request-ID", conversation_request_id.to_string()),
+        ("X-Conversation-Message-ID", message_id.to_string()),
+        ("X-Request-ID", message_id.to_string()),
+        ("X-IDE-Type", "WorkBuddy".to_string()),
+        ("X-IDE-Name", "WorkBuddy".to_string()),
+        (
+            "X-IDE-Version",
+            crate::modules::official::desktop_version(variant),
+        ),
+        ("X-Agent-Intent", "craft".to_string()),
+        ("X-Agent-Runtime", "local-agent".to_string()),
+        ("X-Agent-Core", "agent-cli".to_string()),
+        ("X-Agent-Type", "main".to_string()),
+    ] {
+        headers.insert(key.to_string(), value);
+    }
+    if !expert_id.is_empty() {
+        headers.insert("X-Expert-Id".to_string(), expert_id.to_string());
+    }
+    if variant == WbVariant::Cn {
+        match device_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(token) => {
+                headers.insert("X-Device-Token".to_string(), token.to_string());
+            }
+            None => {
+                headers.insert(
+                    "X-Device-Token-Error".to_string(),
+                    "TURING_UNAVAILABLE".to_string(),
+                );
+            }
+        }
+    }
+    for (key, value) in crate::modules::official::trace_headers() {
+        headers.insert(key, value);
+    }
+    headers
 }
 
 /// 从 SSE 文本里提取服务端 requestId（`cmb-` 前缀 32 位十六进制或裸 32 位）。
@@ -1861,19 +1905,102 @@ mod tests {
     }
 
     #[test]
-    fn model_fallback_only_triggers_on_rejection_statuses() {
-        assert!(model_rejected("对话失败（HTTP 400）：model not found"));
-        assert!(model_rejected("对话失败（HTTP 422）：invalid model"));
-        // 换模型解决不了的问题：直接返回原错误，别白烧一次请求。
-        assert!(!model_rejected("对话失败（HTTP 401）：unauthorized"));
-        assert!(!model_rejected("对话失败（HTTP 429）：rate limited"));
-        assert!(!model_rejected("对话失败（HTTP 500）：server error"));
-        assert!(!model_rejected("连接失败：dns error"));
+    fn daily_chat_uses_fast_model() {
+        assert_eq!(GROWTH_CHAT_MODEL, "fast-model");
+    }
+
+    fn chat_header_test_account(variant: &str) -> Value {
+        json!({
+            "id": "acc-1",
+            "uid": "uid-1",
+            "variant": variant,
+            "access_token": "test-at-001",
+        })
     }
 
     #[test]
-    fn daily_chat_uses_free_model() {
-        assert_eq!(DAILY_CHAT_MODEL, "hy4flash-free");
+    fn chat_request_headers_cn_with_device_token_aligns_official_fingerprint() {
+        use crate::modules::variant::WbVariant;
+
+        let account = chat_header_test_account("cn");
+        let headers = chat_request_headers(
+            &account,
+            "",
+            "conv-1",
+            "msg-hex-1",
+            "creq-hex-2",
+            Some("v3:dummy-device-token"),
+        );
+        let version = crate::modules::official::desktop_version(WbVariant::Cn);
+        let ua = &headers["User-Agent"];
+        assert_eq!(
+            ua,
+            &crate::modules::official::desktop_user_agent(WbVariant::Cn)
+        );
+        assert!(ua.contains(&version), "UA 应包含桌面版本 {version}：{ua}");
+        assert!(!ua.contains("5.9.3"), "不得再用旧 5.9.3 UA：{ua}");
+        assert_eq!(headers["X-IDE-Version"], version);
+        assert_eq!(headers["X-Device-Token"], "v3:dummy-device-token");
+        assert!(!headers.contains_key("X-Device-Token-Error"));
+
+        assert_eq!(headers["X-IDE-Type"], "WorkBuddy");
+        assert_eq!(headers["X-IDE-Name"], "WorkBuddy");
+        assert_eq!(headers["X-Agent-Intent"], "craft");
+        assert_eq!(headers["X-Agent-Runtime"], "local-agent");
+        assert_eq!(headers["X-Agent-Core"], "agent-cli");
+        assert_eq!(headers["X-Agent-Type"], "main");
+
+        assert_eq!(headers["X-Conversation-Message-ID"], "msg-hex-1");
+        assert_eq!(headers["X-Request-ID"], "msg-hex-1");
+        assert_eq!(headers["X-Conversation-Request-ID"], "creq-hex-2");
+        assert_eq!(headers["X-Conversation-ID"], "conv-1");
+        assert_eq!(headers["X-Product"], "SaaS");
+        assert_eq!(headers["Authorization"], "Bearer test-at-001");
+        assert_eq!(headers["X-User-Id"], "uid-1");
+
+        for key in [
+            "traceparent",
+            "b3",
+            "X-B3-TraceId",
+            "X-B3-SpanId",
+            "X-B3-Sampled",
+            "X-Trace-ID",
+        ] {
+            assert!(headers.contains_key(key), "缺少 trace 头 {key}");
+        }
+        assert!(!headers.contains_key("X-Requested-With"));
+        assert!(!headers.contains_key("X-Expert-Id"));
+    }
+
+    #[test]
+    fn chat_request_headers_cn_missing_or_blank_device_token_sets_error_header() {
+        let account = chat_header_test_account("cn");
+        for token in [None, Some("   ")] {
+            let headers = chat_request_headers(&account, "", "c", "m", "r", token);
+            assert!(!headers.contains_key("X-Device-Token"));
+            assert_eq!(headers["X-Device-Token-Error"], "TURING_UNAVAILABLE");
+        }
+    }
+
+    #[test]
+    fn chat_request_headers_ai_omits_device_token_headers_and_uses_ai_ua() {
+        use crate::modules::variant::WbVariant;
+
+        let account = chat_header_test_account("ai");
+        let headers = chat_request_headers(&account, "", "c", "m", "r", Some("v3:dummy"));
+        assert!(!headers.contains_key("X-Device-Token"));
+        assert!(!headers.contains_key("X-Device-Token-Error"));
+        assert_eq!(
+            headers["User-Agent"],
+            crate::modules::official::desktop_user_agent(WbVariant::Ai)
+        );
+    }
+
+    #[test]
+    fn chat_request_headers_keeps_non_empty_expert_id() {
+        let account = chat_header_test_account("cn");
+        let headers = chat_request_headers(&account, "ex_abc123", "c", "m", "r", None);
+        assert_eq!(headers["X-Expert-Id"], "ex_abc123");
     }
 
     #[test]

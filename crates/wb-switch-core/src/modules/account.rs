@@ -352,6 +352,38 @@ fn delete_account_from_path(path: &Path, account_id: &str) -> Result<(), String>
     })
 }
 
+/// 在内存账号列表中标记「自动日常对话暂停」（纯内存，只写 3 个标记键，不动凭据等其它字段）。
+pub fn set_chat_auto_disabled_in(
+    accounts: &mut [Value],
+    account_key: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let account = accounts
+        .iter_mut()
+        .find(|a| {
+            get_str(a, "id").as_deref() == Some(account_key)
+                || get_str(a, "uid").as_deref() == Some(account_key)
+        })
+        .ok_or_else(|| "账号不存在".to_string())?;
+    let obj = account
+        .as_object_mut()
+        .ok_or_else(|| "账号不存在".to_string())?;
+    obj.insert("chat_auto_disabled".to_string(), Value::Bool(true));
+    obj.insert("chat_auto_disabled_at".to_string(), now_ms().into());
+    obj.insert(
+        "chat_auto_disabled_reason".to_string(),
+        Value::String(reason.to_string()),
+    );
+    Ok(())
+}
+
+/// 持久化标记「自动日常对话暂停」（走 `with_accounts_write` 的进程锁 + 文件锁）。
+pub fn set_chat_auto_disabled(account_key: &str, reason: &str) -> Result<(), String> {
+    with_accounts_write(&accounts_file(), |accounts| {
+        set_chat_auto_disabled_in(accounts, account_key, reason)
+    })
+}
+
 /// 读取账号库；文件缺失或损坏返回空列表。
 pub fn load_accounts() -> Vec<Value> {
     load_accounts_from_path(&accounts_file())
@@ -579,6 +611,9 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                     "session_revoked",
                     "refresh_failed_at",
                     "refresh_failed_reason",
+                    "chat_auto_disabled",
+                    "chat_auto_disabled_at",
+                    "chat_auto_disabled_reason",
                 ] {
                     obj.remove(key);
                 }
@@ -606,6 +641,9 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                     "session_revoked",
                     "refresh_failed_at",
                     "refresh_failed_reason",
+                    "chat_auto_disabled",
+                    "chat_auto_disabled_at",
+                    "chat_auto_disabled_reason",
                 ] {
                     if let Some(value) = existing.get(key) {
                         obj.insert(key.to_string(), value.clone());
@@ -1164,6 +1202,103 @@ mod tests {
         }
         assert_eq!(saved["access_token"], "new-token");
         assert_eq!(saved["refresh_token"], "new-rt");
+    }
+
+    #[test]
+    fn set_chat_auto_disabled_in_writes_only_three_keys_and_matches_uid() {
+        let mut accounts = vec![json!({
+            "id": "a-1",
+            "uid": "uid-1",
+            "access_token": "test-at-001",
+            "refresh_token": "test-rt-001",
+            "refreshedAt": 111,
+            "needs_relogin": true,
+        })];
+
+        assert!(set_chat_auto_disabled_in(&mut accounts, "a-1", "对话后吊销").is_ok());
+        assert_eq!(accounts[0]["chat_auto_disabled"], true);
+        assert_eq!(accounts[0]["chat_auto_disabled_reason"], "对话后吊销");
+        assert!(accounts[0]["chat_auto_disabled_at"]
+            .as_i64()
+            .is_some_and(|ts| ts > 0));
+        assert_eq!(accounts[0]["access_token"], "test-at-001");
+        assert_eq!(accounts[0]["refresh_token"], "test-rt-001");
+        assert_eq!(accounts[0]["refreshedAt"], 111);
+        assert_eq!(accounts[0]["needs_relogin"], true);
+
+        // 按 uid 命中另一个账号
+        accounts.push(json!({"id": "a-2", "uid": "uid-2", "access_token": "test-at-002"}));
+        assert!(set_chat_auto_disabled_in(&mut accounts, "uid-2", "uid 命中").is_ok());
+        assert_eq!(accounts[1]["chat_auto_disabled"], true);
+        assert_eq!(accounts[1]["chat_auto_disabled_reason"], "uid 命中");
+        assert_eq!(accounts[1]["access_token"], "test-at-002");
+
+        // 未命中返回 Err 且不改动现有记录
+        let snapshot = accounts.clone();
+        assert_eq!(
+            set_chat_auto_disabled_in(&mut accounts, "missing", "x"),
+            Err("账号不存在".to_string())
+        );
+        assert_eq!(accounts, snapshot);
+    }
+
+    #[test]
+    fn upsert_same_token_preserves_chat_auto_disabled_keys() {
+        let mut accounts = vec![json!({
+            "id": "a-1", "uid": "uid-1",
+            "access_token": "same-at", "refresh_token": "same-rt",
+        })];
+        set_chat_auto_disabled_in(&mut accounts, "a-1", "保留我").unwrap();
+        let saved = upsert_collected_account(&mut accounts, json!({
+            "uid": "uid-1", "access_token": "same-at", "refresh_token": "same-rt",
+        }));
+        assert_eq!(saved["chat_auto_disabled"], true);
+        assert_eq!(saved["chat_auto_disabled_reason"], "保留我");
+        assert!(saved.get("chat_auto_disabled_at").is_some());
+    }
+
+    #[test]
+    fn upsert_envelope_over_plaintext_short_circuit_preserves_chat_auto_disabled_keys() {
+        let mut accounts = vec![json!({
+            "id": "a-1", "uid": "uid-1",
+            "access_token": "plain-at", "refresh_token": "plain-rt",
+        })];
+        set_chat_auto_disabled_in(&mut accounts, "a-1", "信封短路保留").unwrap();
+        let saved = upsert_collected_account(&mut accounts, json!({
+            "uid": "uid-1",
+            "access_token": {"$wbEncrypted": 1, "envelope": "a"},
+            "refresh_token": {"$wbEncrypted": 1, "envelope": "b"},
+            "refreshedAt": now_ms() + 60_000,
+        }));
+        assert_eq!(saved["access_token"], "plain-at");
+        assert_eq!(saved["chat_auto_disabled"], true);
+        assert_eq!(saved["chat_auto_disabled_reason"], "信封短路保留");
+        assert!(saved.get("chat_auto_disabled_at").is_some());
+    }
+
+    #[test]
+    fn upsert_new_credentials_clears_chat_auto_disabled_keys() {
+        let mut accounts = vec![json!({
+            "id": "a-1", "uid": "uid-1",
+            "access_token": "old-at", "refresh_token": "old-rt",
+        })];
+        set_chat_auto_disabled_in(&mut accounts, "a-1", "重新登录前应停用").unwrap();
+        // 模拟 oauth.rs 扫码登录构造的新登录 JSON（不含停用三键）
+        let saved = upsert_collected_account(&mut accounts, json!({
+            "uid": "uid-1", "access_token": "oauth-new-at", "refresh_token": "oauth-new-rt",
+        }));
+        for key in [
+            "chat_auto_disabled",
+            "chat_auto_disabled_at",
+            "chat_auto_disabled_reason",
+        ] {
+            assert!(
+                saved.get(key).is_none(),
+                "新登录凭据必须清除 {key}: {saved}"
+            );
+            assert!(accounts[0].get(key).is_none());
+        }
+        assert_eq!(saved["access_token"], "oauth-new-at");
     }
 
     #[test]

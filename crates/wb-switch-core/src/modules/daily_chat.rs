@@ -221,11 +221,25 @@ fn parse_streak_days(resp: &Value) -> Result<i64, String> {
         .ok_or_else(|| "响应缺少 data.streak.days".to_string())
 }
 
-/// 读服务端连登天数：`GET {growth_base}/activity/growth/streak`。
-async fn read_streak_days(account: &Value) -> Result<i64, String> {
+/// 账号是否已被标记暂停自动日常对话（签到与旅行不读此字段，不受影响）。
+fn chat_auto_disabled(account: &Value) -> bool {
+    account.get("chat_auto_disabled").and_then(Value::as_bool) == Some(true)
+}
+
+/// 只有「发前 streak 成功 + 对话本身 Ok + 发后 streak 鉴权失效」同时满足才判定秒吊销。
+fn is_revoked_after_chat(days_before_ok: bool, chat_ok: bool, after_auth_invalid: bool) -> bool {
+    days_before_ok && chat_ok && after_auth_invalid
+}
+
+/// 只读探测服务端连登天数：`GET {growth_base}/activity/growth/streak`。
+///
+/// 返回 `(days, auth_invalid)`：信封/托管守卫命中返回 `(None, false)`；
+/// 绝不调用任何刷新或写盘逻辑。只有没读到 `days` 且被 `is_auth_token_invalid`
+/// 判定为鉴权失效时第二个元素才为 true，网络抖动 / 5xx / 10085 均不误判。
+async fn read_streak_probe(account: &Value) -> (Option<i64>, bool) {
     // 信封凭据 / 旧明文代次落后于桌面快照：回读也绝不拿旧令牌发请求。
-    if let Some(err) = crate::modules::account::envelope_token_error(account) {
-        return Err(err);
+    if crate::modules::account::envelope_token_error(account).is_some() {
+        return (None, false);
     }
     let url = format!("{}/activity/growth/streak", growth_base(account));
     let mut headers = crate::modules::account::build_auth_headers(account);
@@ -241,7 +255,9 @@ async fn read_streak_days(account: &Value) -> Result<i64, String> {
         crate::modules::growth_auto::report_host(account).to_string(),
     );
     let resp = crate::modules::config::http_request(&url, "GET", None, Some(&headers)).await;
-    parse_streak_days(&resp)
+    let auth_invalid = crate::modules::account::is_auth_token_invalid(&resp);
+    let days = parse_streak_days(&resp).ok();
+    (days, days.is_none() && auth_invalid)
 }
 
 /// 回读自证三态：`new` 本次点亮、`same` 天数没变、`unknown` 回读失败。
@@ -285,6 +301,10 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
     let mut pending: Vec<(String, Value, &'static str)> = Vec::new();
     let mut skipped = 0usize;
     for account in accounts {
+        if chat_auto_disabled(&account) {
+            skipped += 1;
+            continue;
+        }
         let key = account_key(&account);
         if key.is_empty() || sent_today(&rows, &key, &day) {
             skipped += 1;
@@ -333,18 +353,18 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
         let task_cfg = cfg.clone();
         let job = tokio::spawn(async move {
             let account = crate::modules::refresh::ensure_fresh_token(account, &task_cfg).await;
-            // 发前、发后各回读一次连登天数：只用于自证今天有没有点亮，不参与 `ok` 判定。
-            let days_before = read_streak_days(&account).await.ok();
+            // 发前、发后各回读一次连登天数：自证点亮 + 抓「对话发出去 200 但会话被秒吊销」。
+            let (days_before, _) = read_streak_probe(&account).await;
             let chat = crate::modules::growth_tasks::chat_with_prompt(&account, phrase).await;
-            let days_after = read_streak_days(&account).await.ok();
-            (days_before, days_after, chat)
+            let (days_after, after_auth_invalid) = read_streak_probe(&account).await;
+            (days_before, days_after, after_auth_invalid, chat)
         })
         .await;
 
         // 把「任务 panic」折成与「发送失败」同形的一次结果，后面只走一条记账路径。
-        let (days_before, days_after, chat) = match job {
+        let (days_before, days_after, after_auth_invalid, chat) = match job {
             Ok(parts) => parts,
-            Err(join_error) => (None, None, Err(format!("任务异常：{join_error}"))),
+            Err(join_error) => (None, None, false, Err(format!("任务异常：{join_error}"))),
         };
         let verify = verify_state(days_before, days_after);
         let mut row = json!({
@@ -357,26 +377,48 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
             "daysAfter": days_after,
             "verify": verify,
         });
-        match chat {
-            Ok((conversation_id, _request_id)) => {
-                sent += 1;
-                results.push(json!({
-                    "email": email, "phrase": phrase, "ok": true,
-                    "verify": verify, "daysAfter": days_after,
-                }));
-                row["ok"] = json!(true);
-                row["conversationId"] = json!(conversation_id);
+        if is_revoked_after_chat(days_before.is_some(), chat.is_ok(), after_auth_invalid) {
+            // 硬证据秒吊销：暂停该号后续自动日常对话（不影响签到/旅行），重新扫码登录可恢复。
+            let reason =
+                "日常对话后会话被服务端吊销（401），已自动暂停该号自动日常对话；重新扫码登录可恢复";
+            let mut err_msg = reason.to_string();
+            row["chatSent"] = json!(true);
+            row["sessionRevokedAfterChat"] = json!(true);
+            if let Err(e) = crate::modules::account::set_chat_auto_disabled(&key, reason) {
+                eprintln!("[日常对话] 账号 {key} 停用标记落盘失败：{e}");
+                row["chatAutoDisableError"] = json!(e);
+                err_msg = format!("{err_msg}（停用标记落盘失败：{e}）");
             }
-            Err(error) => {
-                failed += 1;
-                results.push(json!({
-                    "email": email, "phrase": phrase, "ok": false, "error": error,
-                    "verify": verify, "daysAfter": days_after,
-                }));
-                // 失败也落盘（`ok: false`）：`sent_today` 只看成功记录，下一轮会自动重试，
-                // 但日志里能看到到底为什么没发出去。
-                row["ok"] = json!(false);
-                row["error"] = json!(error);
+            failed += 1;
+            row["ok"] = json!(false);
+            row["error"] = json!(err_msg);
+            results.push(json!({
+                "email": email, "phrase": phrase, "ok": false, "error": err_msg,
+                "verify": verify, "daysAfter": days_after,
+                "chatSent": true, "sessionRevokedAfterChat": true,
+            }));
+        } else {
+            match chat {
+                Ok((conversation_id, _request_id)) => {
+                    sent += 1;
+                    results.push(json!({
+                        "email": email, "phrase": phrase, "ok": true,
+                        "verify": verify, "daysAfter": days_after,
+                    }));
+                    row["ok"] = json!(true);
+                    row["conversationId"] = json!(conversation_id);
+                }
+                Err(error) => {
+                    failed += 1;
+                    results.push(json!({
+                        "email": email, "phrase": phrase, "ok": false, "error": error,
+                        "verify": verify, "daysAfter": days_after,
+                    }));
+                    // 失败也落盘（`ok: false`）：`sent_today` 只看成功记录，下一轮会自动重试，
+                    // 但日志里能看到到底为什么没发出去。
+                    row["ok"] = json!(false);
+                    row["error"] = json!(error);
+                }
             }
         }
         new_rows.push(row);
@@ -567,7 +609,55 @@ mod tests {
         assert_eq!(verify_state(None, None), "unknown");
     }
 
-    /// 旧明文 + 快照新：连登回读在发请求前短路，返回可读托管提示。
+    #[test]
+    fn chat_auto_disabled_flag_reads_only_explicit_true() {
+        assert!(chat_auto_disabled(&json!({"chat_auto_disabled": true})));
+        assert!(!chat_auto_disabled(&json!({"chat_auto_disabled": false})));
+        assert!(!chat_auto_disabled(&json!({"chat_auto_disabled": "true"})));
+        assert!(!chat_auto_disabled(&json!({})));
+    }
+
+    #[test]
+    fn is_revoked_after_chat_truth_table() {
+        for days_before_ok in [false, true] {
+            for chat_ok in [false, true] {
+                for after_auth_invalid in [false, true] {
+                    assert_eq!(
+                        is_revoked_after_chat(days_before_ok, chat_ok, after_auth_invalid),
+                        days_before_ok && chat_ok && after_auth_invalid
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn is_auth_token_invalid_distinguishes_401_from_network_and_waf() {
+        for positive in [
+            json!({"http_status": 401}),
+            json!({"code": 401}),
+            json!({"auth_invalid_token": true}),
+            json!({"message": "Session has been revoked"}),
+        ] {
+            assert!(
+                crate::modules::account::is_auth_token_invalid(&positive),
+                "{positive} 应判为鉴权失效"
+            );
+        }
+        for negative in [
+            json!({"code": -1, "message": "error sending request"}),
+            json!({"code": 10085}),
+            json!({"http_status": 502}),
+            json!({"http_status": 503}),
+        ] {
+            assert!(
+                !crate::modules::account::is_auth_token_invalid(&negative),
+                "{negative} 不得误判为会话吊销"
+            );
+        }
+    }
+
+    /// 旧明文 + 快照新：连登只读探测在发请求前短路，不发起网络请求也不误报鉴权失效。
     #[tokio::test]
     async fn stale_plaintext_streak_read_short_circuits_with_managed_message() {
         let api_marker = 1_700_000_000_000_i64;
@@ -582,11 +672,7 @@ mod tests {
                 "refreshedAt": api_marker + 60_000,
             },
         });
-        let err = read_streak_days(&stale)
-            .await
-            .expect_err("旧明文+快照新不得发连登回读请求");
-        assert!(err.contains("托管"), "应是托管提示：{err}");
-        assert!(!err.contains("OLD_AT"), "错误文案不得泄露 token：{err}");
+        assert_eq!(read_streak_probe(&stale).await, (None, false));
     }
 
     /// 把 `WB_SWITCH_HOME` 指向临时目录并在 drop 时还原：测试绝不读写真实 `~/.wb-switch`。
