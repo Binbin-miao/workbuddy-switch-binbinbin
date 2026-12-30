@@ -1040,19 +1040,26 @@ pub fn is_route_missing(response: &Value) -> bool {
         == Some(404)
 }
 
-static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
 fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(DEFAULT_HTTP_USER_AGENT)
 }
 
-fn http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(|| {
+/// 业务直连客户端（显式 `no_proxy`）。
+///
+/// reqwest 开启 `system-proxy` 后会快照启动时的环境/系统代理，导致关闭 Clash 后
+/// 业务请求仍发往已失效的代理端口。`proxy=None` 的业务请求统一走这里直连，
+/// 绝不回落代理；只有显式传入 `proxy` 才走调用方指定的代理（且绝不隐式直连回落）。
+fn business_direct_client() -> &'static reqwest::Client {
+    static BUSINESS_DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    BUSINESS_DIRECT.get_or_init(|| {
         http_client_builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
             .build()
-            .expect("failed to build reqwest client")
+            .expect("failed to build business direct reqwest client")
     })
 }
 
@@ -1107,7 +1114,7 @@ pub async fn http_request_with_proxy(
             Ok(client) => client,
             Err(e) => return json!({"code": -1, "message": format!("代理客户端创建失败: {e}")}),
         },
-        None => http_client().clone(),
+        None => business_direct_client().clone(),
     };
     send_json(client, url, method, body, headers).await
 }
@@ -1159,8 +1166,30 @@ async fn send_json(
                 error_response_from_body_with_auth(status.as_u16(), &text, &www_authenticate)
             }
         }
-        Err(e) => json!({"code": -1, "message": e.to_string()}),
+        Err(e) => json!({"code": -1, "message": describe_transport_error(&e)}),
     }
+}
+
+/// 展开 reqwest 错误的 `source()` 底层原因链（如 `os error 10061` / TLS EOF / DNS），
+/// 避免只有笼统的 `error sending request for url`。
+fn describe_transport_error(e: &reqwest::Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut source = std::error::Error::source(e);
+    while let Some(err) = source {
+        parts.push(err.to_string());
+        source = err.source();
+    }
+    join_transport_error_chain(parts)
+}
+
+fn join_transport_error_chain(parts: Vec<String>) -> String {
+    let mut deduped: Vec<&str> = Vec::new();
+    for part in &parts {
+        if deduped.last().copied() != Some(part.as_str()) {
+            deduped.push(part.as_str());
+        }
+    }
+    deduped.join(": ").chars().take(300).collect()
 }
 
 /// 非 2xx 响应统一成可分级对象（无响应头版本，等价于不带 `WWW-Authenticate`）。
@@ -1348,7 +1377,7 @@ fn www_authenticate_reports_invalid_bearer(header: Option<&str>) -> bool {
 /// 非 JSON 错误响应体归一化：网关（openresty / APISIX 等）的 401/5xx 常返回
 /// 整页 HTML，原样截断会把 `<html>…` 整段塞进通知与界面卡片（issue #94）。
 /// HTML 提取 `<title>` 作为可读信息；其余保持原有的 500 字符截断。
-fn normalize_error_body(text: &str) -> String {
+pub(crate) fn normalize_error_body(text: &str) -> String {
     if text.trim_start().starts_with('<') {
         let title = text
             .split_once("<title>")
@@ -1394,9 +1423,10 @@ pub async fn http_request_raw(
         }
         None => {
             if follow_redirects {
-                http_client().clone()
+                business_direct_client().clone()
             } else {
                 match http_client_builder()
+                    .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                 {
@@ -1428,7 +1458,7 @@ pub async fn http_request_raw(
             let text = resp.text().await.unwrap_or_default();
             (status, resp_headers, text)
         }
-        Err(e) => (0, HashMap::new(), e.to_string()),
+        Err(e) => (0, HashMap::new(), describe_transport_error(&e)),
     }
 }
 
@@ -2269,6 +2299,30 @@ mod tests {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
         );
         let _ = http_client_builder();
+    }
+
+    #[test]
+    fn transport_error_chain_dedupes_adjacent_and_truncates_300_chars() {
+        let joined = join_transport_error_chain(vec![
+            "error sending request".to_string(),
+            "error sending request".to_string(),
+            "client error (Connect)".to_string(),
+            "client error (Connect)".to_string(),
+            "tcp connect error".to_string(),
+            "client error (Connect)".to_string(),
+            "os error 10061".to_string(),
+        ]);
+        assert_eq!(
+            joined,
+            "error sending request: client error (Connect): tcp connect error: client error (Connect): os error 10061"
+        );
+
+        let long_chain = vec!["层".repeat(180), "底层原因".repeat(60)];
+        let truncated = join_transport_error_chain(long_chain);
+        assert_eq!(truncated.chars().count(), 300);
+        assert!(truncated.starts_with("层层层"));
+
+        assert_eq!(join_transport_error_chain(vec![]), "");
     }
 
     #[test]

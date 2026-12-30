@@ -419,6 +419,23 @@ pub async fn chat_with_prompt(account: &Value, prompt: &str) -> Result<(String, 
     chat_with_prompt_inner(account, "", prompt, GROWTH_CHAT_MODEL).await
 }
 
+/// 生成 32 位小写无连字符 UUIDv7（48 bit 毫秒时间戳 + 随机位，RFC4122 variant）。
+///
+/// 仅用于对话请求的 `message_id` / `conversation_request_id`；埋点 `new_message_id`
+/// 与带连字符的 `new_conversation_id` 保持原有实现不变。
+fn new_compact_uuid_v7() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    let ms_be = millis.to_be_bytes();
+    bytes[..6].copy_from_slice(&ms_be[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).simple().to_string()
+}
+
 async fn chat_with_prompt_inner(
     account: &Value,
     expert_id: &str,
@@ -433,8 +450,8 @@ async fn chat_with_prompt_inner(
         return Err(err);
     }
     let conversation_id = new_conversation_id();
-    let message_id = new_message_id();
-    let conversation_request_id = new_message_id();
+    let message_id = new_compact_uuid_v7();
+    let conversation_request_id = new_compact_uuid_v7();
     let variant = crate::modules::account::variant_of(account);
     let device_token = if variant == crate::modules::variant::WbVariant::Cn {
         crate::modules::device_token::current().await
@@ -466,7 +483,11 @@ async fn chat_with_prompt_inner(
     let (status, _resp_headers, text) =
         http_request_raw(&url, "POST", Some(body), Some(&headers), None, true).await;
     if status != 200 {
-        return Err(format!("对话失败（HTTP {status}）：{}", text.chars().take(200).collect::<String>()));
+        let short_body: String = crate::modules::config::normalize_error_body(&text)
+            .chars()
+            .take(200)
+            .collect();
+        return Err(format!("对话失败（HTTP {status}）：{short_body}"));
     }
     match extract_request_id(&text) {
         Some(id) => Ok((conversation_id, id)),
@@ -507,6 +528,8 @@ fn chat_request_headers(
         ("X-Conversation-Request-ID", conversation_request_id.to_string()),
         ("X-Conversation-Message-ID", message_id.to_string()),
         ("X-Request-ID", message_id.to_string()),
+        ("X-Agent-Purpose", "conversation".to_string()),
+        ("X-Root-Request-ID", conversation_request_id.to_string()),
         ("X-IDE-Type", "WorkBuddy".to_string()),
         ("X-IDE-Name", "WorkBuddy".to_string()),
         (
@@ -1909,6 +1932,19 @@ mod tests {
         assert_eq!(GROWTH_CHAT_MODEL, "fast-model");
     }
 
+    #[test]
+    fn compact_uuid_v7_is_32_lowercase_hex_v7_and_unique() {
+        let a = new_compact_uuid_v7();
+        let b = new_compact_uuid_v7();
+        for id in [&a, &b] {
+            assert_eq!(id.len(), 32, "应为 32 位无连字符 hex：{id}");
+            assert!(id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "应为小写 hex：{id}");
+            assert_eq!(&id[12..13], "7", "index 12 应为 version 7：{id}");
+            assert!(matches!(id.as_bytes()[16], b'8' | b'9' | b'a' | b'b'), "RFC4122 variant 不正确：{id}");
+        }
+        assert_ne!(a, b, "两次生成的 UUIDv7 不应相等");
+    }
+
     fn chat_header_test_account(variant: &str) -> Value {
         json!({
             "id": "acc-1",
@@ -1952,8 +1988,13 @@ mod tests {
 
         assert_eq!(headers["X-Conversation-Message-ID"], "msg-hex-1");
         assert_eq!(headers["X-Request-ID"], "msg-hex-1");
+        assert_eq!(headers["X-Request-ID"], headers["X-Conversation-Message-ID"]);
         assert_eq!(headers["X-Conversation-Request-ID"], "creq-hex-2");
+        assert_eq!(headers["X-Agent-Purpose"], "conversation");
+        assert_eq!(headers["X-Root-Request-ID"], headers["X-Conversation-Request-ID"]);
         assert_eq!(headers["X-Conversation-ID"], "conv-1");
+        assert!(!headers.contains_key("Origin"));
+        assert!(!headers.contains_key("Referer"));
         assert_eq!(headers["X-Product"], "SaaS");
         assert_eq!(headers["Authorization"], "Bearer test-at-001");
         assert_eq!(headers["X-User-Id"], "uid-1");

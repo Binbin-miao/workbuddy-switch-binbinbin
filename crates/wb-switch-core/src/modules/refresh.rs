@@ -3026,6 +3026,30 @@ mod tests {
 
     /// 第 2 步「客户端 live 是否阻塞工具刷新」矩阵：只有单持有者语义才阻塞。
     #[test]
+    fn classify_refresh_failure_pins_bare_html_401_and_transport_as_temporary() {
+        for temporary in [
+            json!({"code": 401, "http_status": 401, "html_response": true, "message": "服务端返回 HTML 错误页：401 Authorization Required"}),
+            json!({"code": -1, "message": "error sending request: client error (Connect): tcp connect error: os error 10061"}),
+        ] {
+            assert_eq!(
+                classify_refresh_failure(&temporary),
+                RefreshFailure::Temporary,
+                "裸 HTML 401 / 传输错误必须判 Temporary（不标 needs_relogin）：{temporary}"
+            );
+        }
+        for revoked in [
+            json!({"code": 12153, "message": "invalid_grant"}),
+            json!({"code": 401, "http_status": 401, "html_response": true, "auth_invalid_token": true}),
+        ] {
+            assert_eq!(
+                classify_refresh_failure(&revoked),
+                RefreshFailure::Revoked,
+                "12153 / Bearer invalid_token 提升必须判 Revoked：{revoked}"
+            );
+        }
+    }
+
+    #[test]
     fn client_live_blocks_tool_refresh_matrix() {
         let dual = json!({"uid": "uid-1", "dual_credentials": true});
         let single = json!({"uid": "uid-1"});

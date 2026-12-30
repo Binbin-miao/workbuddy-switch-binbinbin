@@ -898,7 +898,10 @@ pub fn envelope_token_error(account: &Value) -> Option<String> {
 /// 只认精确鉴权信号，避免业务提示（如「活动已过期」「token 数量已达上限」「4010 错误」）
 /// 或权限拒绝（`403`）触发无意义的 RT 刷新（12153 误标吊销）：
 /// - `code == 10085`（含字符串 `"10085"`，顶层 `code` 或 `data.code`）→ `false`（网关 WAF 指纹拦截）；
-/// - `auth_invalid_token == true`（网关 `WWW-Authenticate` 提升标记）→ `true`；
+/// - `auth_invalid_token == true`（网关 `WWW-Authenticate: Bearer invalid_token` 提升标记）→ `true`；
+/// - `html_response == true` 或 `message` 含 `服务端返回 HTML 错误页`（未提升的裸 HTML 风控页，
+///   如 APISIX/openresty 裸 401）→ `false`，不触发刷 RT，也不让 `daily_chat` 误判鉴权失效停用对话；
+/// - `code == 12153`（顶层或 `data.code`，明确会话吊销业务码）→ `true`；
 /// - `http_status == 401` 或 `code == 401`（数值或字符串，顶层 `code` 或 `data.code`）→ `true`；
 /// - message / msg / data.message / data.msg 第一个非空字符串（转小写）包含精确短语：
 ///   `invalid_token` / `expired_token` / `token expired` / `token is expired` /
@@ -920,13 +923,8 @@ pub fn is_auth_token_invalid(resp: &Value) -> bool {
     if resp.get("auth_invalid_token").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    if resp.get("http_status").and_then(|v| parse_code(v)) == Some(401)
-        || codes.iter().flatten().filter_map(|v| parse_code(v)).any(|c| c == 401)
-    {
-        return true;
-    }
     let data = resp.get("data");
-    let message = [
+    let raw_message = [
         resp.get("message").and_then(Value::as_str),
         resp.get("msg").and_then(Value::as_str),
         data.and_then(|d| d.get("message")).and_then(Value::as_str),
@@ -936,8 +934,22 @@ pub fn is_auth_token_invalid(resp: &Value) -> bool {
     .flatten()
     .map(str::trim)
     .find(|s| !s.is_empty())
-    .unwrap_or("")
-    .to_lowercase();
+    .unwrap_or("");
+    let is_html_response = resp.get("html_response").and_then(Value::as_bool) == Some(true)
+        || raw_message.contains("服务端返回 HTML 错误页");
+    if is_html_response {
+        return false;
+    }
+    let parsed_codes: Vec<i64> = codes.iter().flatten().filter_map(|v| parse_code(v)).collect();
+    if parsed_codes.contains(&12153) {
+        return true;
+    }
+    if resp.get("http_status").and_then(|v| parse_code(v)) == Some(401)
+        || parsed_codes.contains(&401)
+    {
+        return true;
+    }
+    let message = raw_message.to_lowercase();
     [
         "invalid_token",
         "expired_token",
@@ -1007,8 +1019,10 @@ mod tests {
             json!({"data": {"code": "401"}}),
             json!({"http_status": 401}),
             json!({"http_status": "401"}),
-            json!({"code": 401, "http_status": 401, "html_response": true}),
             json!({"code": 0, "auth_invalid_token": true}),
+            json!({"auth_invalid_token": true, "html_response": true, "http_status": 401, "code": 401}),
+            json!({"code": 12153}),
+            json!({"data": {"code": "12153"}}),
             json!({"message": "Invalid_Token"}),
             json!({"msg": "expired_token"}),
             json!({"data": {"message": "Token Expired"}}),
@@ -1022,6 +1036,13 @@ mod tests {
         }
 
         for negative in [
+            // 裸网关 HTML 401（无 WWW-Authenticate 提升标记）是风控/边缘故障，不刷 RT、不误停用。
+            json!({"code": 401, "http_status": 401, "html_response": true}),
+            json!({"code": 401, "http_status": 401, "html_response": true, "message": "服务端返回 HTML 错误页：401 Authorization Required"}),
+            json!({"code": 401, "http_status": 401, "message": "服务端返回 HTML 错误页：401 Authorization Required"}),
+            json!({"code": 502, "http_status": 502, "html_response": true, "message": "服务端返回 HTML 错误页：502 Bad Gateway"}),
+            json!({"code": -1, "message": "error sending request"}),
+            json!({"code": 10085, "html_response": true, "http_status": 401}),
             json!({"code": 10085, "msg": "请求不合法"}),
             json!({"code": "10085", "http_status": 401}),
             json!({"data": {"code": 10085}}),

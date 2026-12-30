@@ -103,6 +103,7 @@ fn busy_result() -> Value {
 /// （`UNEXPECTED_EOF_WHILE_READING`）。真实地址在腾讯云 EdgeOne，直连正常。
 async fn resolve_via_doh(host: &str) -> Option<IpAddr> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(8))
         .build()
         .ok()?;
@@ -134,6 +135,7 @@ async fn sandbox_client(link: &str) -> Result<reqwest::Client, String> {
         .ok_or_else(|| "沙箱地址没有 host".to_string())?
         .to_string();
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .timeout(TURN_TIMEOUT)
         .user_agent(WEB_USER_AGENT);
     if host.ends_with(SANDBOX_SUFFIX) {
@@ -156,6 +158,7 @@ fn sandbox_port(parsed: &reqwest::Url) -> u16 {
 /// 控制台 API 的客户端（走系统解析，域名是 www.workbuddy.ai）。
 fn console_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(30))
         .user_agent(WEB_USER_AGENT)
         .build()

@@ -646,6 +646,8 @@ mod tests {
         }
         for negative in [
             json!({"code": -1, "message": "error sending request"}),
+            // 裸网关 HTML 401（未带 Bearer invalid_token 提升）不得误判 after_auth_invalid 触发 chat_auto_disabled。
+            json!({"code": 401, "http_status": 401, "html_response": true, "message": "服务端返回 HTML 错误页：401 Authorization Required"}),
             json!({"code": 10085}),
             json!({"http_status": 502}),
             json!({"http_status": 503}),
