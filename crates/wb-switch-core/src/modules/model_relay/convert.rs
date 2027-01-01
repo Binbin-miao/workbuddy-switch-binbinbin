@@ -28,6 +28,80 @@ fn flatten_tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
+/// 合法思考档位归一化：统一小写并去空白；`minimal` 归到 `low`，关闭类取值返回 None。
+fn normalize_effort_value(raw: &str) -> Option<String> {
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "low" | "medium" | "high" | "xhigh" | "max" => Some(v),
+        "minimal" => Some("low".to_string()),
+        _ => None,
+    }
+}
+
+/// Anthropic `thinking.budget_tokens` → 五档 reasoning_effort：
+/// ≤1024 low / ≤4096 medium / ≤12288 high / ≤24576 xhigh / >24576 max。
+pub fn effort_from_thinking_budget(budget_tokens: u64) -> &'static str {
+    if budget_tokens <= 1024 {
+        "low"
+    } else if budget_tokens <= 4096 {
+        "medium"
+    } else if budget_tokens <= 12_288 {
+        "high"
+    } else if budget_tokens <= 24_576 {
+        "xhigh"
+    } else {
+        "max"
+    }
+}
+
+/// 从 Anthropic 请求提取思考强度：`output_config.effort` 优先，其次 `thinking.effort`，
+/// 再按 `thinking.budget_tokens` 折算；`thinking.type=disabled` 或无任何思考配置返回 None。
+pub fn anthropic_reasoning_effort(body: &Value) -> Option<String> {
+    if let Some(effort) = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+        .and_then(normalize_effort_value)
+    {
+        return Some(effort);
+    }
+    let thinking = body.get("thinking")?;
+    if thinking
+        .as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+    {
+        return None;
+    }
+    let ty = thinking
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(ty.as_deref(), Some("disabled")) {
+        return None;
+    }
+    if let Some(effort) = thinking
+        .get("effort")
+        .and_then(Value::as_str)
+        .and_then(normalize_effort_value)
+    {
+        return Some(effort);
+    }
+    let budget = thinking.get("budget_tokens").and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f as u64)
+        })
+    });
+    match budget {
+        Some(b) if b > 0 => Some(effort_from_thinking_budget(b).to_string()),
+        _ => match ty.as_deref() {
+            // adaptive / enabled 但没带具体档位：按中档发给上游，避免客户端开了思考却完全不发档位。
+            Some("adaptive") | Some("enabled") => Some("medium".to_string()),
+            _ => None,
+        },
+    }
+}
+
 pub fn anthropic_request_to_openai(body: &Value, cfg: &super::config::RelayConfig) -> Result<Value, String> {
     if !body.is_object() {
         return Err("messages 必须是非空数组".to_string());
@@ -235,6 +309,10 @@ pub fn anthropic_request_to_openai(body: &Value, cfg: &super::config::RelayConfi
     }
     if let Some(v) = body.get("stop_sequences").filter(|v| v.is_array()) {
         out["stop"] = v.clone();
+    }
+    // Anthropic `thinking` / `output_config.effort` → 上游 `reasoning_effort`（档位不生效的根因）。
+    if let Some(effort) = anthropic_reasoning_effort(body) {
+        out["reasoning_effort"] = json!(effort);
     }
 
     Ok(out)

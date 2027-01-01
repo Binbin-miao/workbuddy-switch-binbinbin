@@ -204,6 +204,7 @@ pub async fn model_relay_models_file_add(
     model_id: String,
     name: Option<String>,
     include_api_key: Option<bool>,
+    max_input_tokens: Option<u64>,
 ) -> Result<Value, String> {
     let inner = state.inner.lock().await;
     let cfg = inner.service.config_snapshot().await;
@@ -215,6 +216,8 @@ pub async fn model_relay_models_file_add(
         id: trimmed_id,
         name,
         include_api_key: include_api_key.unwrap_or(true),
+        max_input_tokens,
+        max_output_tokens: None,
     };
     let path = model_relay::models_json_path();
     let outcome = model_relay::add_relay_model(
@@ -237,6 +240,12 @@ pub async fn model_relay_models_file_add(
             "action": outcome.action,
             "maxInputTokens": outcome.max_input_tokens,
             "maxOutputTokens": outcome.max_output_tokens,
+            "supportsReasoning": outcome.supports_reasoning,
+            "onlyReasoning": outcome.only_reasoning,
+            "supportsImages": outcome.supports_images,
+            "supportsToolCall": outcome.supports_tool_call,
+            "reasoningEfforts": outcome.reasoning_efforts,
+            "defaultEffort": outcome.default_effort,
         },
         "nextStep": "请新开任务或刷新客户端模型选择器；未生效再重启 WorkBuddy",
         "overview": overview_json,
@@ -258,6 +267,55 @@ pub async fn model_relay_models_file_remove(
         &core_config::backup_dir(),
         &model_id,
         &expected_url,
+    )?;
+    let overview = model_relay::inspect_models_file(&path, relay_port)?;
+    let overview_json = serde_json::to_value(&overview)
+        .map_err(|e| format!("序列化 models.json 总览失败：{e}"))?;
+    Ok(serde_json::json!({
+        "backupPath": outcome.backup_path.map(|p| p.to_string_lossy().to_string()),
+        "removed": {"id": outcome.id, "url": outcome.url},
+        "overview": overview_json,
+    }))
+}
+
+#[tauri::command]
+pub async fn model_relay_models_file_update(
+    state: tauri::State<'_, RelayServerState>,
+    patch: model_relay::EntrySettingsPatch,
+) -> Result<Value, String> {
+    let inner = state.inner.lock().await;
+    let cfg = inner.service.config_snapshot().await;
+    let relay_port = inner.bound_port.unwrap_or(cfg.port);
+    let path = model_relay::models_json_path();
+    let outcome =
+        model_relay::update_models_file_entry(&path, &core_config::backup_dir(), &patch)?;
+    let overview = model_relay::inspect_models_file(&path, relay_port)?;
+    let overview_json = serde_json::to_value(&overview)
+        .map_err(|e| format!("序列化 models.json 总览失败：{e}"))?;
+    Ok(serde_json::json!({
+        "backupPath": outcome.backup_path.map(|p| p.to_string_lossy().to_string()),
+        "updated": {"id": outcome.id, "url": outcome.url},
+        "overview": overview_json,
+    }))
+}
+
+#[tauri::command]
+pub async fn model_relay_models_file_delete(
+    state: tauri::State<'_, RelayServerState>,
+    model_id: String,
+    expected_url: String,
+    allow_external: Option<bool>,
+) -> Result<Value, String> {
+    let inner = state.inner.lock().await;
+    let cfg = inner.service.config_snapshot().await;
+    let relay_port = inner.bound_port.unwrap_or(cfg.port);
+    let path = model_relay::models_json_path();
+    let outcome = model_relay::remove_models_file_entry(
+        &path,
+        &core_config::backup_dir(),
+        &model_id,
+        &expected_url,
+        allow_external.unwrap_or(false),
     )?;
     let overview = model_relay::inspect_models_file(&path, relay_port)?;
     let overview_json = serde_json::to_value(&overview)

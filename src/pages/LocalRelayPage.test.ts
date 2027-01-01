@@ -2,12 +2,22 @@ import { describe, expect, it } from "vitest";
 import type { ModelRelayOfficialModel, RelayModelsFileEntry } from "@/lib/types";
 import {
   buildRelaySnippet,
+  contextLengthOptions,
+  describeCredits,
+  describeEntrySettings,
   describeOfficialError,
+  effortLabel,
+  effortOptionLevels,
   filterOfficialModels,
   findWrittenOfficialEntry,
+  formatTokenLimit,
+  MODELS_FILE_AUTO_SCAN_MS,
   OFFICIAL_PAGE_SIZE,
   OFFICIAL_PREVIEW_COUNT,
+  officialModelCapabilityParts,
+  officialModelMetaParts,
   orderOfficialModels,
+  parseTokenLimitInput,
   pinnedOfficialModelIds,
   selectOfficialModels,
 } from "./LocalRelayPage";
@@ -30,9 +40,10 @@ describe("buildRelaySnippet", () => {
     });
   });
 
-  it("命中官方清单时改用官方 token 上限", () => {
+  it("命中官方清单时改用官方 token 上限与名称", () => {
     const parsed = JSON.parse(
       buildRelaySnippet("fast-model", 18000, "tok-2", {
+        id: "fast-model",
         maxInputTokens: 200000,
         maxOutputTokens: 16000,
       }),
@@ -40,6 +51,115 @@ describe("buildRelaySnippet", () => {
     expect(parsed.maxInputTokens).toBe(200000);
     expect(parsed.maxOutputTokens).toBe(16000);
     expect(parsed.url).toBe("http://127.0.0.1:18000/v1/chat/completions");
+    expect(parsed.name).toBe("fast-model");
+  });
+
+  it("带官方能力与思考档位时按 build_relay_entry 同口径写入", () => {
+    const parsed = JSON.parse(
+      buildRelaySnippet("deepseek-v4.1-flash-sg", 17891, "tok-3", {
+        id: "deepseek-v4.1-flash-sg",
+        name: "DeepSeek-V4.1-Flash",
+        credits: 0.11,
+        maxInputTokens: 1000000,
+        maxOutputTokens: 128000,
+        supportsReasoning: true,
+        onlyReasoning: true,
+        supportsImages: true,
+        supportsToolCall: true,
+        reasoning: { supportedEfforts: ["low", "high", "max"], defaultEffort: "high" },
+      }),
+    );
+    expect(parsed).toEqual({
+      id: "deepseek-v4.1-flash-sg",
+      name: "DeepSeek-V4.1-Flash",
+      vendor: "Custom",
+      url: "http://127.0.0.1:17891/v1/chat/completions",
+      supportsToolCall: true,
+      supportsImages: true,
+      supportsReasoning: true,
+      onlyReasoning: true,
+      useCustomProtocol: true,
+      maxInputTokens: 1000000,
+      maxOutputTokens: 128000,
+      reasoning: { defaultEffort: "high", supportedEfforts: ["low", "high", "max"] },
+      apiKey: "tok-3",
+    });
+  });
+
+  it("canDisableThinking=false 显式写入；单档缺 defaultEffort 时回落该档", () => {
+    const parsed = JSON.parse(
+      buildRelaySnippet("m", 17891, "tok-4", {
+        id: "m",
+        supportsReasoning: true,
+        supportsToolCall: false,
+        supportsImages: false,
+        reasoning: { supportedEfforts: ["medium"], canDisableThinking: false },
+      }),
+    );
+    expect(parsed.supportsReasoning).toBe(true);
+    expect(parsed.supportsToolCall).toBe(false);
+    expect(parsed.supportsImages).toBe(false);
+    expect(parsed.reasoning).toEqual({
+      defaultEffort: "medium",
+      supportedEfforts: ["medium"],
+      canDisableThinking: false,
+    });
+    expect(parsed.onlyReasoning).toBeUndefined();
+  });
+});
+
+describe("官方模型倍率与思考档位文案", () => {
+  it("倍率：0 → 免费，x0.11 → ×0.11，缺省 null", () => {
+    expect(describeCredits(0)).toBe("免费");
+    expect(describeCredits(0.11)).toBe("×0.11");
+    expect(describeCredits(1)).toBe("×1");
+    expect(describeCredits(1.33)).toBe("×1.33");
+    expect(describeCredits(null)).toBeNull();
+    expect(describeCredits(undefined)).toBeNull();
+    expect(describeCredits(Number.NaN)).toBeNull();
+  });
+
+  it("档位中文标签与 WorkBuddy 一致", () => {
+    expect(effortLabel("low")).toBe("低");
+    expect(effortLabel("medium")).toBe("中");
+    expect(effortLabel("high")).toBe("高");
+    expect(effortLabel("xhigh")).toBe("超高");
+    expect(effortLabel("max")).toBe("极致");
+    expect(effortLabel("weird")).toBe("weird");
+  });
+
+  it("元信息行展示倍率与上限", () => {
+    expect(officialModelMetaParts({ id: "x", credits: 0.11, maxInputTokens: 1000000, maxOutputTokens: 128000 })).toEqual([
+      "倍率 ×0.11",
+      "输入上限 1000000",
+      "输出上限 128000",
+    ]);
+    expect(officialModelMetaParts({ id: "x", credits: 0 })).toEqual(["倍率 免费"]);
+    expect(officialModelMetaParts({ id: "x" })).toEqual([]);
+  });
+
+  it("能力行：多档带默认、单档标固定、仅思考/图片/工具逐项展示", () => {
+    expect(
+      officialModelCapabilityParts({
+        id: "sg",
+        supportsReasoning: true,
+        onlyReasoning: true,
+        supportsImages: true,
+        supportsToolCall: true,
+        reasoning: { supportedEfforts: ["low", "high", "max"], defaultEffort: "high" },
+      }),
+    ).toEqual(["思考 低/高/极致（默认 高）", "仅思考模式", "图片输入", "工具调用"]);
+    expect(
+      officialModelCapabilityParts({
+        id: "fast-model",
+        supportsReasoning: true,
+        reasoning: { supportedEfforts: ["medium"], defaultEffort: "medium" },
+      }),
+    ).toEqual(["思考 固定 中"]);
+    expect(
+      officialModelCapabilityParts({ id: "p", supportsReasoning: true, supportsImages: true, supportsToolCall: true }),
+    ).toEqual(["支持思考（官方未声明档位）", "图片输入", "工具调用"]);
+    expect(officialModelCapabilityParts({ id: "bare" })).toEqual([]);
   });
 });
 
@@ -318,5 +438,127 @@ describe("官方模型列表折叠/搜索", () => {
     expect(selEmptySearch.isSearching).toBe(true);
 
     expect(JSON.stringify(models)).toBe(snapshot);
+  });
+});
+
+describe("models.json 管理：上下文长度、档位与条目摘要", () => {
+  it("自动扫描间隔固定为 3 秒", () => {
+    expect(MODELS_FILE_AUTO_SCAN_MS).toBe(3000);
+  });
+
+  it("元信息行追加官方可选上下文长度（多于一个才显示）", () => {
+    const meta: ModelRelayOfficialModel = {
+      id: "deepseek-v4.1-flash-sg",
+      credits: 0.11,
+      maxInputTokens: 1000000,
+      maxOutputTokens: 128000,
+      contextWindow: { defaultLength: 300000, supportedLengths: [300000, 1000000] },
+    };
+    expect(officialModelMetaParts(meta)).toEqual([
+      "倍率 ×0.11",
+      "输入上限 1000000",
+      "输出上限 128000",
+      "可选上下文 300,000 / 1,000,000",
+    ]);
+    // 只有一个长度或没有 contextWindow 时不显示。
+    expect(
+      officialModelMetaParts({ id: "x", contextWindow: { supportedLengths: [300000] } }),
+    ).toEqual([]);
+    expect(officialModelMetaParts({ id: "x", contextWindow: null })).toEqual([]);
+  });
+
+  it("contextLengthOptions：合并官方可选长度/默认长度/官方上限/当前值/预设并升序去重", () => {
+    const meta: ModelRelayOfficialModel = {
+      id: "m",
+      maxInputTokens: 1000000,
+      contextWindow: { defaultLength: 272000, supportedLengths: [272000, 600000, 1000000] },
+    };
+    expect(contextLengthOptions(meta, 150000)).toEqual([
+      128000, 150000, 200000, 272000, 300000, 600000, 1000000,
+    ]);
+    // 没有官方元数据与当前值时只剩预设；非法值被忽略。
+    expect(contextLengthOptions(null, null)).toEqual([128000, 200000, 300000, 600000, 1000000]);
+    expect(
+      contextLengthOptions({ id: "x", maxInputTokens: 0, contextWindow: { supportedLengths: [0, -1] } }, undefined),
+    ).toEqual([128000, 200000, 300000, 600000, 1000000]);
+  });
+
+  it("formatTokenLimit 千分位展示", () => {
+    expect(formatTokenLimit(1000000)).toBe("1,000,000");
+    expect(formatTokenLimit(128000)).toBe("128,000");
+    expect(formatTokenLimit(0)).toBe("0");
+  });
+
+  it("effortOptionLevels：官方档位 + 条目现有档位，按强度排序并去重", () => {
+    const meta: ModelRelayOfficialModel = {
+      id: "m",
+      reasoning: { supportedEfforts: ["max", "low", "high"] },
+    };
+    expect(effortOptionLevels(meta, ["medium", "low", "custom", " "])).toEqual([
+      "low",
+      "medium",
+      "high",
+      "max",
+      "custom",
+    ]);
+    expect(effortOptionLevels(null, [])).toEqual([]);
+    expect(effortOptionLevels(null, ["high", "low", "high"])).toEqual(["low", "high"]);
+  });
+
+  it("describeEntrySettings：上限、思考档位/能力、不支持工具调用", () => {
+    expect(
+      describeEntrySettings({
+        id: "sg",
+        url: "http://127.0.0.1:17891/v1/chat/completions",
+        managed: true,
+        loopback: true,
+        apiKeyFormat: "plaintext",
+        maxInputTokens: 1000000,
+        maxOutputTokens: 128000,
+        supportsReasoning: true,
+        onlyReasoning: true,
+        supportsImages: true,
+        supportsToolCall: true,
+        reasoning: { supportedEfforts: ["low", "high", "max"], defaultEffort: "high" },
+      }),
+    ).toEqual([
+      "上下文 1,000,000",
+      "输出 128,000",
+      "思考 低/高/极致（默认 高）",
+      "仅思考模式",
+      "图片输入",
+      "工具调用",
+    ]);
+    // 空条目：不展示任何项。
+    expect(
+      describeEntrySettings({
+        id: "bare",
+        url: "",
+        managed: false,
+        loopback: false,
+        apiKeyFormat: "missing",
+      }),
+    ).toEqual([]);
+    expect(
+      describeEntrySettings({
+        id: "no-tools",
+        url: "https://ext.example.com/v1",
+        managed: false,
+        loopback: false,
+        apiKeyFormat: "encrypted",
+        supportsToolCall: false,
+        supportsReasoning: true,
+      }),
+    ).toEqual(["支持思考（官方未声明档位）", "不支持工具调用"]);
+  });
+
+  it("parseTokenLimitInput：留空 → 0（不写字段），1..=100000000 整数通过，其余报错", () => {
+    expect(parseTokenLimitInput("")).toEqual({ ok: true, value: 0 });
+    expect(parseTokenLimitInput("   ")).toEqual({ ok: true, value: 0 });
+    expect(parseTokenLimitInput("300000")).toEqual({ ok: true, value: 300000 });
+    expect(parseTokenLimitInput(" 100000000 ")).toEqual({ ok: true, value: 100000000 });
+    for (const bad of ["0", "-1", "1.5", "100000001", "abc", "1e9x", "300,000"]) {
+      expect(parseTokenLimitInput(bad).ok).toBe(false);
+    }
   });
 });

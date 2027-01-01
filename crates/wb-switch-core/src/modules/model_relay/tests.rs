@@ -811,6 +811,94 @@ fn prepare_upstream_body_scope_keys_and_nonmutation() {
 }
 
 #[test]
+fn reasoning_effort_keeps_model_levels_and_drops_disabled_markers() {
+    for dropped in ["off", "OFF", "none", "None", " none "] {
+        let input = json!({
+            "model": "fast-model",
+            "reasoning_effort": dropped,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+        assert!(
+            out.get("reasoning_effort").is_none(),
+            "{dropped} 应被移除，实际 {out}"
+        );
+    }
+    for kept in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        let input = json!({
+            "model": "fast-model",
+            "reasoning_effort": kept,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+        assert_eq!(out["reasoning_effort"], json!(kept), "{kept} 应原样透传");
+    }
+    // 非字符串值不动（不让异常类型误删或崩）。
+    let input = json!({
+        "model": "fast-model",
+        "reasoning_effort": 3,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+    assert_eq!(out["reasoning_effort"], json!(3));
+}
+
+#[test]
+fn reasoning_object_and_max_completion_tokens_normalize_for_upstream() {
+    // OpenAI 新版 `reasoning: {effort}` 对象 → 折算为 reasoning_effort 并去掉该对象。
+    let input = json!({
+        "model": "fast-model",
+        "reasoning": {"effort": " High ", "summary": "auto"},
+        "max_completion_tokens": 2048,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+    assert_eq!(out["reasoning_effort"], json!("high"));
+    assert!(out.get("reasoning").is_none());
+    assert_eq!(out["max_tokens"], json!(2048));
+    assert!(out.get("max_completion_tokens").is_none());
+
+    // 顶层 reasoning_effort 优先于对象里的 effort。
+    let input = json!({
+        "model": "fast-model",
+        "reasoning_effort": "low",
+        "reasoning": {"effort": "max"},
+        "max_tokens": 512,
+        "max_completion_tokens": 2048,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+    assert_eq!(out["reasoning_effort"], json!("low"));
+    assert!(out.get("reasoning").is_none());
+    assert_eq!(out["max_tokens"], json!(512));
+    assert!(out.get("max_completion_tokens").is_none());
+
+    // 对象里关闭思考（off/none）同样不发 reasoning_effort。
+    for marker in ["off", "none", "NONE"] {
+        let input = json!({
+            "model": "fast-model",
+            "reasoning": {"effort": marker},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+        assert!(out.get("reasoning_effort").is_none(), "{marker} 应被丢弃");
+        assert!(out.get("reasoning").is_none());
+    }
+
+    // 非对象 reasoning（字符串/空值）与非法 max_completion_tokens 不误伤。
+    let input = json!({
+        "model": "fast-model",
+        "reasoning": "keep-me",
+        "max_completion_tokens": "2048",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let out = sanitize::prepare_upstream_body(&input, "fast-model", false);
+    assert_eq!(out["reasoning"], json!("keep-me"));
+    assert!(out.get("max_tokens").is_none());
+    assert!(out.get("max_completion_tokens").is_none());
+}
+
+#[test]
 fn tool_choice_and_schema_normalization_rules() {
     let tools = json!([{"type": "function", "function": {"name": "get_weather"}}]);
     let mut b1 = json!({"tool_choice": "none", "tools": tools, "functions": [{"name": "get_weather"}]});
@@ -1074,6 +1162,81 @@ fn anthropic_convert_order_tool_choice_and_estimate() {
         convert::estimate_input_tokens(&sample),
         ((expected_chars as u64 + 3) / 4).max(1)
     );
+}
+
+#[test]
+fn anthropic_thinking_maps_to_reasoning_effort() {
+    let cfg = RelayConfig::default();
+    let base = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let with_extra = |extra: Value| {
+        let mut body = base.clone();
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        body
+    };
+
+    // budget_tokens 五档阈值映射（边界含等号）。
+    for (budget, expected) in [
+        (1024u64, "low"),
+        (1025, "medium"),
+        (4096, "medium"),
+        (4097, "high"),
+        (12_288, "high"),
+        (12_289, "xhigh"),
+        (24_576, "xhigh"),
+        (24_577, "max"),
+    ] {
+        let body = with_extra(json!({"thinking": {"type": "enabled", "budget_tokens": budget}}));
+        let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+        assert_eq!(out["reasoning_effort"], json!(expected), "budget={budget}");
+        let prepared = sanitize::prepare_upstream_body(&out, "fast-model", false);
+        assert_eq!(prepared["reasoning_effort"], json!(expected));
+        assert!(prepared.get("thinking").is_none());
+    }
+
+    // output_config.effort 优先于 budget；minimal 归 low。
+    let body = with_extra(json!({
+        "thinking": {"type": "enabled", "budget_tokens": 30_000},
+        "output_config": {"effort": " Medium "}
+    }));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert_eq!(out["reasoning_effort"], json!("medium"));
+    let body = with_extra(json!({"output_config": {"effort": "minimal"}}));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert_eq!(out["reasoning_effort"], json!("low"));
+
+    // thinking.effort 显式档位。
+    let body = with_extra(json!({"thinking": {"type": "adaptive", "effort": "xhigh"}}));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert_eq!(out["reasoning_effort"], json!("xhigh"));
+
+    // adaptive/enabled 没带任何档位 → medium；disabled 或未声明 → 不发。
+    let body = with_extra(json!({"thinking": {"type": "adaptive"}}));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert_eq!(out["reasoning_effort"], json!("medium"));
+    let body = with_extra(json!({"thinking": {"type": "disabled", "budget_tokens": 8192}}));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert!(out.get("reasoning_effort").is_none());
+    let out = convert::anthropic_request_to_openai(&base, &cfg).unwrap();
+    assert!(out.get("reasoning_effort").is_none());
+
+    // 非法/未知档位不写入；budget 非法（0/负数/字符串）不崩。
+    let body = with_extra(json!({"output_config": {"effort": "turbo"}}));
+    let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+    assert!(out.get("reasoning_effort").is_none());
+    // budget 非法（0/负数/字符串）时不崩：enabled 但无有效档位 → 回落 medium。
+    for bad in [json!({"thinking": {"type": "enabled", "budget_tokens": 0}}), json!({"thinking": {"type": "enabled", "budget_tokens": -5}}), json!({"thinking": {"type": "enabled", "budget_tokens": "9000"}})] {
+        let body = with_extra(bad);
+        let out = convert::anthropic_request_to_openai(&body, &cfg).unwrap();
+        assert_eq!(out["reasoning_effort"], json!("medium"));
+    }
 }
 
 #[test]
@@ -2337,6 +2500,12 @@ fn official_model(id: &str) -> OfficialModel {
         credits: None,
         max_input_tokens: Some(128_000),
         max_output_tokens: Some(8_192),
+        supports_reasoning: None,
+        only_reasoning: None,
+        supports_images: None,
+        supports_tool_call: None,
+        reasoning: None,
+        context_window: None,
     }
 }
 

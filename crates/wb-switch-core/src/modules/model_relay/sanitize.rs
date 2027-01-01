@@ -374,13 +374,42 @@ pub fn prepare_upstream_body(input: &Value, model: &str, scrub_enabled: bool) ->
             o.insert("include_usage".to_string(), json!(true));
         }
         map.insert("stream_options".to_string(), opts);
-        let drop_effort = map
+        // 兼容 OpenAI 新版 `reasoning: {effort}` 配置对象（顶层对象不是消息字段）：
+        // 取出 effort 折算成上游认识的 `reasoning_effort`，不把该对象原样透传。
+        let effort_from_object = match map.remove("reasoning") {
+            Some(Value::Object(mut obj)) => obj
+                .remove("effort")
+                .and_then(|v| v.as_str().map(str::to_string)),
+            Some(other) if !other.is_null() => {
+                map.insert("reasoning".to_string(), other);
+                None
+            }
+            Some(_) | None => None,
+        };
+        if !map.contains_key("reasoning_effort") {
+            if let Some(raw) = effort_from_object {
+                map.insert("reasoning_effort".to_string(), json!(raw));
+            }
+        }
+        // 归一化 reasoning_effort：去空白转小写；关闭思考（off/none）上游只认档位枚举，直接不发。
+        let normalized_effort = map
             .get("reasoning_effort")
             .and_then(Value::as_str)
-            .map(|s| s.eq_ignore_ascii_case("off"))
-            .unwrap_or(false);
-        if drop_effort {
-            map.remove("reasoning_effort");
+            .map(|s| s.trim().to_ascii_lowercase());
+        match normalized_effort.as_deref() {
+            Some("off") | Some("none") => {
+                map.remove("reasoning_effort");
+            }
+            Some(effort) if !effort.is_empty() => {
+                map.insert("reasoning_effort".to_string(), json!(effort));
+            }
+            _ => {}
+        }
+        // OpenAI 新参数名 `max_completion_tokens` → 上游只认 `max_tokens`（已有 max_tokens 时保留原值）。
+        if let Some(v) = map.remove("max_completion_tokens") {
+            if v.is_number() && !map.contains_key("max_tokens") {
+                map.insert("max_tokens".to_string(), v);
+            }
         }
         map.remove("cache_control");
     }

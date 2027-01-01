@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -33,6 +34,8 @@ import type {
   ModelRelayOfficialModel,
   ModelRelayOfficialModels,
   ModelRelayStatus,
+  RelayModelEntrySettingsPatch,
+  RelayModelsFileAddResult,
   RelayModelsFileEntry,
   RelayModelsFileOverview,
   RelayModelsFileShape,
@@ -56,6 +59,62 @@ interface LastWrite {
   url: string;
   maxInputTokens: number;
   maxOutputTokens: number;
+  supportsReasoning: boolean;
+  onlyReasoning: boolean;
+  supportsImages: boolean;
+  supportsToolCall: boolean;
+  reasoningEfforts: string[];
+  defaultEffort: string | null;
+}
+
+/** 管理模块条目编辑器的本地表单状态（不随后台自动扫描重置）。 */
+interface EntryEditorState {
+  key: string;
+  id: string;
+  expectedUrl: string;
+  name: string;
+  /** 上下文长度下拉选中值：具体数字字符串（"300000"）或 "custom"。 */
+  contextChoice: string;
+  customMaxInput: string;
+  maxOutputTokens: string;
+  supportsToolCall: boolean;
+  supportsImages: boolean;
+  supportsReasoning: boolean;
+  onlyReasoning: boolean;
+  supportedEfforts: string[];
+  defaultEffort: string;
+  canDisableThinking: boolean;
+  saving: boolean;
+  error: string | null;
+}
+
+/** 管理模块「手动添加模型」表单状态。 */
+interface AddFormState {
+  modelId: string;
+  name: string;
+  /** "auto" | 具体数字字符串 | "custom"。 */
+  maxInputTokens: string;
+  customMaxInput: string;
+  includeApiKey: boolean;
+  saving: boolean;
+  error: string | null;
+}
+
+const EMPTY_ADD_FORM: AddFormState = {
+  modelId: "",
+  name: "",
+  maxInputTokens: "auto",
+  customMaxInput: "",
+  includeApiKey: true,
+  saving: false,
+  error: null,
+};
+
+/** models.json 管理模块自动扫描间隔（毫秒）。 */
+export const MODELS_FILE_AUTO_SCAN_MS = 3000;
+
+function entryFileKey(entry: RelayModelsFileEntry): string {
+  return `${entry.id}\u0000${entry.url}`;
 }
 
 function draftFromStatus(s: ModelRelayStatus): FormDraft {
@@ -232,30 +291,174 @@ export function selectOfficialModels({
   };
 }
 
-/** 生成可粘贴进 models.json 的配置片段（§5.5 契约，与后端 build_relay_entry 同口径）。 */
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: "低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "极致",
+};
+
+/** 思考强度档位中文标签（与 WorkBuddy 客户端一致）。 */
+export function effortLabel(level: string): string {
+  return EFFORT_LABELS[level.trim().toLowerCase()] ?? level;
+}
+
+/** 倍率文案：0 → 免费，其余 ×{最多两位小数去掉尾随 0}；缺省返回 null。 */
+export function describeCredits(credits: number | null | undefined): string | null {
+  if (credits == null || !Number.isFinite(credits)) return null;
+  if (credits === 0) return "免费";
+  return `×${Number(credits.toFixed(2))}`;
+}
+
+/** 模型元信息行：倍率、token 上限与可选上下文长度。 */
+export function officialModelMetaParts(m: ModelRelayOfficialModel): string[] {
+  const parts: string[] = [];
+  const credit = describeCredits(m.credits);
+  if (credit) parts.push(credit === "免费" ? "倍率 免费" : `倍率 ${credit}`);
+  if (m.maxInputTokens != null) parts.push(`输入上限 ${m.maxInputTokens}`);
+  if (m.maxOutputTokens != null) parts.push(`输出上限 ${m.maxOutputTokens}`);
+  const lengths = m.contextWindow?.supportedLengths ?? [];
+  if (lengths.length > 1) parts.push(`可选上下文 ${lengths.map(formatTokenLimit).join(" / ")}`);
+  return parts;
+}
+
+/** 能力行：思考档位（含默认档）、仅思考、图片输入、工具调用；官方没声明的不写。 */
+export function officialModelCapabilityParts(m: ModelRelayOfficialModel): string[] {
+  const parts: string[] = [];
+  const efforts = (m.reasoning?.supportedEfforts ?? [])
+    .map((e) => (typeof e === "string" ? e.trim() : ""))
+    .filter((e) => e.length > 0);
+  const defaultEffort = m.reasoning?.defaultEffort?.trim() || (efforts.length === 1 ? efforts[0] : "");
+  if (efforts.length === 1 && defaultEffort && defaultEffort.toLowerCase() === efforts[0].toLowerCase()) {
+    parts.push(`思考 固定 ${effortLabel(efforts[0])}`);
+  } else if (efforts.length > 0) {
+    let text = `思考 ${efforts.map(effortLabel).join("/")}`;
+    if (defaultEffort) text += `（默认 ${effortLabel(defaultEffort)}）`;
+    parts.push(text);
+  } else if (m.supportsReasoning === true) {
+    parts.push("支持思考（官方未声明档位）");
+  }
+  if (m.onlyReasoning === true) parts.push("仅思考模式");
+  if (m.supportsImages === true) parts.push("图片输入");
+  if (m.supportsToolCall === true) parts.push("工具调用");
+  return parts;
+}
+
+/** 常见上下文长度预设（token）。 */
+export const CONTEXT_LENGTH_PRESETS = [128_000, 200_000, 300_000, 600_000, 1_000_000];
+
+/** 整数千分位展示（1,000,000）。 */
+export function formatTokenLimit(n: number): string {
+  return Number.isFinite(n) ? n.toLocaleString("en-US") : String(n);
+}
+
+/**
+ * 可选上下文长度：官方 `contextWindow.supportedLengths` + 默认长度 + 官方上限 + 当前值 + 预设，升序去重。
+ * 仅返回正整数。
+ */
+export function contextLengthOptions(
+  meta: ModelRelayOfficialModel | null | undefined,
+  current?: number | null,
+): number[] {
+  const values = new Set<number>();
+  const add = (n: number | null | undefined) => {
+    if (typeof n === "number" && Number.isFinite(n) && n > 0 && Number.isInteger(n)) values.add(n);
+  };
+  for (const n of meta?.contextWindow?.supportedLengths ?? []) add(n);
+  add(meta?.contextWindow?.defaultLength ?? undefined);
+  add(meta?.maxInputTokens);
+  add(current ?? undefined);
+  for (const n of CONTEXT_LENGTH_PRESETS) add(n);
+  return [...values].sort((a, b) => a - b);
+}
+
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** 思考档位候选项：官方声明的档位 + 条目现有档位，按强度顺序排列。 */
+export function effortOptionLevels(
+  meta: ModelRelayOfficialModel | null | undefined,
+  current: readonly string[] = [],
+): string[] {
+  const present = new Set<string>();
+  for (const raw of [...(meta?.reasoning?.supportedEfforts ?? []), ...current]) {
+    const level = typeof raw === "string" ? raw.trim() : "";
+    if (level) present.add(level);
+  }
+  const ordered = EFFORT_ORDER.filter((level) => present.has(level));
+  const extras = [...present].filter((level) => !EFFORT_ORDER.includes(level)).sort();
+  return [...ordered, ...extras];
+}
+
+/** 条目设置摘要（上下文/输出上限、能力、思考档位）；未声明的字段不展示。 */
+export function describeEntrySettings(entry: RelayModelsFileEntry): string[] {
+  const parts: string[] = [];
+  if (entry.maxInputTokens != null) parts.push(`上下文 ${formatTokenLimit(entry.maxInputTokens)}`);
+  if (entry.maxOutputTokens != null) parts.push(`输出 ${formatTokenLimit(entry.maxOutputTokens)}`);
+  const capParts = officialModelCapabilityParts({
+    id: entry.id,
+    supportsReasoning: entry.supportsReasoning ?? null,
+    onlyReasoning: entry.onlyReasoning ?? null,
+    supportsImages: entry.supportsImages ?? null,
+    supportsToolCall: entry.supportsToolCall ?? null,
+    reasoning: entry.reasoning ?? null,
+  });
+  parts.push(...capParts);
+  if (entry.supportsToolCall === false) parts.push("不支持工具调用");
+  return parts;
+}
+
+/** 解析上限输入：留空 → 0（表示不写该字段），否则须为 1..=100000000 的整数。 */
+export function parseTokenLimitInput(
+  raw: string,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const text = raw.trim();
+  if (text === "") return { ok: true, value: 0 };
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > 100_000_000) {
+    return { ok: false, error: "需为 1 ~ 100,000,000 的整数（留空表示不写该字段）" };
+  }
+  return { ok: true, value: n };
+}
+
+/** 生成可粘贴进 models.json 的配置片段（与后端 build_relay_entry 同口径：含能力与思考档位）。 */
 export function buildRelaySnippet(
   modelId: string,
   basePort: number,
   token: string,
-  limits?: { maxInputTokens?: number; maxOutputTokens?: number },
+  meta?: ModelRelayOfficialModel | null,
 ): string {
-  return JSON.stringify(
-    {
-      id: modelId,
-      name: modelId,
-      vendor: "Custom",
-      url: `http://127.0.0.1:${basePort}/v1/chat/completions`,
-      supportsToolCall: true,
-      supportsImages: false,
-      supportsReasoning: false,
-      useCustomProtocol: true,
-      maxInputTokens: limits?.maxInputTokens ?? 128000,
-      maxOutputTokens: limits?.maxOutputTokens ?? 8192,
-      apiKey: token,
-    },
-    null,
-    2,
-  );
+  const supportsReasoning = Boolean(meta?.reasoning) || meta?.supportsReasoning === true;
+  const entry: Record<string, unknown> = {
+    id: modelId,
+    name: meta?.name?.trim() || modelId,
+    vendor: "Custom",
+    url: `http://127.0.0.1:${basePort}/v1/chat/completions`,
+    supportsToolCall: meta?.supportsToolCall ?? true,
+    supportsImages: meta?.supportsImages ?? false,
+    supportsReasoning,
+    useCustomProtocol: true,
+    maxInputTokens: meta?.maxInputTokens ?? 128000,
+    maxOutputTokens: meta?.maxOutputTokens ?? 8192,
+  };
+  if (supportsReasoning && meta?.onlyReasoning === true) {
+    entry.onlyReasoning = true;
+  }
+  if (supportsReasoning && meta?.reasoning) {
+    const reasoning: Record<string, unknown> = {};
+    const efforts = (meta.reasoning.supportedEfforts ?? [])
+      .map((e) => (typeof e === "string" ? e.trim() : ""))
+      .filter((e) => e.length > 0);
+    const declaredDefault = meta.reasoning.defaultEffort?.trim() ?? "";
+    const defaultEffort = declaredDefault || (efforts.length === 1 ? efforts[0] : "");
+    if (defaultEffort) reasoning.defaultEffort = defaultEffort;
+    if (efforts.length > 0) reasoning.supportedEfforts = efforts;
+    if (meta.reasoning.canDisableThinking === false) reasoning.canDisableThinking = false;
+    if (Object.keys(reasoning).length > 0) entry.reasoning = reasoning;
+  }
+  entry.apiKey = token;
+  return JSON.stringify(entry, null, 2);
 }
 
 export default function LocalRelayPage() {
@@ -280,6 +483,11 @@ export default function LocalRelayPage() {
   const [addIncludeApiKey, setAddIncludeApiKey] = useState(true);
   const [lastWrite, setLastWrite] = useState<LastWrite | null>(null);
   const [snippetModelId, setSnippetModelId] = useState("");
+  const [lastScanAt, setLastScanAt] = useState<number | null>(null);
+  const [editing, setEditing] = useState<EntryEditorState | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addForm, setAddForm] = useState<AddFormState>(EMPTY_ADD_FORM);
+  const modelsFileBusyRef = useRef(false);
   const officialReqId = useRef(0);
 
   useEffect(() => {
@@ -322,6 +530,7 @@ export default function LocalRelayPage() {
           if (cancelled) return;
           setModelsFile(data);
           setModelsFileError(null);
+          setLastScanAt(Date.now());
         })
         .catch((e: unknown) => {
           if (cancelled) return;
@@ -333,6 +542,45 @@ export default function LocalRelayPage() {
       cancelled = true;
     };
   }, []);
+
+  // models.json 自动扫描：每 3 秒读一次（页面不可见或写操作进行中时跳过），窗口获得焦点时立即补扫一次。
+  useEffect(() => {
+    if (api.isDemoMode() || !api.isDesktop()) return;
+    let cancelled = false;
+    const scan = async () => {
+      if (cancelled || modelsFileBusyRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      try {
+        const data = await api.getRelayModelsFileOverview();
+        if (cancelled || modelsFileBusyRef.current) return;
+        setModelsFile(data);
+        setModelsFileError(null);
+        setLastScanAt(Date.now());
+      } catch (e) {
+        if (!cancelled) setModelsFileError(errMsg(e));
+      }
+    };
+    const timer = window.setInterval(() => void scan(), MODELS_FILE_AUTO_SCAN_MS);
+    const onFocus = () => void scan();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    modelsFileBusyRef.current = modelsFileBusy;
+  }, [modelsFileBusy]);
+
+  // 自动扫描发现正在编辑的条目被外部删除时，收起编辑器避免对着不存在的条目保存。
+  useEffect(() => {
+    if (!editing || !modelsFile) return;
+    if (!(modelsFile.allEntries ?? []).some((e) => entryFileKey(e) === editing.key)) {
+      setEditing(null);
+    }
+  }, [modelsFile, editing]);
 
   async function runAction(fn: () => Promise<ModelRelayStatus>, okMsg?: string): Promise<boolean> {
     setBusy(true);
@@ -454,9 +702,34 @@ export default function LocalRelayPage() {
       setModelsFile(data);
       setModelsFileError(null);
       setWriteError(null);
+      setLastScanAt(Date.now());
     } catch (e) {
       setModelsFileError(errMsg(e));
     }
+  }
+
+  function applyAddResult(res: RelayModelsFileAddResult) {
+    setModelsFile(res.overview);
+    setModelsFileError(null);
+    setLastScanAt(Date.now());
+    const actionLabel = res.written.action === "inserted" ? "写入" : "更新";
+    setLastWrite({
+      backupPath: res.backupPath,
+      message: `已${actionLabel}模型 ${res.written.id}`,
+      id: res.written.id,
+      url: res.written.url,
+      maxInputTokens: res.written.maxInputTokens,
+      maxOutputTokens: res.written.maxOutputTokens,
+      supportsReasoning: res.written.supportsReasoning,
+      onlyReasoning: res.written.onlyReasoning,
+      supportsImages: res.written.supportsImages,
+      supportsToolCall: res.written.supportsToolCall,
+      reasoningEfforts: res.written.reasoningEfforts,
+      defaultEffort: res.written.defaultEffort,
+    });
+    toast.success(
+      `已${actionLabel}模型 ${res.written.id}（备份：${res.backupPath ? fileName(res.backupPath) : "首次创建无需备份"}）`,
+    );
   }
 
   async function onAddModel(model: ModelRelayOfficialModel) {
@@ -470,20 +743,7 @@ export default function LocalRelayPage() {
         name: model.name ?? modelId,
         includeApiKey: addIncludeApiKey,
       });
-      setModelsFile(res.overview);
-      setModelsFileError(null);
-      const actionLabel = res.written.action === "inserted" ? "写入" : "更新";
-      setLastWrite({
-        backupPath: res.backupPath,
-        message: `已${actionLabel}模型 ${res.written.id}`,
-        id: res.written.id,
-        url: res.written.url,
-        maxInputTokens: res.written.maxInputTokens,
-        maxOutputTokens: res.written.maxOutputTokens,
-      });
-      toast.success(
-        `已${actionLabel}模型 ${res.written.id}（备份：${res.backupPath ? fileName(res.backupPath) : "首次创建无需备份"}）`,
-      );
+      applyAddResult(res);
     } catch (e) {
       const msg = errMsg(e);
       toast.error(`导入失败：${msg}`);
@@ -506,6 +766,7 @@ export default function LocalRelayPage() {
       setModelsFile(res.overview);
       setModelsFileError(null);
       setLastWrite(null);
+      setLastScanAt(Date.now());
       toast.success(`已移除 ${entry.id}（备份：${res.backupPath ? fileName(res.backupPath) : "无"}）`);
     } catch (e) {
       const msg = errMsg(e);
@@ -518,6 +779,194 @@ export default function LocalRelayPage() {
       } catch {
         // 保留原列表与错误提示，等待用户手动重试。
       }
+    } finally {
+      setModelsFileBusy(false);
+    }
+  }
+
+  function openEditor(entry: RelayModelsFileEntry) {
+    const current = entry.maxInputTokens ?? null;
+    const efforts = (entry.reasoning?.supportedEfforts ?? []).filter((e) => typeof e === "string" && e.trim() !== "");
+    setEditing({
+      key: entryFileKey(entry),
+      id: entry.id,
+      expectedUrl: entry.url,
+      name: entry.name ?? "",
+      contextChoice: current != null ? String(current) : "custom",
+      customMaxInput: "",
+      maxOutputTokens: entry.maxOutputTokens != null ? String(entry.maxOutputTokens) : "",
+      supportsToolCall: entry.supportsToolCall ?? true,
+      supportsImages: entry.supportsImages ?? false,
+      supportsReasoning: entry.supportsReasoning ?? Boolean(entry.reasoning),
+      onlyReasoning: entry.onlyReasoning ?? false,
+      supportedEfforts: [...efforts],
+      defaultEffort: entry.reasoning?.defaultEffort ?? (efforts.length === 1 ? efforts[0] : ""),
+      canDisableThinking: entry.reasoning?.canDisableThinking !== false,
+      saving: false,
+      error: null,
+    });
+  }
+
+  function applyOfficialToEditor() {
+    setEditing((cur) => {
+      if (!cur) return cur;
+      const meta = officialModels.find((m) => m.id === cur.id);
+      if (!meta) return cur;
+      const efforts = (meta.reasoning?.supportedEfforts ?? [])
+        .map((e) => (typeof e === "string" ? e.trim() : ""))
+        .filter((e) => e !== "");
+      const supportsReasoning = Boolean(meta.reasoning) || meta.supportsReasoning === true;
+      const defaultEffort =
+        meta.reasoning?.defaultEffort?.trim() || (efforts.length > 0 ? efforts[0] : "");
+      const ctx = meta.maxInputTokens ?? null;
+      return {
+        ...cur,
+        name: meta.name?.trim() || cur.id,
+        contextChoice: ctx != null ? String(ctx) : "custom",
+        customMaxInput: ctx != null ? "" : cur.customMaxInput,
+        maxOutputTokens:
+          meta.maxOutputTokens != null ? String(meta.maxOutputTokens) : cur.maxOutputTokens,
+        supportsToolCall: meta.supportsToolCall ?? true,
+        supportsImages: meta.supportsImages ?? false,
+        supportsReasoning,
+        onlyReasoning: supportsReasoning && meta.onlyReasoning === true,
+        supportedEfforts: efforts,
+        defaultEffort,
+        canDisableThinking: meta.reasoning?.canDisableThinking !== false,
+        error: null,
+      };
+    });
+  }
+
+  async function saveEditor() {
+    if (!editing || editing.saving || modelsFileBusy) return;
+    const rawContext = editing.contextChoice === "custom" ? editing.customMaxInput : editing.contextChoice;
+    const inLimit = parseTokenLimitInput(rawContext);
+    if (!inLimit.ok) {
+      setEditing({ ...editing, error: `上下文长度${inLimit.error}` });
+      return;
+    }
+    const outLimit = parseTokenLimitInput(editing.maxOutputTokens);
+    if (!outLimit.ok) {
+      setEditing({ ...editing, error: `输出上限${outLimit.error}` });
+      return;
+    }
+    const efforts = editing.supportedEfforts;
+    const def = editing.defaultEffort.trim();
+    if (editing.supportsReasoning && efforts.length > 0 && !efforts.includes(def)) {
+      setEditing({ ...editing, error: "请选择默认思考档位（必须属于已勾选的思考档位）" });
+      return;
+    }
+    const patch: RelayModelEntrySettingsPatch = {
+      id: editing.id,
+      expectedUrl: editing.expectedUrl,
+      name: editing.name,
+      maxInputTokens: inLimit.value,
+      maxOutputTokens: outLimit.value,
+      supportsToolCall: editing.supportsToolCall,
+      supportsImages: editing.supportsImages,
+      supportsReasoning: editing.supportsReasoning,
+      onlyReasoning: editing.supportsReasoning && editing.onlyReasoning,
+    };
+    if (editing.supportsReasoning) {
+      patch.reasoning = {
+        supportedEfforts: efforts,
+        defaultEffort: def || null,
+        canDisableThinking: editing.canDisableThinking ? null : false,
+      };
+    }
+    setEditing({ ...editing, saving: true, error: null });
+    setModelsFileBusy(true);
+    setWriteError(null);
+    try {
+      const res = await api.updateRelayModelEntry(patch);
+      setModelsFile(res.overview);
+      setModelsFileError(null);
+      setLastScanAt(Date.now());
+      setLastWrite(null);
+      setEditing(null);
+      toast.success(
+        `已保存 ${editing.id} 的模型设置（备份：${res.backupPath ? fileName(res.backupPath) : "无"}）`,
+      );
+    } catch (e) {
+      const msg = errMsg(e);
+      setEditing((cur) => (cur ? { ...cur, saving: false, error: msg } : cur));
+      setWriteError(msg);
+      toast.error(`保存失败：${msg}`);
+    } finally {
+      setModelsFileBusy(false);
+    }
+  }
+
+  async function onDeleteEntry(entry: RelayModelsFileEntry) {
+    if (modelsFileBusy || api.isDemoMode()) return;
+    const external = !entry.loopback;
+    const promptText = external
+      ? `「${entry.id}」指向外部网关（${entry.url || "未设置 url"}）。删除后 WorkBuddy 自定义模型列表里将不再有它（会先自动备份 models.json）。确定删除？`
+      : `确定从 models.json 删除模型「${entry.id}」？会先自动备份 models.json。`;
+    if (!window.confirm(promptText)) return;
+    setModelsFileBusy(true);
+    setWriteError(null);
+    try {
+      const res = await api.deleteRelayModelEntry(entry.id, entry.url, external);
+      setModelsFile(res.overview);
+      setModelsFileError(null);
+      setLastScanAt(Date.now());
+      setLastWrite(null);
+      setEditing((cur) => (cur && cur.key === entryFileKey(entry) ? null : cur));
+      toast.success(`已删除 ${entry.id}（备份：${res.backupPath ? fileName(res.backupPath) : "无"}）`);
+    } catch (e) {
+      const msg = errMsg(e);
+      toast.error(`删除失败：${msg}`);
+      setWriteError(msg);
+      try {
+        const overview = await api.getRelayModelsFileOverview();
+        setModelsFile(overview);
+        setModelsFileError(null);
+      } catch {
+        // 保留原列表与错误提示，等待用户手动重试。
+      }
+    } finally {
+      setModelsFileBusy(false);
+    }
+  }
+
+  async function onSubmitAdd() {
+    if (addForm.saving || modelsFileBusy || api.isDemoMode()) return;
+    const modelId = addForm.modelId.trim();
+    if (!modelId) {
+      setAddForm({ ...addForm, error: "请填写模型 ID" });
+      return;
+    }
+    const rawContext =
+      addForm.maxInputTokens === "custom"
+        ? addForm.customMaxInput
+        : addForm.maxInputTokens === "auto"
+          ? ""
+          : addForm.maxInputTokens;
+    const ctx = parseTokenLimitInput(rawContext);
+    if (!ctx.ok) {
+      setAddForm({ ...addForm, error: `上下文长度${ctx.error}` });
+      return;
+    }
+    setAddForm({ ...addForm, saving: true, error: null });
+    setModelsFileBusy(true);
+    setWriteError(null);
+    try {
+      const res = await api.addRelayModelToWorkBuddy({
+        modelId,
+        name: addForm.name.trim() || undefined,
+        includeApiKey: addForm.includeApiKey,
+        ...(ctx.value > 0 ? { maxInputTokens: ctx.value } : {}),
+      });
+      applyAddResult(res);
+      setAddForm({ ...EMPTY_ADD_FORM, includeApiKey: addIncludeApiKey });
+      setAddOpen(false);
+    } catch (e) {
+      const msg = errMsg(e);
+      setAddForm((cur) => ({ ...cur, saving: false, error: msg }));
+      setWriteError(msg);
+      toast.error(`写入失败：${msg}`);
     } finally {
       setModelsFileBusy(false);
     }
@@ -583,8 +1032,16 @@ export default function LocalRelayPage() {
 
   const shape = modelsFile?.shape;
   const shapeBlocksWrite = shape === "invalid" || shape === "unknown";
-  const managedEntries = (modelsFile?.entries ?? []).filter((e) => e.managed);
-  const otherLoopbackEntries = (modelsFile?.entries ?? []).filter((e) => e.loopback && !e.managed);
+  const allFileEntries = modelsFile?.allEntries ?? [];
+  const managedEntryCount = allFileEntries.filter((e) => e.managed).length;
+  const addMeta = officialModels.find((m) => m.id === addForm.modelId.trim());
+  const addContextOptions = contextLengthOptions(addMeta, null);
+  const addContextValue =
+    addForm.maxInputTokens === "auto" || addForm.maxInputTokens === "custom"
+      ? addForm.maxInputTokens
+      : addContextOptions.includes(Number(addForm.maxInputTokens))
+        ? addForm.maxInputTokens
+        : "auto";
   const modelOptions = Array.from(
     new Set([...officialModels.map((m) => m.id), status.defaultModel].filter((id) => id.trim() !== "")),
   );
@@ -595,14 +1052,26 @@ export default function LocalRelayPage() {
         ? status.defaultModel
         : (modelOptions[0] ?? "");
   const entryDisabled = modelsFileBusy || demo || shapeBlocksWrite;
+  const lastWriteCaps = lastWrite
+    ? officialModelCapabilityParts({
+        id: lastWrite.id,
+        supportsReasoning: lastWrite.supportsReasoning,
+        onlyReasoning: lastWrite.onlyReasoning,
+        supportsImages: lastWrite.supportsImages,
+        supportsToolCall: lastWrite.supportsToolCall,
+        reasoning: lastWrite.supportsReasoning
+          ? {
+              supportedEfforts: lastWrite.reasoningEfforts,
+              defaultEffort: lastWrite.defaultEffort,
+            }
+          : null,
+      })
+    : [];
 
   function copySnippet(modelId: string, okText: string) {
     const meta = officialModels.find((m) => m.id === modelId);
     return copyText(
-      buildRelaySnippet(modelId, relayPort, relayToken, {
-        maxInputTokens: meta?.maxInputTokens,
-        maxOutputTokens: meta?.maxOutputTokens,
-      }),
+      buildRelaySnippet(modelId, relayPort, relayToken, meta ?? null),
       okText,
     );
   }
@@ -618,10 +1087,8 @@ export default function LocalRelayPage() {
   }
 
   function renderOfficialModel(m: ModelRelayOfficialModel) {
-    const metaParts: string[] = [];
-    if (m.credits != null) metaParts.push(`credits ×${m.credits}`);
-    if (m.maxInputTokens != null) metaParts.push(`输入上限 ${m.maxInputTokens}`);
-    if (m.maxOutputTokens != null) metaParts.push(`输出上限 ${m.maxOutputTokens}`);
+    const metaParts = officialModelMetaParts(m);
+    const capParts = officialModelCapabilityParts(m);
     const writtenEntry = findWrittenOfficialEntry(modelsFile?.entries, m.id);
     return (
       <li
@@ -643,6 +1110,9 @@ export default function LocalRelayPage() {
           {metaParts.length > 0 && (
             <p className="text-xs text-muted-foreground">{metaParts.join(" · ")}</p>
           )}
+          {capParts.length > 0 && (
+            <p className="text-xs text-muted-foreground">{capParts.join(" · ")}</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <Button
@@ -662,16 +1132,28 @@ export default function LocalRelayPage() {
             <Copy />复制配置片段
           </Button>
           {writtenEntry ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="text-destructive hover:text-destructive"
-              disabled={modelsFileBusy || demo}
-              onClick={() => void onRemoveModel(writtenEntry)}
-            >
-              <Trash2 />移除
-            </Button>
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={modelsFileBusy || demo || shapeBlocksWrite}
+                title="用当前官方能力与思考档位覆盖重写该条目（旧版写入的条目可一键补全）"
+                onClick={() => void onAddModel(m)}
+              >
+                <RefreshCw />更新配置
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="text-destructive hover:text-destructive"
+                disabled={modelsFileBusy || demo}
+                onClick={() => void onRemoveModel(writtenEntry)}
+              >
+                <Trash2 />移除
+              </Button>
+            </>
           ) : (
             <Button
               type="button"
@@ -687,55 +1169,417 @@ export default function LocalRelayPage() {
     );
   }
 
-  function renderEntry(entry: RelayModelsFileEntry) {
+  function renderEntryEditor(ed: EntryEditorState) {
+    const meta = officialModels.find((m) => m.id === ed.id);
+    const currentCtx =
+      ed.contextChoice === "custom" ? Number(ed.customMaxInput) || null : Number(ed.contextChoice);
+    const ctxOptions = contextLengthOptions(meta, currentCtx);
+    const ctxSelectValue =
+      ed.contextChoice === "custom"
+        ? "custom"
+        : ctxOptions.includes(Number(ed.contextChoice))
+          ? ed.contextChoice
+          : "custom";
+    const effortChoices = effortOptionLevels(meta, ed.supportedEfforts);
+    const fieldBase = ed.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const toggleEffort = (level: string, checked: boolean) => {
+      setEditing((cur) => {
+        if (!cur) return cur;
+        const next = checked
+          ? [...cur.supportedEfforts, level]
+          : cur.supportedEfforts.filter((x) => x !== level);
+        let nextDefault = cur.defaultEffort;
+        if (next.length === 1) nextDefault = next[0];
+        else if (!next.includes(nextDefault)) nextDefault = next[0] ?? "";
+        return { ...cur, supportedEfforts: next, defaultEffort: nextDefault, error: null };
+      });
+    };
     return (
-      <li
-        key={`${entry.managed ? "managed" : "loopback"}-${entry.id}`}
-        className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2"
-      >
-        <code className="font-mono text-sm">{entry.id}</code>
-        {entry.name && entry.name !== entry.id && (
-          <span className="text-xs text-muted-foreground">{entry.name}</span>
+      <div className="mt-3 space-y-3 rounded-md border bg-muted/30 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm font-medium">编辑 {ed.id}</p>
+          {meta && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={ed.saving || modelsFileBusy}
+              onClick={applyOfficialToEditor}
+            >
+              <RefreshCw />套用官方能力
+            </Button>
+          )}
+        </div>
+        {ed.error && (
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <AlertTitle>保存失败</AlertTitle>
+            <AlertDescription>{ed.error}</AlertDescription>
+          </Alert>
         )}
-        {entry.apiKeyFormat === "encrypted" ? (
-          <Badge variant="secondary">已加密 Key</Badge>
-        ) : entry.apiKeyFormat === "plaintext" ? (
-          <Badge variant="secondary">明文 Key</Badge>
-        ) : (
-          <Badge variant="outline">无 Key</Badge>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor={`edit-name-${fieldBase}`}>显示名称（留空则用模型 ID）</Label>
+            <Input
+              id={`edit-name-${fieldBase}`}
+              value={ed.name}
+              onChange={(e) => setEditing({ ...ed, name: e.target.value, error: null })}
+              placeholder={ed.id}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`edit-out-${fieldBase}`}>输出上限 maxOutputTokens（留空 = 不写该字段）</Label>
+            <Input
+              id={`edit-out-${fieldBase}`}
+              inputMode="numeric"
+              value={ed.maxOutputTokens}
+              onChange={(e) => setEditing({ ...ed, maxOutputTokens: e.target.value, error: null })}
+              placeholder="例如 128000"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`edit-ctx-${fieldBase}`}>上下文长度 maxInputTokens</Label>
+            <Select
+              value={ctxSelectValue}
+              onValueChange={(v) => setEditing({ ...ed, contextChoice: v, error: null })}
+            >
+              <SelectTrigger id={`edit-ctx-${fieldBase}`}>
+                <SelectValue placeholder="选择上下文长度" />
+              </SelectTrigger>
+              <SelectContent>
+                {ctxOptions.map((n) => (
+                  <SelectItem key={n} value={String(n)}>
+                    {formatTokenLimit(n)} tokens
+                  </SelectItem>
+                ))}
+                <SelectItem value="custom">自定义…</SelectItem>
+              </SelectContent>
+            </Select>
+            {ctxSelectValue === "custom" && (
+              <Input
+                aria-label="自定义上下文长度"
+                inputMode="numeric"
+                value={ed.customMaxInput}
+                onChange={(e) =>
+                  setEditing({ ...ed, contextChoice: "custom", customMaxInput: e.target.value, error: null })
+                }
+                placeholder="留空 = 不写该字段（例如 300000）"
+              />
+            )}
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={ed.supportsToolCall}
+              onCheckedChange={(v) => setEditing({ ...ed, supportsToolCall: v === true, error: null })}
+            />
+            支持工具调用
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={ed.supportsImages}
+              onCheckedChange={(v) => setEditing({ ...ed, supportsImages: v === true, error: null })}
+            />
+            支持图片输入
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox
+              checked={ed.supportsReasoning}
+              onCheckedChange={(v) =>
+                setEditing({ ...ed, supportsReasoning: v === true, error: null })
+              }
+            />
+            支持思考（开启后可配置思考档位）
+          </label>
+          {ed.supportsReasoning && (
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={ed.onlyReasoning}
+                onCheckedChange={(v) => setEditing({ ...ed, onlyReasoning: v === true, error: null })}
+              />
+              仅思考模式
+            </label>
+          )}
+        </div>
+        {ed.supportsReasoning && (
+          <div className="space-y-2.5 rounded-md border bg-background/60 p-2.5">
+            <div className="space-y-1.5">
+              <Label>支持的思考档位</Label>
+              {effortChoices.length === 0 ? (
+                <p className="text-xs text-muted-foreground">该模型没有可选档位（官方清单未声明，且条目里也无档位）。</p>
+              ) : (
+                <div className="flex flex-wrap gap-x-4 gap-y-2">
+                  {effortChoices.map((level) => (
+                    <label key={level} className="flex items-center gap-1.5 text-xs">
+                      <Checkbox
+                        checked={ed.supportedEfforts.includes(level)}
+                        onCheckedChange={(v) => toggleEffort(level, v === true)}
+                      />
+                      {effortLabel(level)}（{level}）
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor={`edit-default-effort-${fieldBase}`}>默认思考档位</Label>
+                <Select
+                  value={ed.defaultEffort || undefined}
+                  onValueChange={(v) => setEditing({ ...ed, defaultEffort: v, error: null })}
+                  disabled={ed.supportedEfforts.length === 0}
+                >
+                  <SelectTrigger id={`edit-default-effort-${fieldBase}`}>
+                    <SelectValue placeholder="先勾选支持的档位" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {ed.supportedEfforts.map((level) => (
+                      <SelectItem key={level} value={level}>
+                        {effortLabel(level)}（{level}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <label className="flex items-center gap-2 self-end pb-2 text-xs">
+                <Checkbox
+                  checked={ed.canDisableThinking}
+                  onCheckedChange={(v) => setEditing({ ...ed, canDisableThinking: v === true, error: null })}
+                />
+                允许在客户端关闭思考（取消勾选会写 canDisableThinking: false）
+              </label>
+            </div>
+          </div>
         )}
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={entry.url}>
-          {entry.url}
-        </span>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             size="sm"
-            variant="outline"
-            onClick={() => void copyText(entry.id, `已复制模型名 ${entry.id}`)}
+            disabled={ed.saving || modelsFileBusy || demo || shapeBlocksWrite}
+            onClick={() => void saveEditor()}
           >
-            <Copy />复制模型名
+            {ed.saving ? <Loader2 className="animate-spin" /> : <Check />}保存修改
           </Button>
           <Button
             type="button"
             size="sm"
             variant="outline"
-            onClick={() => void copySnippet(entry.id, `已复制 ${entry.id} 的配置片段`)}
+            disabled={ed.saving}
+            onClick={() => setEditing(null)}
           >
-            <Copy />复制配置片段
+            取消
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={entryDisabled}
-            onClick={() => void onRemoveModel(entry)}
-          >
-            <Trash2 />
-            {entry.managed ? "移除" : "移除…"}
-          </Button>
+          <span className="text-xs text-muted-foreground">
+            只改名称/上限/能力/思考档位；url、apiKey 与其它未知字段原样保留，保存前自动备份。
+          </span>
         </div>
+      </div>
+    );
+  }
+
+  function renderManagerEntry(entry: RelayModelsFileEntry) {
+    const key = entryFileKey(entry);
+    const isEditing = editing?.key === key;
+    const settingsParts = describeEntrySettings(entry);
+    return (
+      <li key={key} className="rounded-md border px-2.5 py-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <code className="font-mono text-sm break-all">{entry.id}</code>
+              {entry.name && entry.name !== entry.id && (
+                <span className="text-xs text-muted-foreground">{entry.name}</span>
+              )}
+              {entry.managed ? (
+                <Badge variant="secondary">接口转换</Badge>
+              ) : entry.loopback ? (
+                <Badge variant="outline">本机其它</Badge>
+              ) : (
+                <Badge variant="outline">外部网关</Badge>
+              )}
+              {entry.apiKeyFormat === "encrypted" ? (
+                <Badge variant="secondary">已加密 Key</Badge>
+              ) : entry.apiKeyFormat === "plaintext" ? (
+                <Badge variant="secondary">明文 Key</Badge>
+              ) : (
+                <Badge variant="outline">无 Key</Badge>
+              )}
+            </div>
+            <p className="break-all font-mono text-xs text-muted-foreground">
+              {entry.url || "（未设置 url）"}
+            </p>
+            {settingsParts.length > 0 && (
+              <p className="text-xs text-muted-foreground">{settingsParts.join(" · ")}</p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={entryDisabled || isEditing}
+              onClick={() => openEditor(entry)}
+            >
+              <Pencil />编辑
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void copyText(entry.id, `已复制模型名 ${entry.id}`)}
+            >
+              <Copy />复制模型名
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void copySnippet(entry.id, `已复制 ${entry.id} 的配置片段`)}
+            >
+              <Copy />复制配置片段
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+              disabled={entryDisabled}
+              onClick={() => void onDeleteEntry(entry)}
+            >
+              <Trash2 />删除
+            </Button>
+          </div>
+        </div>
+        {isEditing && editing && renderEntryEditor(editing)}
       </li>
+    );
+  }
+
+  function renderAddForm() {
+    const meta = addMeta;
+    return (
+      <div className="space-y-3 rounded-md border bg-muted/30 p-3">
+        {addForm.error && (
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <AlertTitle>添加失败</AlertTitle>
+            <AlertDescription>{addForm.error}</AlertDescription>
+          </Alert>
+        )}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="relay-add-model-id">模型 ID（写入 models.json 的 id）</Label>
+            <Input
+              id="relay-add-model-id"
+              list="relay-add-model-id-options"
+              value={addForm.modelId}
+              onChange={(e) =>
+                setAddForm({
+                  ...addForm,
+                  modelId: e.target.value,
+                  maxInputTokens: "auto",
+                  customMaxInput: "",
+                  error: null,
+                })
+              }
+              placeholder="官方模型真名，如 deepseek-v4.1-flash-sg"
+            />
+            <datalist id="relay-add-model-id-options">
+              {officialModels.map((m) => (
+                <option key={m.id} value={m.id} />
+              ))}
+            </datalist>
+            <p className="text-xs text-muted-foreground">
+              {meta
+                ? "命中官方清单：会自动套用官方能力、思考档位与默认上限。"
+                : "未命中官方清单：将创建仅支持工具调用的自定义条目，可在写入后再编辑能力与档位。"}
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="relay-add-model-name">显示名称（可留空，默认用模型 ID）</Label>
+            <Input
+              id="relay-add-model-name"
+              value={addForm.name}
+              onChange={(e) => setAddForm({ ...addForm, name: e.target.value, error: null })}
+              placeholder={addForm.modelId.trim() || "显示给用户看的名字"}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="relay-add-context">上下文长度 maxInputTokens</Label>
+            <Select
+              value={addContextValue}
+              onValueChange={(v) =>
+                setAddForm({ ...addForm, maxInputTokens: v, customMaxInput: "", error: null })
+              }
+            >
+              <SelectTrigger id="relay-add-context">
+                <SelectValue placeholder="自动" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">自动（官方上限，缺省 128,000）</SelectItem>
+                {addContextOptions.map((n) => (
+                  <SelectItem key={n} value={String(n)}>
+                    {formatTokenLimit(n)} tokens
+                  </SelectItem>
+                ))}
+                <SelectItem value="custom">自定义…</SelectItem>
+              </SelectContent>
+            </Select>
+            {addContextValue === "custom" && (
+              <Input
+                aria-label="自定义上下文长度"
+                inputMode="numeric"
+                value={addForm.customMaxInput}
+                onChange={(e) =>
+                  setAddForm({ ...addForm, maxInputTokens: "custom", customMaxInput: e.target.value, error: null })
+                }
+                placeholder="例如 300000"
+              />
+            )}
+          </div>
+          <div className="flex items-start gap-2 pt-6">
+            <Checkbox
+              id="relay-add-include-key"
+              checked={addForm.includeApiKey}
+              onCheckedChange={(v) => setAddForm({ ...addForm, includeApiKey: v === true, error: null })}
+            />
+            <div className="space-y-1">
+              <Label htmlFor="relay-add-include-key" className="font-normal">
+                写入时带上本地 Token 作为 apiKey（明文）
+              </Label>
+              <p className="text-xs text-muted-foreground">
+                客户端只认加密信封时取消勾选，或在客户端里手动粘贴本地 Token。
+              </p>
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={addForm.saving || modelsFileBusy || demo || shapeBlocksWrite}
+            onClick={() => void onSubmitAdd()}
+          >
+            {addForm.saving ? <Loader2 className="animate-spin" /> : <Plus />}写入 models.json
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={addForm.saving}
+            onClick={() => {
+              setAddOpen(false);
+              setAddForm({ ...EMPTY_ADD_FORM, includeApiKey: addIncludeApiKey });
+            }}
+          >
+            取消
+          </Button>
+          <span className="text-xs text-muted-foreground">
+            写入地址固定为当前接口转换端口 http://127.0.0.1:{modelsFile?.relayPort ?? relayPort}/v1/chat/completions
+          </span>
+        </div>
+      </div>
     );
   }
 
@@ -1002,7 +1846,7 @@ export default function LocalRelayPage() {
             <div className="space-y-1.5">
               <CardTitle>官方可用模型</CardTitle>
               <CardDescription>
-                从你的绑定账号实时拉取官方当前可用模型（与 <code>/v1/models</code> 及实际路由口径一致）；点「复制模型名」直接粘贴到客户端模型设置。
+                从你的绑定账号实时拉取官方当前可用模型（与 <code>/v1/models</code> 及实际路由口径一致），带倍率、token 上限与思考档位/能力；写入 models.json 时会按官方能力写入思考档位、仅思考、图片与工具开关。点「复制模型名」可直接粘贴到客户端模型设置。
               </CardDescription>
             </div>
             {!demo && (
@@ -1182,23 +2026,43 @@ export default function LocalRelayPage() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="space-y-1.5">
-              <CardTitle>已写入 WorkBuddy 自定义模型</CardTitle>
+              <CardTitle>models.json 管理</CardTitle>
               <CardDescription>
                 {
-                  "只管理指向本机 127.0.0.1:<端口> 的条目；写入入口在上方「官方可用模型」列表每行右侧。写前自动备份到 .wb-switch/backups，不碰你其它条目。"
+                  "自动扫描并管理 WorkBuddy 自定义模型文件：可编辑任意条目的上下文长度、输出上限、能力与思考档位，可手动添加或删除条目；由接口转换写入的条目在上方「官方可用模型」每行操作。写前自动备份到 .wb-switch/backups，永不显示 apiKey 值。"
                 }
               </CardDescription>
             </div>
             {!demo && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void onRefreshModelsFile()}
-                disabled={modelsFileBusy}
-              >
-                <RefreshCw />刷新状态
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-muted-foreground">
+                  自动扫描 每 {Math.round(MODELS_FILE_AUTO_SCAN_MS / 1000)} 秒
+                  {lastScanAt != null
+                    ? ` · 最近 ${new Date(lastScanAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+                    : ""}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setAddOpen((v) => !v);
+                    setAddForm({ ...EMPTY_ADD_FORM, includeApiKey: addIncludeApiKey });
+                  }}
+                  disabled={modelsFileBusy || shapeBlocksWrite}
+                >
+                  <Plus />{addOpen ? "收起添加" : "添加模型"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void onRefreshModelsFile()}
+                  disabled={modelsFileBusy}
+                >
+                  <RefreshCw />刷新状态
+                </Button>
+              </div>
             )}
           </div>
         </CardHeader>
@@ -1234,7 +2098,10 @@ export default function LocalRelayPage() {
                   </span>
                   <Badge variant="outline">{shapeLabel(modelsFile.shape)}</Badge>
                   <span className="text-muted-foreground">共 {modelsFile.totalEntries} 条</span>
-                  <span className="text-muted-foreground">另有 {modelsFile.externalCount} 条外部网关条目不受影响</span>
+                  <span className="text-muted-foreground">
+                    接口转换 {managedEntryCount} 条 · 其它{" "}
+                    {Math.max(0, modelsFile.totalEntries - managedEntryCount)} 条
+                  </span>
                 </div>
               )}
 
@@ -1260,26 +2127,16 @@ export default function LocalRelayPage() {
               )}
 
               {modelsFile && (
-                <>
-                  <div className="space-y-1.5">
-                    <p className="text-sm font-medium">
-                      {`由接口转换管理（当前端口 127.0.0.1:${modelsFile.relayPort}）`}
+                <div className="space-y-2">
+                  {addOpen && renderAddForm()}
+                  {allFileEntries.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      models.json 里还没有带 id 的模型条目：可在上方「官方可用模型」列表点「写入 models.json」，或点右上角「添加模型」手动新建。
                     </p>
-                    {managedEntries.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">
-                        尚未写入任何模型：请在上方「官方可用模型」列表点击模型右侧的「写入 models.json」。
-                      </p>
-                    ) : (
-                      <ul className="space-y-1.5">{managedEntries.map(renderEntry)}</ul>
-                    )}
-                  </div>
-                  {otherLoopbackEntries.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="text-sm font-medium">其他本机地址条目（不由本开关管理）</p>
-                      <ul className="space-y-1.5">{otherLoopbackEntries.map(renderEntry)}</ul>
-                    </div>
+                  ) : (
+                    <ul className="space-y-1.5">{allFileEntries.map(renderManagerEntry)}</ul>
                   )}
-                </>
+                </div>
               )}
 
               {writeError && (
@@ -1298,7 +2155,8 @@ export default function LocalRelayPage() {
                       条目 <code className="font-mono">{lastWrite.id}</code> →{" "}
                       <code className="font-mono break-all">{lastWrite.url}</code>（上限{" "}
                       <code className="font-mono">{lastWrite.maxInputTokens}</code>/
-                      <code className="font-mono">{lastWrite.maxOutputTokens}</code>）；备份文件：
+                      <code className="font-mono">{lastWrite.maxOutputTokens}</code>
+                      {lastWriteCaps.length > 0 && <>；{lastWriteCaps.join(" · ")}</>}）；备份文件：
                       <code className="font-mono break-all">{lastWrite.backupPath ?? "无（首次创建）"}</code>。
                       请先<strong>新开任务或刷新客户端的模型选择器</strong>；若未生效再重启 WorkBuddy。若重启后条目消失，说明客户端退出/启动时会重写 models.json，请退出 WorkBuddy 后再导入。
                     </div>
@@ -1310,7 +2168,7 @@ export default function LocalRelayPage() {
               )}
 
               <p className="text-xs text-muted-foreground">
-                建议先退出 WorkBuddy 客户端再导入，避免其退出时用内存配置覆盖刚写入的条目；写入为原子替换，期间客户端读取只会看到旧文件或新文件。
+                建议先退出 WorkBuddy 客户端再修改，避免其退出时用内存配置覆盖刚写入的条目；所有写入均为原子替换并先备份，自动扫描只读不写。
               </p>
             </>
           )}

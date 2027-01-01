@@ -1665,13 +1665,31 @@ export interface ModelRelayTestResult {
   models: number;
 }
 
+/** 官方模型 `reasoning` 块（后端归一化：单档 `effort` 已折成「仅支持这一档、默认这一档」）。 */
+export interface ModelRelayOfficialReasoning {
+  supportedEfforts?: string[];
+  defaultEffort?: string | null;
+  canDisableThinking?: boolean | null;
+}
+
 /** 官方清单单条模型（`name`/`credits`/上限缺省时后端省略该键）。 */
 export interface ModelRelayOfficialModel {
   id: string;
   name?: string | null;
+  /** 积分倍率（官方 `x0.11` / `x1.33 credits` 归一后的数字；0 表示免费）。 */
   credits?: number | null;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  supportsReasoning?: boolean | null;
+  onlyReasoning?: boolean | null;
+  supportsImages?: boolean | null;
+  supportsToolCall?: boolean | null;
+  reasoning?: ModelRelayOfficialReasoning | null;
+  /** 官方 `contextWindow`：默认上下文长度与可选长度（token）。 */
+  contextWindow?: {
+    defaultLength?: number | null;
+    supportedLengths?: number[];
+  } | null;
 }
 
 /** `model_relay_official_models` 返回：业务失败不抛错，而用 `source`/`error` 表达。 */
@@ -1699,6 +1717,15 @@ export interface RelayModelsFileEntry {
   managed: boolean;
   loopback: boolean;
   apiKeyFormat: "encrypted" | "plaintext" | "missing";
+  vendor?: string | null;
+  maxInputTokens?: number | null;
+  maxOutputTokens?: number | null;
+  supportsReasoning?: boolean | null;
+  onlyReasoning?: boolean | null;
+  supportsImages?: boolean | null;
+  supportsToolCall?: boolean | null;
+  reasoning?: ModelRelayOfficialReasoning | null;
+  useCustomProtocol?: boolean | null;
 }
 
 /** `model_relay_models_file_overview` 返回；任何字段都不含 apiKey 值，只含形态枚举。 */
@@ -1708,9 +1735,36 @@ export interface RelayModelsFileOverview {
   shape: RelayModelsFileShape;
   error: string | null;
   totalEntries: number;
+  /** 只含指向本机回环地址的条目。 */
   entries: RelayModelsFileEntry[];
+  /** 全部带 id 的条目（含外部网关与不自带 url 的自定义条目），供管理模块展示。 */
+  allEntries: RelayModelsFileEntry[];
   externalCount: number;
   relayPort: number;
+}
+
+/** 管理模块编辑条目时提交的白名单字段（不传 = 不改；上限传 0 = 移除该键）。 */
+export interface RelayModelEntrySettingsPatch {
+  id: string;
+  expectedUrl: string;
+  name?: string;
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  supportsToolCall?: boolean;
+  supportsImages?: boolean;
+  supportsReasoning?: boolean;
+  onlyReasoning?: boolean;
+  reasoning?: {
+    supportedEfforts?: string[];
+    defaultEffort?: string | null;
+    canDisableThinking?: boolean | null;
+  };
+}
+
+export interface RelayModelsFileUpdateResult {
+  backupPath: string | null;
+  updated: { id: string; url: string };
+  overview: RelayModelsFileOverview;
 }
 
 export interface RelayModelsFileAddResult {
@@ -1722,6 +1776,12 @@ export interface RelayModelsFileAddResult {
     action: "inserted" | "updated";
     maxInputTokens: number;
     maxOutputTokens: number;
+    supportsReasoning: boolean;
+    onlyReasoning: boolean;
+    supportsImages: boolean;
+    supportsToolCall: boolean;
+    reasoningEfforts: string[];
+    defaultEffort: string | null;
   };
   nextStep: string;
   overview: RelayModelsFileOverview;

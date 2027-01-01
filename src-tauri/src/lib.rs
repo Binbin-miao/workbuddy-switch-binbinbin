@@ -360,6 +360,8 @@ pub fn run() {
             relay_server::model_relay_official_models,
             relay_server::model_relay_models_file_overview,
             relay_server::model_relay_models_file_add,
+            relay_server::model_relay_models_file_update,
+            relay_server::model_relay_models_file_delete,
             relay_server::model_relay_models_file_remove,
         ])
         .build(tauri::generate_context!())

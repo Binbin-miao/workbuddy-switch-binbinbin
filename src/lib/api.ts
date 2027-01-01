@@ -31,9 +31,11 @@ import type {
   ModelRelayOfficialModels,
   ModelRelayStatus,
   ModelRelayTestResult,
+  RelayModelEntrySettingsPatch,
   RelayModelsFileAddResult,
   RelayModelsFileOverview,
   RelayModelsFileRemoveResult,
+  RelayModelsFileUpdateResult,
   DisplayField,
   TokenStatistics,
   ErrorLogKind,
@@ -1615,12 +1617,15 @@ export function addRelayModelToWorkBuddy(options: {
   modelId: string;
   name?: string;
   includeApiKey?: boolean;
+  /** 覆盖官方默认上下文上限（不传 = 按官方目录或默认 128000）。 */
+  maxInputTokens?: number;
 }): Promise<RelayModelsFileAddResult> {
   try {
     requireLocalRelayDesktop();
     const args: Record<string, unknown> = { modelId: options.modelId };
     if (options.name !== undefined) args.name = options.name;
     if (options.includeApiKey !== undefined) args.includeApiKey = options.includeApiKey;
+    if (options.maxInputTokens !== undefined) args.maxInputTokens = options.maxInputTokens;
     return call("model_relay_models_file_add", args);
   } catch (error) {
     return Promise.reject(error);
@@ -1635,6 +1640,32 @@ export function removeRelayModelFromWorkBuddy(
   try {
     requireLocalRelayDesktop();
     return call("model_relay_models_file_remove", { modelId, expectedUrl });
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** 管理模块编辑条目（只改白名单字段；后端校验 expectedUrl 并先备份）。 */
+export function updateRelayModelEntry(
+  patch: RelayModelEntrySettingsPatch,
+): Promise<RelayModelsFileUpdateResult> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_models_file_update", { patch } as unknown as Record<string, unknown>);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** 管理模块删除条目；外部网关条目必须显式传 allowExternal=true。 */
+export function deleteRelayModelEntry(
+  modelId: string,
+  expectedUrl: string,
+  allowExternal: boolean,
+): Promise<RelayModelsFileRemoveResult> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_models_file_delete", { modelId, expectedUrl, allowExternal });
   } catch (error) {
     return Promise.reject(error);
   }

@@ -18,8 +18,9 @@ mod tests;
 // 供 src-tauri（独立 crate）使用的公开入口：models_json 模块本身保持 crate 私有。
 pub use models_json::{
     add_relay_model, backup_models_file, build_relay_entry, detect_shape, inspect_models_file,
-    models_json_path, remove_relay_model, AddOutcome, FileShape, ModelsFileEntry,
-    ModelsFileOverview, RelayModelDraft, RemoveOutcome,
+    models_json_path, remove_models_file_entry, remove_relay_model, update_models_file_entry,
+    AddOutcome, EntryReasoningPatch, EntrySettingsPatch, FileShape, ModelsFileEntry,
+    ModelsFileOverview, RelayModelDraft, RemoveOutcome, UpdateOutcome,
 };
 pub use official_models::OfficialModel;
 

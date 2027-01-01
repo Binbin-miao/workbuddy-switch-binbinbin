@@ -30,6 +30,22 @@ const AI_CLIENT_PRODUCT: &str = "workbuddy-ai";
 
 pub const OFFICIAL_MODELS_CACHE_FILE: &str = "relay_official_models.json";
 pub const OFFICIAL_MODELS_TTL_SECS: i64 = 300;
+/// 缓存格式版本：v2 起带倍率（x0.11 字符串形态）与思考档位/能力字段；v3 起带 `contextWindow`
+/// （可选上下文长度）。旧版缓存缺这些字段，读到即丢弃并重新拉取。
+pub const OFFICIAL_MODELS_CACHE_VERSION: u32 = 3;
+
+/// 官方 `reasoning` 块（归一化后）：支持的思考档位、默认档位、是否允许关闭思考。
+/// 仅有单值 `effort`（无 `supportedEfforts`）的模型在解析时折成「只支持这一档、默认也是这一档」。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialReasoning {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_disable_thinking: Option<bool>,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +59,34 @@ pub struct OfficialModel {
     pub max_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// 官方 `supportsReasoning`；缺省 = 目录没声明（非对话/旧模型）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    /// 官方 `onlyReasoning`（仅思考模式）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_reasoning: Option<bool>,
+    /// 官方 `supportsImages`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    /// 官方 `supportsToolCall`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_call: Option<bool>,
+    /// 官方 `reasoning`（思考档位）；缺省 = 官方未声明思考档位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<OfficialReasoning>,
+    /// 官方 `contextWindow`（默认长度 + 可选长度列表）；缺省 = 官方未声明（如 fast-model）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<OfficialContextWindow>,
+}
+
+/// 官方 `contextWindow` 块：默认上下文长度与可选长度（升序去重，单位 token）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialContextWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_lengths: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,7 +132,7 @@ impl Default for OfficialCatalogCache {
 impl OfficialCatalogCache {
     pub(crate) fn empty() -> Self {
         Self {
-            version: 1,
+            version: OFFICIAL_MODELS_CACHE_VERSION,
             cn: CatalogSlot::default(),
             ai: CatalogSlot::default(),
         }
@@ -305,14 +349,95 @@ fn positive_number(value: Option<&Value>) -> Option<u64> {
     None
 }
 
+fn parse_credits_str(raw: &str) -> Option<f64> {
+    // 实测上游写法：`x0.11`、`0.11`、`x0.34 credits`、`x0.00`（也容忍 `X` / `×` 前缀）。
+    let token = raw.split_whitespace().next()?;
+    let body = token
+        .strip_prefix('x')
+        .or_else(|| token.strip_prefix('X'))
+        .or_else(|| token.strip_prefix('×'))
+        .unwrap_or(token);
+    if body.is_empty() {
+        return None;
+    }
+    body.parse::<f64>().ok()
+}
+
+/// 倍率：官方返回的是 `"x0.11"` / `"x1.33 credits"` 这类字符串（少数旧数据是数字）。
 fn parse_credits(value: Option<&Value>) -> Option<f64> {
     let value = value?;
-    let parsed = if let Some(n) = value.as_f64() {
-        Some(n)
-    } else {
-        value.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+    let parsed = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => parse_credits_str(s),
+        _ => None,
     };
     parsed.filter(|n| n.is_finite())
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析官方 `reasoning` 块（两种形态）：
+/// - 形态 A：`{supportedEfforts, defaultEffort, canDisableThinking}`（可多档）；
+/// - 形态 B：只有单值 `effort`（如 `{effort:"medium"}`）→ 折成「仅支持这一档、默认这一档」。
+fn parse_reasoning(value: Option<&Value>) -> Option<OfficialReasoning> {
+    let obj = value?.as_object()?;
+    let mut supported_efforts: Vec<String> = Vec::new();
+    if let Some(items) = obj.get("supportedEfforts").and_then(Value::as_array) {
+        for item in items {
+            let Some(level) = non_empty_str(Some(item)) else {
+                continue;
+            };
+            if !supported_efforts.iter().any(|existing| existing == &level) {
+                supported_efforts.push(level);
+            }
+        }
+    }
+    let default_effort = non_empty_str(obj.get("defaultEffort"));
+    let fixed_effort = non_empty_str(obj.get("effort"));
+    let can_disable_thinking = obj.get("canDisableThinking").and_then(Value::as_bool);
+    // 单档形态：只声明了 effort，没有 supportedEfforts。
+    if supported_efforts.is_empty() {
+        if let Some(level) = fixed_effort.as_deref() {
+            supported_efforts.push(level.to_string());
+        }
+    }
+    let default_effort = default_effort
+        .or(fixed_effort)
+        .or_else(|| (supported_efforts.len() == 1).then(|| supported_efforts[0].clone()));
+    if supported_efforts.is_empty() && default_effort.is_none() && can_disable_thinking.is_none() {
+        return None;
+    }
+    Some(OfficialReasoning {
+        supported_efforts,
+        default_effort,
+        can_disable_thinking,
+    })
+}
+
+/// 解析官方 `contextWindow` 块：`{defaultLength, supportedLengths}`；全空返回 None。
+fn parse_context_window(value: Option<&Value>) -> Option<OfficialContextWindow> {
+    let obj = value?.as_object()?;
+    let default_length = positive_number(obj.get("defaultLength"));
+    let mut supported_lengths: Vec<u64> = obj
+        .get("supportedLengths")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|v| positive_number(Some(v))).collect())
+        .unwrap_or_default();
+    supported_lengths.sort_unstable();
+    supported_lengths.dedup();
+    if default_length.is_none() && supported_lengths.is_empty() {
+        return None;
+    }
+    Some(OfficialContextWindow {
+        default_length,
+        supported_lengths,
+    })
 }
 
 /// 纯函数：把官方响应体清洗成模型清单（两档位同构）。
@@ -351,6 +476,12 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
                     credits: None,
                     max_input_tokens: None,
                     max_output_tokens: None,
+                    supports_reasoning: None,
+                    only_reasoning: None,
+                    supports_images: None,
+                    supports_tool_call: None,
+                    reasoning: None,
+                    context_window: None,
                 }
             }
             Value::Object(obj) => {
@@ -361,12 +492,8 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
                 if id.is_empty() {
                     continue;
                 }
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                let name = non_empty_str(obj.get("name"));
+                let reasoning = parse_reasoning(obj.get("reasoning"));
                 OfficialModel {
                     id: id.to_string(),
                     name,
@@ -374,6 +501,12 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
                     // 缺上限不再丢条目：按 None 保留（写入 models.json 时由调用方兜底默认值）。
                     max_input_tokens: positive_number(obj.get("maxInputTokens")),
                     max_output_tokens: positive_number(obj.get("maxOutputTokens")),
+                    supports_reasoning: obj.get("supportsReasoning").and_then(Value::as_bool),
+                    only_reasoning: obj.get("onlyReasoning").and_then(Value::as_bool),
+                    supports_images: obj.get("supportsImages").and_then(Value::as_bool),
+                    supports_tool_call: obj.get("supportsToolCall").and_then(Value::as_bool),
+                    reasoning,
+                    context_window: parse_context_window(obj.get("contextWindow")),
                 }
             }
             _ => continue,
@@ -407,7 +540,7 @@ pub(crate) fn load_catalog_cache(store_dir: &Path) -> OfficialCatalogCache {
     let Ok(cache) = serde_json::from_str::<OfficialCatalogCache>(&text) else {
         return empty;
     };
-    if cache.version != 1 {
+    if cache.version != OFFICIAL_MODELS_CACHE_VERSION {
         return empty;
     }
     cache
@@ -415,7 +548,7 @@ pub(crate) fn load_catalog_cache(store_dir: &Path) -> OfficialCatalogCache {
 
 pub(crate) fn save_catalog_cache(store_dir: &Path, cache: &OfficialCatalogCache) {
     let mut normalized = cache.clone();
-    normalized.version = 1;
+    normalized.version = OFFICIAL_MODELS_CACHE_VERSION;
     let Ok(text) = serde_json::to_string_pretty(&normalized) else {
         eprintln!("[relay_catalog] 序列化官方清单缓存失败");
         return;
@@ -763,9 +896,165 @@ mod tests {
     }
 
     #[test]
+    fn parse_credits_accepts_official_string_forms() {
+        for (raw, expected) in [
+            ("x0.11", Some(0.11)),
+            ("x0.00", Some(0.0)),
+            ("x1.33 credits", Some(1.33)),
+            ("  x0.34 credits ", Some(0.34)),
+            ("X0.5", Some(0.5)),
+            ("×0.7", Some(0.7)),
+            ("1.5", Some(1.5)),
+            ("0", Some(0.0)),
+            ("", None),
+            ("x", None),
+            ("x credits", None),
+            ("abc", None),
+            ("xNaN", None),
+            ("xinf", None),
+        ] {
+            let got = parse_credits(Some(&Value::String(raw.to_string())));
+            assert_eq!(got, expected, "{raw:?}");
+        }
+        assert_eq!(parse_credits(Some(&json!(2))), Some(2.0));
+        assert_eq!(parse_credits(Some(&json!(0.25))), Some(0.25));
+        assert_eq!(parse_credits(Some(&json!(true))), None);
+        assert_eq!(parse_credits(None), None);
+    }
+
+    #[test]
+    fn parse_official_catalog_keeps_capabilities_and_reasoning() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "models": [
+                    {
+                        "id": "deepseek-v4.1-flash-sg",
+                        "name": "DeepSeek-V4.1-Flash",
+                        "credits": "x0.11",
+                        "maxInputTokens": 1000000,
+                        "maxOutputTokens": 128000,
+                        "supportsReasoning": true,
+                        "onlyReasoning": true,
+                        "supportsImages": true,
+                        "supportsToolCall": true,
+                        "contextWindow": {"defaultLength": 300000, "supportedLengths": [300000, 1000000, 300000]},
+                        "reasoning": {
+                            "defaultEffort": "high",
+                            "summary": "auto",
+                            "supportedEfforts": ["low", "high", "max"],
+                            "canDisableThinking": false
+                        }
+                    },
+                    {
+                        "id": "kimi-k2.8-preview",
+                        "credits": "x0.77",
+                        "supportsReasoning": true,
+                        "onlyReasoning": true,
+                        "supportsImages": true,
+                        "supportsToolCall": true,
+                        "reasoning": {
+                            "defaultEffort": "high",
+                            "supportedEfforts": ["low", "high", "max"],
+                            "canDisableThinking": true
+                        }
+                    },
+                    {
+                        "id": "fast-model",
+                        "credits": "x0.15",
+                        "maxInputTokens": 300000,
+                        "maxOutputTokens": 48000,
+                        "supportsReasoning": true,
+                        "onlyReasoning": true,
+                        "supportsImages": true,
+                        "supportsToolCall": true,
+                        "reasoning": {"effort": "medium", "summary": "auto"}
+                    },
+                    {
+                        "id": "plain-chat",
+                        "supportsImages": true,
+                        "supportsToolCall": true,
+                        "reasoning": {"supportedEfforts": ["bogus", " low ", "low", "", 7], "defaultEffort": " "}
+                    },
+                    {
+                        "id": "no-capabilities",
+                        "maxInputTokens": 1000
+                    }
+                ]
+            }
+        });
+        let models = parse_official_catalog(&body).unwrap();
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+
+        let sg = by_id("deepseek-v4.1-flash-sg");
+        assert_eq!(sg.credits, Some(0.11));
+        assert_eq!(sg.supports_reasoning, Some(true));
+        assert_eq!(sg.only_reasoning, Some(true));
+        assert_eq!(sg.supports_images, Some(true));
+        assert_eq!(sg.supports_tool_call, Some(true));
+        assert_eq!(
+            sg.reasoning,
+            Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: Some(false),
+            })
+        );
+        // contextWindow：默认长度保留、可选长度升序去重；未声明时 None。
+        assert_eq!(
+            sg.context_window,
+            Some(OfficialContextWindow {
+                default_length: Some(300000),
+                supported_lengths: vec![300000, 1000000],
+            })
+        );
+
+        // 多档 + canDisableThinking: true 原样保留。
+        let kimi = by_id("kimi-k2.8-preview");
+        let kr = kimi.reasoning.as_ref().unwrap();
+        assert_eq!(kr.can_disable_thinking, Some(true));
+        assert_eq!(kr.supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(kr.default_effort.as_deref(), Some("high"));
+
+        // 单档形态（只有 effort）折成「仅支持这一档、默认这一档」。
+        let fast = by_id("fast-model");
+        assert_eq!(
+            fast.reasoning,
+            Some(OfficialReasoning {
+                supported_efforts: vec!["medium".into()],
+                default_effort: Some("medium".into()),
+                can_disable_thinking: None,
+            })
+        );
+        assert_eq!(fast.credits, Some(0.15));
+        assert_eq!(fast.context_window, None);
+
+        // 未声明 defaultEffort 但只有一档 → 默认回落该档；非法/空白档位被丢弃。
+        let plain = by_id("plain-chat");
+        assert_eq!(plain.credits, None);
+        assert_eq!(plain.supports_reasoning, None);
+        assert_eq!(plain.only_reasoning, None);
+        assert_eq!(
+            plain.reasoning,
+            Some(OfficialReasoning {
+                supported_efforts: vec!["bogus".into(), "low".into()],
+                default_effort: None,
+                can_disable_thinking: None,
+            })
+        );
+
+        let bare = by_id("no-capabilities");
+        assert_eq!(bare.reasoning, None);
+        assert_eq!(bare.supports_images, None);
+        assert_eq!(bare.supports_tool_call, None);
+    }
+
+    #[test]
     fn catalog_cache_roundtrip_keeps_slots_separate_and_ignores_corruption() {
         let dir = temp_dir("cache");
         let mut cache = OfficialCatalogCache::empty();
+        assert_eq!(cache.version, OFFICIAL_MODELS_CACHE_VERSION);
+        assert_eq!(OFFICIAL_MODELS_CACHE_VERSION, 3);
         cache.cn.fetched_at = 111;
         cache.cn.models.push(OfficialModel {
             id: "cn-m1".into(),
@@ -773,11 +1062,27 @@ mod tests {
             credits: Some(2.0),
             max_input_tokens: Some(100),
             max_output_tokens: Some(10),
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            supports_images: Some(true),
+            supports_tool_call: Some(true),
+            reasoning: Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: Some(false),
+            }),
+            context_window: Some(OfficialContextWindow {
+                default_length: Some(300000),
+                supported_lengths: vec![300000, 1000000],
+            }),
         });
         save_catalog_cache(&dir, &cache);
         let mut with_ai = load_catalog_cache(&dir);
         assert_eq!(with_ai.cn.fetched_at, 111);
         assert_eq!(with_ai.cn.models.len(), 1);
+        assert_eq!(with_ai.cn.models[0].reasoning, cache.cn.models[0].reasoning);
+        assert_eq!(with_ai.cn.models[0].context_window, cache.cn.models[0].context_window);
+        assert_eq!(with_ai.cn.models[0].credits, Some(2.0));
         assert!(with_ai.ai.models.is_empty());
         with_ai.ai.fetched_at = 222;
         with_ai.ai.models.push(OfficialModel {
@@ -786,6 +1091,12 @@ mod tests {
             credits: None,
             max_input_tokens: Some(200),
             max_output_tokens: Some(20),
+            supports_reasoning: None,
+            only_reasoning: None,
+            supports_images: None,
+            supports_tool_call: None,
+            reasoning: None,
+            context_window: None,
         });
         save_catalog_cache(&dir, &with_ai);
         let loaded = load_catalog_cache(&dir);
@@ -793,21 +1104,25 @@ mod tests {
         assert_eq!(loaded.cn.models[0].id, "cn-m1");
         assert_eq!(loaded.ai.fetched_at, 222);
         assert_eq!(loaded.ai.models[0].id, "ai-m1");
-        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.version, 3);
+        // 旧 v2 缓存（缺 contextWindow）整份丢弃，触发重新拉取。
+        std::fs::write(
+            cache_file_path(&dir),
+            r#"{"version":2,"cn":{"fetchedAt":1,"models":[{"id":"x","credits":0.11}]}}"#,
+        )
+        .unwrap();
+        let old_version = load_catalog_cache(&dir);
+        assert!(old_version.cn.models.is_empty());
+        assert_eq!(old_version.version, OFFICIAL_MODELS_CACHE_VERSION);
 
         std::fs::write(cache_file_path(&dir), "{broken").unwrap();
         let corrupt = load_catalog_cache(&dir);
         assert!(corrupt.cn.models.is_empty() && corrupt.ai.models.is_empty());
 
-        std::fs::write(cache_file_path(&dir), r#"{"version":2,"cn":{"fetchedAt":1,"models":[{"id":"x"}]}}"#).unwrap();
-        let wrong_version = load_catalog_cache(&dir);
-        assert!(wrong_version.cn.models.is_empty());
-        assert_eq!(wrong_version.version, 1);
-
+        std::fs::remove_dir_all(&dir).unwrap();
         let missing = temp_dir("missing");
         let none = load_catalog_cache(&missing.join("nope"));
         assert!(none.cn.models.is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&missing).unwrap();
     }
 }

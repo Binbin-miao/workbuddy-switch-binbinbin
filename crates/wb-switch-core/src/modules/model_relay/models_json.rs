@@ -1,17 +1,21 @@
 //! WorkBuddy 自定义模型文件（`%USERPROFILE%\.workbuddy\models.json`）的本机条目读写。
 //!
-//! 只管理指向本机回环地址的条目：写入前备份、保留其他条目与未知字段、按原文件形状写回；
-//! 指向外部网关的条目任何情况下都不修改、不删除，也不在 overview 中返回其 apiKey。
+//! 写入类操作（新增/更新、改设置、删除）一律先备份、保留其它条目与未知字段、按原文件形状写回；
+//! overview 不返回任何 apiKey 值（只返回形态枚举）。`add_relay_model` 只允许覆盖/写入指向本机回环的条目；
+//! 管理模块的「改设置 / 删除」可显式作用于任一条目，但只改白名单字段（名称、上限、能力与思考档位），
+//! 且删除外部条目必须带 `allow_external=true`。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::official_models::OfficialModel;
+use super::official_models::{OfficialModel, OfficialReasoning};
 
 pub const DEFAULT_MAX_INPUT_TOKENS: u64 = 128_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_192;
+/// 上下文/输出上限允许写入的最大值（远大于当前任一官方模型，同时防止误填天文数字）。
+pub const MAX_TOKEN_LIMIT: u64 = 100_000_000;
 
 const CONFLICT_EXTERNAL_ERR: &str = "同名模型条目已存在且不指向本机接口，未做任何修改";
 const UNKNOWN_SHAPE_ERR: &str = "models.json 结构无法识别，未做任何修改";
@@ -19,6 +23,9 @@ const INVALID_JSON_ERR: &str = "models.json 不是有效 JSON，未做任何修�
 const NOT_FOUND_ERR: &str = "未找到该模型条目（可能已被外部修改），请刷新后重试";
 const EXTERNAL_REFUSE_ERR: &str = "该条目指向外部网关，已拒绝删除";
 const CHANGED_URL_ERR: &str = "条目地址已变化，未删除，请刷新后重试";
+const CHANGED_URL_UPDATE_ERR: &str = "条目地址已变化，未修改，请刷新后重试";
+const INVALID_LIMIT_ERR: &str = "上下文或输出上限不合法（需为 0 或不超过 100000000 的整数）";
+const INVALID_EFFORT_ERR: &str = "思考档位不合法（最多 16 个、每个不超过 32 个字符且不含控制字符）";
 
 const OBJECT_ARRAY_KEYS: [&str; 3] = ["models", "customModels", "items"];
 
@@ -40,6 +47,53 @@ pub struct RelayModelDraft {
     pub id: String,
     pub name: Option<String>,
     pub include_api_key: bool,
+    /// 覆盖官方/默认上下文上限（None = 按官方上限，缺失时回落默认值）。
+    pub max_input_tokens: Option<u64>,
+    /// 覆盖官方/默认输出上限（None = 按官方上限，缺失时回落默认值）。
+    pub max_output_tokens: Option<u64>,
+}
+
+/// 管理模块「编辑条目」可改的字段白名单（不传 = 不改；上限传 0 = 移除该键）。
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntrySettingsPatch {
+    pub id: String,
+    #[serde(default)]
+    pub expected_url: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub supports_tool_call: Option<bool>,
+    #[serde(default)]
+    pub supports_images: Option<bool>,
+    #[serde(default)]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default)]
+    pub only_reasoning: Option<bool>,
+    #[serde(default)]
+    pub reasoning: Option<EntryReasoningPatch>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryReasoningPatch {
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub can_disable_thinking: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateOutcome {
+    pub backup_path: Option<PathBuf>,
+    pub id: String,
+    pub url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +105,12 @@ pub struct AddOutcome {
     pub action: &'static str,
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
+    pub supports_reasoning: bool,
+    pub only_reasoning: bool,
+    pub supports_images: bool,
+    pub supports_tool_call: bool,
+    pub reasoning_efforts: Vec<String>,
+    pub default_effort: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +120,7 @@ pub struct RemoveOutcome {
     pub url: String,
 }
 
+/// 单条模型摘要（不含 apiKey 值）。`entries` 只返回回环条目；`all_entries` 返回全部带 id 的条目。
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsFileEntry {
@@ -69,6 +130,24 @@ pub struct ModelsFileEntry {
     pub managed: bool,
     pub loopback: bool,
     pub api_key_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_tool_call: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<OfficialReasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_custom_protocol: Option<bool>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -79,7 +158,11 @@ pub struct ModelsFileOverview {
     pub shape: String,
     pub error: Option<String>,
     pub total_entries: usize,
+    /// 回环条目（指向本机 127.0.0.1/localhost/[::1]），兼容既有页面分组。
     pub entries: Vec<ModelsFileEntry>,
+    /// 全部带 id 的条目（含外部网关与不自带 url 的自定义条目），供 models.json 管理模块展示。
+    pub all_entries: Vec<ModelsFileEntry>,
+    /// 未被 `entries` 收录的条目数（外部网关条目 + 缺 id/非对象的条目）。
     pub external_count: usize,
     pub relay_port: u16,
 }
@@ -93,6 +176,7 @@ impl ModelsFileOverview {
             error: None,
             total_entries: 0,
             entries: Vec::new(),
+            all_entries: Vec::new(),
             external_count: 0,
             relay_port,
         }
@@ -334,26 +418,65 @@ pub fn build_relay_entry(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| id.clone());
-    let max_input_tokens = meta
-        .and_then(|m| m.max_input_tokens)
+    // 上下文/输出上限优先级：调用方显式选择 > 官方目录 > 默认值。
+    let max_input_tokens = draft
+        .max_input_tokens
         .filter(|n| *n > 0)
+        .or_else(|| meta.and_then(|m| m.max_input_tokens).filter(|n| *n > 0))
         .unwrap_or(DEFAULT_MAX_INPUT_TOKENS);
-    let max_output_tokens = meta
-        .and_then(|m| m.max_output_tokens)
+    let max_output_tokens = draft
+        .max_output_tokens
         .filter(|n| *n > 0)
+        .or_else(|| meta.and_then(|m| m.max_output_tokens).filter(|n| *n > 0))
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    // 能力与思考档位按官方目录如实写入（WorkBuddy「编辑模型」据此显示勾选项）：
+    // 无官方元数据（手写 id）时保持保守默认：工具开、图片关、思考关。
+    let supports_reasoning = meta
+        .map(|m| m.supports_reasoning.unwrap_or(false) || m.reasoning.is_some())
+        .unwrap_or(false);
+    let only_reasoning = supports_reasoning && meta.and_then(|m| m.only_reasoning).unwrap_or(false);
+    let supports_images = meta.and_then(|m| m.supports_images).unwrap_or(false);
+    let supports_tool_call = meta.and_then(|m| m.supports_tool_call).unwrap_or(true);
     let mut entry = serde_json::json!({
         "id": id,
         "name": name,
         "vendor": "Custom",
         "url": format!("http://127.0.0.1:{relay_port}/v1/chat/completions"),
-        "supportsToolCall": true,
-        "supportsImages": false,
-        "supportsReasoning": false,
+        "supportsToolCall": supports_tool_call,
+        "supportsImages": supports_images,
+        "supportsReasoning": supports_reasoning,
         "useCustomProtocol": true,
         "maxInputTokens": max_input_tokens,
         "maxOutputTokens": max_output_tokens,
     });
+    if only_reasoning {
+        entry["onlyReasoning"] = Value::Bool(true);
+    }
+    if supports_reasoning {
+        if let Some(r) = meta.and_then(|m| m.reasoning.as_ref()) {
+            let mut reasoning = serde_json::Map::new();
+            let default_effort = r
+                .default_effort
+                .clone()
+                .or_else(|| (r.supported_efforts.len() == 1).then(|| r.supported_efforts[0].clone()));
+            if let Some(effort) = default_effort {
+                reasoning.insert("defaultEffort".to_string(), Value::String(effort));
+            }
+            if !r.supported_efforts.is_empty() {
+                reasoning.insert(
+                    "supportedEfforts".to_string(),
+                    serde_json::json!(r.supported_efforts),
+                );
+            }
+            // 与 WorkBuddy 自身写回格式一致：只有「不允许关闭思考」才显式写 false。
+            if r.can_disable_thinking == Some(false) {
+                reasoning.insert("canDisableThinking".to_string(), Value::Bool(false));
+            }
+            if !reasoning.is_empty() {
+                entry["reasoning"] = Value::Object(reasoning);
+            }
+        }
+    }
     if draft.include_api_key {
         entry["apiKey"] = Value::String(relay_token.to_string());
     }
@@ -452,17 +575,30 @@ fn backup_before_write(
     }
 }
 
-fn validate_removable<'a>(entry: &'a Value, expected_url: &str) -> Result<&'a str, String> {
-    let Some(url) = entry.get("url").and_then(Value::as_str) else {
-        return Err(EXTERNAL_REFUSE_ERR.to_string());
-    };
-    if !is_loopback_url(url) {
-        return Err(EXTERNAL_REFUSE_ERR.to_string());
+fn validate_removable_with(
+    entry: &Value,
+    expected_url: &str,
+    allow_external: bool,
+) -> Result<String, String> {
+    if !allow_external {
+        let Some(url) = entry.get("url").and_then(Value::as_str) else {
+            return Err(EXTERNAL_REFUSE_ERR.to_string());
+        };
+        if !is_loopback_url(url) {
+            return Err(EXTERNAL_REFUSE_ERR.to_string());
+        }
+        if url != expected_url {
+            return Err(CHANGED_URL_ERR.to_string());
+        }
+        return Ok(url.to_string());
     }
-    if url != expected_url {
-        return Err(CHANGED_URL_ERR.to_string());
+    // 显式允许删除外部条目：仍要求 expected_url 与文件当前值一致，防并发修改误删。
+    match entry.get("url").and_then(Value::as_str) {
+        Some(url) if url == expected_url => Ok(url.to_string()),
+        Some(_) => Err(CHANGED_URL_ERR.to_string()),
+        None if expected_url.is_empty() => Ok(String::new()),
+        None => Err(CHANGED_URL_ERR.to_string()),
     }
-    Ok(url)
 }
 
 /// 新增/更新指向本机接口的条目；同 id 的本机旧条目视为更新，外部同 id 条目拒绝覆盖。
@@ -481,6 +617,13 @@ pub fn add_relay_model(
     if id.chars().count() > 128 || id.chars().any(char::is_control) {
         return Err("模型名不合法".to_string());
     }
+    if [draft.max_input_tokens, draft.max_output_tokens]
+        .into_iter()
+        .flatten()
+        .any(|n| n > MAX_TOKEN_LIMIT)
+    {
+        return Err(INVALID_LIMIT_ERR.to_string());
+    }
 
     let (mut root, original_bytes) = match read_json_file(path)? {
         Some((root, bytes)) => (root, Some(bytes)),
@@ -491,7 +634,41 @@ pub fn add_relay_model(
         return Err(UNKNOWN_SHAPE_ERR.to_string());
     }
 
-    let entry = build_relay_entry(draft, relay_port, relay_token, meta);
+    // 更新同 id 的本机旧条目时，未显式指定上限则沿用条目里已有的上限
+    // （保留用户之前在管理模块里手动选过的上下文长度，不被官方默认值覆盖）。
+    let mut effective_draft = draft.clone();
+    let existing_entry = match shape {
+        FileShape::Array => root
+            .as_array()
+            .and_then(|array| array.iter().find(|item| relay_entry_matches(item, &id))),
+        FileShape::ObjectArray => object_array_key(&root)
+            .and_then(|key| root.as_object().and_then(|map| map.get(key)))
+            .and_then(Value::as_array)
+            .and_then(|array| array.iter().find(|item| relay_entry_matches(item, &id))),
+        FileShape::ObjectMap => root.as_object().and_then(|map| map.get(&id)),
+        FileShape::Unknown => None,
+    };
+    if let Some(existing) = existing_entry {
+        if existing
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(is_loopback_url)
+        {
+            if effective_draft.max_input_tokens.is_none() {
+                effective_draft.max_input_tokens = existing
+                    .get("maxInputTokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0);
+            }
+            if effective_draft.max_output_tokens.is_none() {
+                effective_draft.max_output_tokens = existing
+                    .get("maxOutputTokens")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0);
+            }
+        }
+    }
+    let entry = build_relay_entry(&effective_draft, relay_port, relay_token, meta);
     let url = entry
         .get("url")
         .and_then(Value::as_str)
@@ -575,6 +752,36 @@ pub fn add_relay_model(
         action,
         max_input_tokens,
         max_output_tokens,
+        supports_reasoning: entry
+            .get("supportsReasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        only_reasoning: entry
+            .get("onlyReasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_images: entry
+            .get("supportsImages")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_tool_call: entry
+            .get("supportsToolCall")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        reasoning_efforts: entry
+            .pointer("/reasoning/supportedEfforts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        default_effort: entry
+            .pointer("/reasoning/defaultEffort")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -584,6 +791,28 @@ pub fn remove_relay_model(
     backup_dir: &Path,
     id: &str,
     expected_url: &str,
+) -> Result<RemoveOutcome, String> {
+    remove_entry_inner(path, backup_dir, id, expected_url, false)
+}
+
+/// 管理模块删除入口：`allow_external=true` 时允许删除指向外部网关的条目
+/// （仍要求 expected_url 与文件当前值一致，写前备份，不碰其它条目）。
+pub fn remove_models_file_entry(
+    path: &Path,
+    backup_dir: &Path,
+    id: &str,
+    expected_url: &str,
+    allow_external: bool,
+) -> Result<RemoveOutcome, String> {
+    remove_entry_inner(path, backup_dir, id, expected_url, allow_external)
+}
+
+fn remove_entry_inner(
+    path: &Path,
+    backup_dir: &Path,
+    id: &str,
+    expected_url: &str,
+    allow_external: bool,
 ) -> Result<RemoveOutcome, String> {
     let id = id.trim();
     let (mut root, raw_bytes) = match read_json_file(path) {
@@ -607,7 +836,7 @@ pub fn remove_relay_model(
             let Some(index) = array.iter().position(|item| relay_entry_matches(item, id)) else {
                 return Err(NOT_FOUND_ERR.to_string());
             };
-            let url = validate_removable(&array[index], expected_url)?.to_string();
+            let url = validate_removable_with(&array[index], expected_url, allow_external)?;
             (RemoveTarget::ArrayIndex(index), url)
         }
         FileShape::ObjectArray => {
@@ -620,7 +849,7 @@ pub fn remove_relay_model(
             let Some(index) = array.iter().position(|item| relay_entry_matches(item, id)) else {
                 return Err(NOT_FOUND_ERR.to_string());
             };
-            let url = validate_removable(&array[index], expected_url)?.to_string();
+            let url = validate_removable_with(&array[index], expected_url, allow_external)?;
             (RemoveTarget::ObjectArrayIndex(index), url)
         }
         FileShape::ObjectMap => {
@@ -628,7 +857,7 @@ pub fn remove_relay_model(
             let Some(entry) = map.get(id) else {
                 return Err(NOT_FOUND_ERR.to_string());
             };
-            let url = validate_removable(entry, expected_url)?.to_string();
+            let url = validate_removable_with(entry, expected_url, allow_external)?;
             (RemoveTarget::MapKey(id.to_string()), url)
         }
         FileShape::Unknown => return Err(UNKNOWN_SHAPE_ERR.to_string()),
@@ -657,16 +886,316 @@ pub fn remove_relay_model(
     })
 }
 
-fn classify_entry(entry: &Value, id: &str, relay_port: u16) -> Option<ModelsFileEntry> {
-    let url = entry.get("url").and_then(Value::as_str)?;
-    let managed = is_managed_relay_url(url, relay_port);
-    let loopback = is_loopback_url(url);
-    if !managed && !loopback {
+enum EntryTarget {
+    ArrayIndex(usize),
+    ObjectArrayIndex(usize),
+    MapKey(String),
+}
+
+fn locate_entry_target(root: &Value, shape: FileShape, id: &str) -> Result<EntryTarget, String> {
+    match shape {
+        FileShape::Array => {
+            let array = root
+                .as_array()
+                .ok_or_else(|| UNKNOWN_SHAPE_ERR.to_string())?;
+            let index = array
+                .iter()
+                .position(|item| relay_entry_matches(item, id))
+                .ok_or_else(|| NOT_FOUND_ERR.to_string())?;
+            Ok(EntryTarget::ArrayIndex(index))
+        }
+        FileShape::ObjectArray => {
+            let key = object_array_key(root).ok_or_else(|| UNKNOWN_SHAPE_ERR.to_string())?;
+            let array = root
+                .as_object()
+                .and_then(|map| map.get(key))
+                .and_then(Value::as_array)
+                .ok_or_else(|| UNKNOWN_SHAPE_ERR.to_string())?;
+            let index = array
+                .iter()
+                .position(|item| relay_entry_matches(item, id))
+                .ok_or_else(|| NOT_FOUND_ERR.to_string())?;
+            Ok(EntryTarget::ObjectArrayIndex(index))
+        }
+        FileShape::ObjectMap => {
+            let map = root
+                .as_object()
+                .ok_or_else(|| UNKNOWN_SHAPE_ERR.to_string())?;
+            if !map.contains_key(id) {
+                return Err(NOT_FOUND_ERR.to_string());
+            }
+            Ok(EntryTarget::MapKey(id.to_string()))
+        }
+        FileShape::Unknown => Err(UNKNOWN_SHAPE_ERR.to_string()),
+    }
+}
+
+fn entry_target_ref<'a>(
+    root: &'a Value,
+    shape: FileShape,
+    target: &EntryTarget,
+) -> Option<&'a Value> {
+    match (shape, target) {
+        (FileShape::Array, EntryTarget::ArrayIndex(index)) => root.as_array()?.get(*index),
+        (FileShape::ObjectArray, EntryTarget::ObjectArrayIndex(index)) => object_array_key(root)
+            .and_then(|key| root.as_object()?.get(key))
+            .and_then(Value::as_array)?
+            .get(*index),
+        (FileShape::ObjectMap, EntryTarget::MapKey(key)) => root.as_object()?.get(key),
+        _ => None,
+    }
+}
+
+fn entry_target_mut<'a>(
+    root: &'a mut Value,
+    shape: FileShape,
+    target: &EntryTarget,
+) -> Option<&'a mut Value> {
+    match (shape, target) {
+        (FileShape::Array, EntryTarget::ArrayIndex(index)) => root.as_array_mut()?.get_mut(*index),
+        (FileShape::ObjectArray, EntryTarget::ObjectArrayIndex(index)) => {
+            let key = object_array_key(root)?;
+            root.as_object_mut()?
+                .get_mut(key)?
+                .as_array_mut()?
+                .get_mut(*index)
+        }
+        (FileShape::ObjectMap, EntryTarget::MapKey(key)) => {
+            root.as_object_mut()?.get_mut(key)
+        }
+        _ => None,
+    }
+}
+
+fn apply_limit_patch(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Option<u64>,
+) -> Result<(), String> {
+    match value {
+        None => {}
+        Some(0) => {
+            obj.remove(key);
+        }
+        Some(n) if n <= MAX_TOKEN_LIMIT => {
+            obj.insert(key.to_string(), Value::Number(n.into()));
+        }
+        Some(_) => return Err(INVALID_LIMIT_ERR.to_string()),
+    }
+    Ok(())
+}
+
+fn normalize_efforts(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let text = item.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.chars().count() > 32 || text.chars().any(char::is_control) {
+            return Err(INVALID_EFFORT_ERR.to_string());
+        }
+        if !out.iter().any(|existing| existing == text) {
+            out.push(text.to_string());
+        }
+    }
+    if out.len() > 16 {
+        return Err(INVALID_EFFORT_ERR.to_string());
+    }
+    Ok(out)
+}
+
+/// 管理模块「编辑条目」：仅改白名单字段（名称、上下文/输出上限、能力开关与思考档位），
+/// apiKey/url/其它未知字段原样保留；写前备份，改后按原形状写回。
+pub fn update_models_file_entry(
+    path: &Path,
+    backup_dir: &Path,
+    patch: &EntrySettingsPatch,
+) -> Result<UpdateOutcome, String> {
+    let id = patch.id.trim().to_string();
+    if id.is_empty() {
+        return Err("模型名不能为空".to_string());
+    }
+    let (mut root, raw_bytes) = match read_json_file(path)? {
+        Some((root, bytes)) => (root, bytes),
+        None => return Err("未找到 models.json".to_string()),
+    };
+    let shape = detect_shape(&root);
+    if shape == FileShape::Unknown {
+        return Err(UNKNOWN_SHAPE_ERR.to_string());
+    }
+    let target = locate_entry_target(&root, shape, &id)?;
+    let (existing_url, is_object) = {
+        let existing =
+            entry_target_ref(&root, shape, &target).ok_or_else(|| NOT_FOUND_ERR.to_string())?;
+        (
+            existing
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            existing.is_object(),
+        )
+    };
+    if existing_url != patch.expected_url {
+        return Err(CHANGED_URL_UPDATE_ERR.to_string());
+    }
+    if !is_object {
+        return Err("该条目不是对象，无法编辑".to_string());
+    }
+
+    let entry = entry_target_mut(&mut root, shape, &target)
+        .ok_or_else(|| NOT_FOUND_ERR.to_string())?;
+    let obj = entry
+        .as_object_mut()
+        .ok_or_else(|| "该条目不是对象，无法编辑".to_string())?;
+    if let Some(raw_name) = &patch.name {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            obj.remove("name");
+        } else {
+            if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                return Err("显示名称不合法".to_string());
+            }
+            obj.insert("name".to_string(), Value::String(trimmed.to_string()));
+        }
+    }
+    apply_limit_patch(obj, "maxInputTokens", patch.max_input_tokens)?;
+    apply_limit_patch(obj, "maxOutputTokens", patch.max_output_tokens)?;
+    if let Some(b) = patch.supports_tool_call {
+        obj.insert("supportsToolCall".to_string(), Value::Bool(b));
+    }
+    if let Some(b) = patch.supports_images {
+        obj.insert("supportsImages".to_string(), Value::Bool(b));
+    }
+    if let Some(b) = patch.supports_reasoning {
+        obj.insert("supportsReasoning".to_string(), Value::Bool(b));
+    }
+    let final_supports_reasoning = patch
+        .supports_reasoning
+        .or_else(|| obj.get("supportsReasoning").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if !final_supports_reasoning {
+        // 关闭思考时同步移除仅思考与档位块，避免客户端看到互相矛盾的配置。
+        obj.remove("onlyReasoning");
+        obj.remove("reasoning");
+    } else {
+        if let Some(b) = patch.only_reasoning {
+            if b {
+                obj.insert("onlyReasoning".to_string(), Value::Bool(true));
+            } else {
+                obj.remove("onlyReasoning");
+            }
+        }
+        if let Some(r) = &patch.reasoning {
+            let efforts = normalize_efforts(&r.supported_efforts)?;
+            let default_effort = r
+                .default_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(d) = default_effort {
+                if d.chars().count() > 32 || d.chars().any(char::is_control) {
+                    return Err(INVALID_EFFORT_ERR.to_string());
+                }
+                if !efforts.iter().any(|e| e == d) {
+                    return Err("默认思考档位必须属于支持的思考档位".to_string());
+                }
+            }
+            let mut block = serde_json::Map::new();
+            if let Some(d) = default_effort {
+                block.insert("defaultEffort".to_string(), Value::String(d.to_string()));
+            }
+            if !efforts.is_empty() {
+                block.insert("supportedEfforts".to_string(), serde_json::json!(efforts));
+            }
+            if r.can_disable_thinking == Some(false) {
+                block.insert("canDisableThinking".to_string(), Value::Bool(false));
+            }
+            if block.is_empty() {
+                obj.remove("reasoning");
+            } else {
+                obj.insert("reasoning".to_string(), Value::Object(block));
+            }
+        }
+    }
+
+    let backup_path = Some(
+        backup_models_file(backup_dir, &raw_bytes)
+            .map_err(|e| format!("备份 models.json 失败，未做任何修改：{e}"))?,
+    );
+    write_models_root(path, &root)?;
+    Ok(UpdateOutcome {
+        backup_path,
+        id,
+        url: existing_url,
+    })
+}
+
+fn entry_limit(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|f| f.is_finite() && *f > 0.0 && f.fract() == 0.0).map(|f| f as u64))?;
+    (n > 0).then_some(n)
+}
+
+fn parse_entry_reasoning(value: Option<&Value>) -> Option<OfficialReasoning> {
+    let obj = value?.as_object()?;
+    let mut supported: Vec<String> = Vec::new();
+    if let Some(items) = obj.get("supportedEfforts").and_then(Value::as_array) {
+        for item in items {
+            let Some(level) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !supported.iter().any(|existing| existing == level) {
+                supported.push(level.to_string());
+            }
+        }
+    }
+    let default_effort = obj
+        .get("defaultEffort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let fixed_effort = obj
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if supported.is_empty() {
+        if let Some(level) = fixed_effort.as_deref() {
+            supported.push(level.to_string());
+        }
+    }
+    let default_effort = default_effort
+        .or(fixed_effort)
+        .or_else(|| (supported.len() == 1).then(|| supported[0].clone()));
+    let can_disable_thinking = obj.get("canDisableThinking").and_then(Value::as_bool);
+    if supported.is_empty() && default_effort.is_none() && can_disable_thinking.is_none() {
         return None;
     }
+    Some(OfficialReasoning {
+        supported_efforts: supported,
+        default_effort,
+        can_disable_thinking,
+    })
+}
+
+fn classify_entry(entry: &Value, id: &str, relay_port: u16) -> Option<ModelsFileEntry> {
+    let obj = entry.as_object()?;
+    let url = obj.get("url").and_then(Value::as_str).unwrap_or("");
+    let managed = is_managed_relay_url(url, relay_port);
+    let loopback = is_loopback_url(url);
     Some(ModelsFileEntry {
         id: id.to_string(),
-        name: entry
+        name: obj
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_string),
@@ -674,15 +1203,24 @@ fn classify_entry(entry: &Value, id: &str, relay_port: u16) -> Option<ModelsFile
         managed,
         loopback,
         api_key_format: entry_api_key_format(entry).to_string(),
+        vendor: obj
+            .get("vendor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        max_input_tokens: entry_limit(obj.get("maxInputTokens")),
+        max_output_tokens: entry_limit(obj.get("maxOutputTokens")),
+        supports_reasoning: obj.get("supportsReasoning").and_then(Value::as_bool),
+        only_reasoning: obj.get("onlyReasoning").and_then(Value::as_bool),
+        supports_images: obj.get("supportsImages").and_then(Value::as_bool),
+        supports_tool_call: obj.get("supportsToolCall").and_then(Value::as_bool),
+        reasoning: parse_entry_reasoning(obj.get("reasoning")),
+        use_custom_protocol: obj.get("useCustomProtocol").and_then(Value::as_bool),
     })
 }
 
-fn collect_array_entries(
-    array: &[Value],
-    relay_port: u16,
-    entries: &mut Vec<ModelsFileEntry>,
-    external_count: &mut usize,
-) {
+fn collect_array_entries(array: &[Value], relay_port: u16, entries: &mut Vec<ModelsFileEntry>) {
     for item in array {
         let id = item
             .get("id")
@@ -690,12 +1228,10 @@ fn collect_array_entries(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let Some(id) = id else {
-            *external_count += 1;
             continue;
         };
-        match classify_entry(item, id, relay_port) {
-            Some(entry) => entries.push(entry),
-            None => *external_count += 1,
+        if let Some(entry) = classify_entry(item, id, relay_port) {
+            entries.push(entry);
         }
     }
 }
@@ -734,12 +1270,11 @@ pub fn inspect_models_file(path: &Path, relay_port: u16) -> Result<ModelsFileOve
     };
 
     let shape = detect_shape(&root);
-    let mut entries = Vec::new();
-    let mut external_count = 0usize;
+    let mut all_entries = Vec::new();
     let total_entries = match shape {
         FileShape::Array => {
             let array = root.as_array().map(Vec::as_slice).unwrap_or(&[]);
-            collect_array_entries(array, relay_port, &mut entries, &mut external_count);
+            collect_array_entries(array, relay_port, &mut all_entries);
             array.len()
         }
         FileShape::ObjectArray => {
@@ -748,7 +1283,7 @@ pub fn inspect_models_file(path: &Path, relay_port: u16) -> Result<ModelsFileOve
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            collect_array_entries(array, relay_port, &mut entries, &mut external_count);
+            collect_array_entries(array, relay_port, &mut all_entries);
             array.len()
         }
         FileShape::ObjectMap => {
@@ -756,18 +1291,22 @@ pub fn inspect_models_file(path: &Path, relay_port: u16) -> Result<ModelsFileOve
             for (key, item) in map {
                 let id = key.trim();
                 if id.is_empty() {
-                    external_count += 1;
                     continue;
                 }
-                match classify_entry(item, id, relay_port) {
-                    Some(entry) => entries.push(entry),
-                    None => external_count += 1,
+                if let Some(entry) = classify_entry(item, id, relay_port) {
+                    all_entries.push(entry);
                 }
             }
             map.len()
         }
         FileShape::Unknown => 0,
     };
+    let entries: Vec<ModelsFileEntry> = all_entries
+        .iter()
+        .filter(|entry| entry.loopback)
+        .cloned()
+        .collect();
+    let external_count = total_entries.saturating_sub(entries.len());
     let shape_str = match shape {
         FileShape::Array => "array",
         FileShape::ObjectArray => "object-array",
@@ -781,6 +1320,7 @@ pub fn inspect_models_file(path: &Path, relay_port: u16) -> Result<ModelsFileOve
         error: None,
         total_entries,
         entries,
+        all_entries,
         external_count,
         relay_port,
     })
@@ -788,6 +1328,7 @@ pub fn inspect_models_file(path: &Path, relay_port: u16) -> Result<ModelsFileOve
 
 #[cfg(test)]
 mod tests {
+    use super::super::official_models::OfficialReasoning;
     use super::*;
     use serde_json::json;
 
@@ -805,6 +1346,8 @@ mod tests {
             id: id.to_string(),
             name: name.map(str::to_string),
             include_api_key,
+            max_input_tokens: None,
+            max_output_tokens: None,
         }
     }
 
@@ -963,6 +1506,12 @@ mod tests {
             credits: None,
             max_input_tokens: Some(200_000),
             max_output_tokens: Some(16_000),
+            supports_reasoning: None,
+            only_reasoning: None,
+            supports_images: None,
+            supports_tool_call: None,
+            reasoning: None,
+            context_window: None,
         };
         let with_meta = build_relay_entry(&draft("x", None, true), 17891, "SENTINEL-KEY", Some(&meta));
         assert_eq!(with_meta["id"], "x");
@@ -975,6 +1524,8 @@ mod tests {
         assert_eq!(with_meta["supportsToolCall"], true);
         assert_eq!(with_meta["supportsImages"], false);
         assert_eq!(with_meta["supportsReasoning"], false);
+        assert!(with_meta.get("onlyReasoning").is_none());
+        assert!(with_meta.get("reasoning").is_none());
         assert_eq!(with_meta["useCustomProtocol"], true);
         assert_eq!(with_meta["maxInputTokens"], 200_000);
         assert_eq!(with_meta["maxOutputTokens"], 16_000);
@@ -985,6 +1536,90 @@ mod tests {
         assert_eq!(no_meta["maxInputTokens"], 128_000);
         assert_eq!(no_meta["maxOutputTokens"], 8_192);
         assert!(no_meta.get("apiKey").is_none());
+    }
+
+    #[test]
+    fn build_relay_entry_writes_official_capabilities_and_reasoning() {
+        let sg = OfficialModel {
+            id: "deepseek-v4.1-flash-sg".into(),
+            name: Some("DeepSeek-V4.1-Flash".into()),
+            credits: Some(0.11),
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(128_000),
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            supports_images: Some(true),
+            supports_tool_call: Some(true),
+            reasoning: Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: None,
+            }),
+            context_window: None,
+        };
+        let entry = build_relay_entry(&draft("deepseek-v4.1-flash-sg", Some("DeepSeek-V4.1-Flash"), true), 17891, "SENTINEL-KEY", Some(&sg));
+        assert_eq!(entry["supportsToolCall"], true);
+        assert_eq!(entry["supportsImages"], true);
+        assert_eq!(entry["supportsReasoning"], true);
+        assert_eq!(entry["onlyReasoning"], true);
+        assert_eq!(
+            entry["reasoning"],
+            json!({"defaultEffort": "high", "supportedEfforts": ["low", "high", "max"]})
+        );
+        assert_eq!(entry["maxInputTokens"], 1_000_000);
+        assert_eq!(entry["maxOutputTokens"], 128_000);
+        // 官方未给 canDisableThinking 时不写该键（WorkBuddy 默认允许关闭思考）。
+
+        // 官方明确 canDisableThinking=false → 显式写 false；onlyReasoning=false / supportsImages=false / supportsToolCall=false 照写。
+        let locked = OfficialModel {
+            supports_reasoning: Some(true),
+            only_reasoning: Some(false),
+            supports_images: Some(false),
+            supports_tool_call: Some(false),
+            reasoning: Some(OfficialReasoning {
+                supported_efforts: vec!["low".into()],
+                default_effort: Some("low".into()),
+                can_disable_thinking: Some(false),
+            }),
+            ..sg.clone()
+        };
+        let entry = build_relay_entry(&draft("m", None, false), 17891, "SENTINEL-KEY", Some(&locked));
+        assert_eq!(entry["supportsToolCall"], false);
+        assert_eq!(entry["supportsImages"], false);
+        assert_eq!(entry["supportsReasoning"], true);
+        assert!(entry.get("onlyReasoning").is_none());
+        assert_eq!(
+            entry["reasoning"],
+            json!({"defaultEffort": "low", "supportedEfforts": ["low"], "canDisableThinking": false})
+        );
+
+        // 官方 supportsReasoning=true 但没给 reasoning 块：只写 supportsReasoning，不凭空造档位。
+        let bare = OfficialModel {
+            id: "default-1.1".into(),
+            name: None,
+            credits: None,
+            max_input_tokens: Some(200_000),
+            max_output_tokens: None,
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            supports_images: Some(true),
+            supports_tool_call: Some(true),
+            reasoning: None,
+            context_window: None,
+        };
+        let entry = build_relay_entry(&draft("default-1.1", None, false), 17891, "SENTINEL-KEY", Some(&bare));
+        assert_eq!(entry["supportsReasoning"], true);
+        assert_eq!(entry["onlyReasoning"], true);
+        assert!(entry.get("reasoning").is_none());
+        assert_eq!(entry["maxOutputTokens"], 8_192);
+
+        // 无官方元数据：保守默认（工具开、图片关、思考关、无 reasoning）。
+        let entry = build_relay_entry(&draft("unknown", None, false), 17891, "SENTINEL-KEY", None);
+        assert_eq!(entry["supportsToolCall"], true);
+        assert_eq!(entry["supportsImages"], false);
+        assert_eq!(entry["supportsReasoning"], false);
+        assert!(entry.get("onlyReasoning").is_none());
+        assert!(entry.get("reasoning").is_none());
     }
 
     #[test]
@@ -1382,6 +2017,392 @@ mod tests {
         let text = serde_json::to_string(&overview).unwrap();
         assert!(!text.contains("SENTINEL-KEY"), "{text}");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn add_then_rewrite_with_official_meta_upgrades_loopback_entry_in_place() {
+        let dir = temp_dir("meta-upgrade");
+        let path = dir.join("models.json");
+        let backup_dir = dir.join("backups");
+        let meta = OfficialModel {
+            id: "deepseek-v4.1-flash-sg".into(),
+            name: Some("DeepSeek-V4.1-Flash".into()),
+            credits: Some(0.11),
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(128_000),
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            supports_images: Some(true),
+            supports_tool_call: Some(true),
+            reasoning: Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: None,
+            }),
+            context_window: None,
+        };
+        // 旧版（0.2.7）写出的条目：没有思考/图片/仅思考字段。
+        let old = json!({
+            "id": "deepseek-v4.1-flash-sg",
+            "name": "DeepSeek-V4.1-Flash",
+            "vendor": "Custom",
+            "url": "http://127.0.0.1:17891/v1/chat/completions",
+            "supportsToolCall": true,
+            "supportsImages": false,
+            "supportsReasoning": false,
+            "useCustomProtocol": true,
+            "maxInputTokens": 1000000,
+            "maxOutputTokens": 128000
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&json!([old])).unwrap() + "\n").unwrap();
+
+        let outcome = add_relay_model(
+            &path,
+            &backup_dir,
+            &draft("deepseek-v4.1-flash-sg", Some("DeepSeek-V4.1-Flash"), false),
+            17891,
+            "tok",
+            Some(&meta),
+        )
+        .unwrap();
+        assert_eq!(outcome.action, "updated");
+        assert!(outcome.supports_reasoning);
+        assert!(outcome.only_reasoning);
+        assert!(outcome.supports_images);
+        assert!(outcome.supports_tool_call);
+        assert_eq!(outcome.reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(outcome.default_effort.as_deref(), Some("high"));
+        assert!(outcome.backup_path.is_some());
+
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let items = root.as_array().unwrap();
+        assert_eq!(items.len(), 1, "同 id 回环条目应原位更新而不是追加");
+        let entry = &items[0];
+        assert_eq!(entry["supportsReasoning"], true);
+        assert_eq!(entry["onlyReasoning"], true);
+        assert_eq!(entry["supportsImages"], true);
+        assert_eq!(
+            entry["reasoning"],
+            json!({"defaultEffort": "high", "supportedEfforts": ["low", "high", "max"]})
+        );
+        assert!(entry.get("apiKey").is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn empty_patch(id: &str, expected_url: &str) -> EntrySettingsPatch {
+        EntrySettingsPatch {
+            id: id.to_string(),
+            expected_url: expected_url.to_string(),
+            name: None,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            supports_tool_call: None,
+            supports_images: None,
+            supports_reasoning: None,
+            only_reasoning: None,
+            reasoning: None,
+        }
+    }
+
+    #[test]
+    fn add_draft_limit_override_and_preserve_on_rewrite() {
+        let dir = temp_dir("limit-override");
+        let path = dir.join("models.json");
+        let backup_dir = dir.join("backups");
+        let meta = OfficialModel {
+            id: "deepseek-v4.1-flash-sg".into(),
+            name: Some("DeepSeek-V4.1-Flash".into()),
+            credits: Some(0.11),
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(128_000),
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            supports_images: Some(true),
+            supports_tool_call: Some(true),
+            reasoning: Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into(), "max".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: None,
+            }),
+            context_window: None,
+        };
+        // 首次写入显式选择 300K 上下文：覆盖官方 1M，输出上限仍取官方 128K。
+        let chosen = RelayModelDraft {
+            max_input_tokens: Some(300_000),
+            ..draft("deepseek-v4.1-flash-sg", None, true)
+        };
+        let outcome = add_relay_model(&path, &backup_dir, &chosen, 17891, "tok", Some(&meta)).unwrap();
+        assert_eq!(outcome.action, "inserted");
+        assert_eq!(outcome.max_input_tokens, 300_000);
+        assert_eq!(outcome.max_output_tokens, 128_000);
+
+        // 更新配置（不传上限）时沿用已有 300K，不被官方 1M 覆盖。
+        let outcome = add_relay_model(
+            &path,
+            &backup_dir,
+            &draft("deepseek-v4.1-flash-sg", None, true),
+            17891,
+            "tok",
+            Some(&meta),
+        )
+        .unwrap();
+        assert_eq!(outcome.action, "updated");
+        assert_eq!(outcome.max_input_tokens, 300_000);
+        assert_eq!(outcome.max_output_tokens, 128_000);
+
+        // 显式改选 1M 时覆盖。
+        let bigger = RelayModelDraft {
+            max_input_tokens: Some(1_000_000),
+            ..draft("deepseek-v4.1-flash-sg", None, true)
+        };
+        let outcome = add_relay_model(&path, &backup_dir, &bigger, 17891, "tok", Some(&meta)).unwrap();
+        assert_eq!(outcome.max_input_tokens, 1_000_000);
+
+        // 非法值（0 / 超上限）被忽略或拒绝：0 视为未指定 → 回落官方上限；超上限走 update 才拒绝，这里 clamp 到官方。
+        let zero = RelayModelDraft {
+            max_input_tokens: Some(0),
+            ..draft("fresh", None, false)
+        };
+        let outcome = add_relay_model(&path, &backup_dir, &zero, 17891, "tok", None).unwrap();
+        assert_eq!(outcome.max_input_tokens, DEFAULT_MAX_INPUT_TOKENS);
+        // 超上限直接拒绝，不写文件。
+        let before = std::fs::read_to_string(&path).unwrap();
+        let too_big = RelayModelDraft {
+            max_input_tokens: Some(MAX_TOKEN_LIMIT + 1),
+            ..draft("too-big", None, false)
+        };
+        assert!(add_relay_model(&path, &backup_dir, &too_big, 17891, "tok", None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_entry_patches_whitelist_fields_and_preserves_secrets() {
+        let dir = temp_dir("update-entry");
+        let path = dir.join("models.json");
+        let backup_dir = dir.join("backups");
+        let ext = external_entry("ext-1", "SENTINEL-KEY-999");
+        let original = serde_json::to_string_pretty(&json!([
+            ext.clone(),
+            {"id": "relay-1", "name": "旧名", "vendor": "Custom", "url": "http://127.0.0.1:17891/v1/chat/completions", "supportsToolCall": true, "supportsImages": false, "supportsReasoning": false, "maxInputTokens": 1000000, "maxOutputTokens": 128000, "x-extra": "keep"}
+        ]))
+        .unwrap()
+            + "\n";
+        std::fs::write(&path, &original).unwrap();
+
+        // 外部条目改能力/上限/思考档位：apiKey、x-custom、url 原样保留。
+        let patch = EntrySettingsPatch {
+            name: Some("新名字".into()),
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(64_000),
+            supports_tool_call: Some(false),
+            supports_images: Some(true),
+            supports_reasoning: Some(true),
+            only_reasoning: Some(true),
+            reasoning: Some(EntryReasoningPatch {
+                supported_efforts: vec![" low ".into(), "high".into(), "high".into(), "".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: Some(false),
+            }),
+            ..empty_patch("ext-1", "https://ext.example.com/ext-1/v1/chat/completions")
+        };
+        let outcome = update_models_file_entry(&path, &backup_dir, &patch).unwrap();
+        assert!(outcome.backup_path.is_some());
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let updated = &root.as_array().unwrap()[0];
+        assert_eq!(updated["name"], "新名字");
+        assert_eq!(updated["maxInputTokens"], 1_000_000);
+        assert_eq!(updated["maxOutputTokens"], 64_000);
+        assert_eq!(updated["supportsToolCall"], false);
+        assert_eq!(updated["supportsImages"], true);
+        assert_eq!(updated["supportsReasoning"], true);
+        assert_eq!(updated["onlyReasoning"], true);
+        assert_eq!(
+            updated["reasoning"],
+            json!({"defaultEffort": "high", "supportedEfforts": ["low", "high"], "canDisableThinking": false})
+        );
+        // 关键：外部条目的敏感字段与未知字段完全没动。
+        assert_eq!(updated["apiKey"], ext["apiKey"]);
+        assert_eq!(updated["x-custom"], ext["x-custom"]);
+        assert_eq!(updated["url"], ext["url"]);
+        // 另一条条目未被波及。
+        assert_eq!(root.as_array().unwrap()[1]["name"], "旧名");
+
+        // 回环条目：上限传 0 删除键；关思考清掉 onlyReasoning/reasoning；名称传空删除。
+        let patch = EntrySettingsPatch {
+            name: Some("  ".into()),
+            max_input_tokens: Some(0),
+            max_output_tokens: Some(8_192),
+            supports_reasoning: Some(false),
+            only_reasoning: Some(true),
+            reasoning: Some(EntryReasoningPatch {
+                supported_efforts: vec!["low".into()],
+                default_effort: Some("low".into()),
+                can_disable_thinking: None,
+            }),
+            ..empty_patch("relay-1", "http://127.0.0.1:17891/v1/chat/completions")
+        };
+        update_models_file_entry(&path, &backup_dir, &patch).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let relay = &root.as_array().unwrap()[1];
+        assert!(relay.get("name").is_none());
+        assert!(relay.get("maxInputTokens").is_none());
+        assert_eq!(relay["maxOutputTokens"], 8_192);
+        assert_eq!(relay["supportsReasoning"], false);
+        assert!(relay.get("onlyReasoning").is_none());
+        assert!(relay.get("reasoning").is_none());
+        assert_eq!(relay["x-extra"], "keep");
+
+        // 错误路径均不落盘：url 变化、默认档不在支持列表、上限超界、未找到。
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = update_models_file_entry(
+            &path,
+            &backup_dir,
+            &empty_patch("ext-1", "https://other.example.com/v1"),
+        )
+        .unwrap_err();
+        assert!(err.contains("地址已变化"), "{err}");
+        let err = update_models_file_entry(
+            &path,
+            &backup_dir,
+            &EntrySettingsPatch {
+                supports_reasoning: Some(true),
+                reasoning: Some(EntryReasoningPatch {
+                    supported_efforts: vec!["low".into()],
+                    default_effort: Some("max".into()),
+                    can_disable_thinking: None,
+                }),
+                ..empty_patch("ext-1", "https://ext.example.com/ext-1/v1/chat/completions")
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("默认思考档位"), "{err}");
+        let err = update_models_file_entry(
+            &path,
+            &backup_dir,
+            &EntrySettingsPatch {
+                max_input_tokens: Some(MAX_TOKEN_LIMIT + 1),
+                ..empty_patch("ext-1", "https://ext.example.com/ext-1/v1/chat/completions")
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("不合法"), "{err}");
+        assert!(update_models_file_entry(&path, &backup_dir, &empty_patch("no-such", "")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_external_requires_allow_external_and_backs_up() {
+        let dir = temp_dir("delete-entry");
+        let path = dir.join("models.json");
+        let backup_dir = dir.join("backups");
+        let original = serde_json::to_string_pretty(&json!([
+            external_entry("ext-1", "SENTINEL-KEY-999"),
+            {"id": "relay-1", "url": "http://127.0.0.1:17891/v1/chat/completions"},
+            {"id": "no-url", "name": "缺地址"}
+        ]))
+        .unwrap()
+            + "\n";
+        std::fs::write(&path, &original).unwrap();
+
+        // 旧入口与 allow_external=false 都拒绝删外部条目。
+        let err = remove_relay_model(&path, &backup_dir, "ext-1", "https://ext.example.com/ext-1/v1/chat/completions").unwrap_err();
+        assert!(err.contains("外部网关"), "{err}");
+        let err = remove_models_file_entry(&path, &backup_dir, "ext-1", "https://ext.example.com/ext-1/v1/chat/completions", false).unwrap_err();
+        assert!(err.contains("外部网关"), "{err}");
+        // allow_external=true 但 expected_url 不一致 → 拒绝且不写。
+        let err = remove_models_file_entry(&path, &backup_dir, "ext-1", "https://other.example.com/v1", true).unwrap_err();
+        assert!(err.contains("地址已变化"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // 允许后删除外部条目：备份 + 其它条目与未知字段保留。
+        let outcome = remove_models_file_entry(&path, &backup_dir, "ext-1", "https://ext.example.com/ext-1/v1/chat/completions", true).unwrap();
+        assert!(outcome.backup_path.is_some());
+        assert_eq!(outcome.url, "https://ext.example.com/ext-1/v1/chat/completions");
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let ids: Vec<&str> = root.as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["relay-1", "no-url"]);
+
+        // 缺 url 的条目：必须 allow_external=true 且 expected_url=""。
+        assert!(remove_relay_model(&path, &backup_dir, "no-url", "").is_err());
+        remove_models_file_entry(&path, &backup_dir, "no-url", "", true).unwrap();
+        // 回环条目仍可走严格模式删除。
+        remove_relay_model(&path, &backup_dir, "relay-1", "http://127.0.0.1:17891/v1/chat/completions").unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root.as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_all_entries_covers_external_and_exposes_settings_without_api_key() {
+        let dir = temp_dir("all-entries");
+        let path = dir.join("models.json");
+        let doc = json!([
+            {
+                "id": "ext-1",
+                "name": "外部",
+                "vendor": "Custom",
+                "url": "https://ext.example.com/v1/chat/completions",
+                "apiKey": "SENTINEL-KEY-PLAIN",
+                "maxInputTokens": 200000,
+                "maxOutputTokens": 16000,
+                "supportsReasoning": true,
+                "onlyReasoning": false,
+                "supportsImages": true,
+                "supportsToolCall": true,
+                "reasoning": {"supportedEfforts": ["low", "high"], "defaultEffort": "high", "canDisableThinking": false}
+            },
+            {
+                "id": "relay-1",
+                "url": "http://127.0.0.1:17891/v1/chat/completions",
+                "apiKey": "SENTINEL-RELAY-TOKEN",
+                "maxInputTokens": 300000,
+                "supportsReasoning": true,
+                "reasoning": {"effort": "medium"}
+            },
+            {"name": "没有 id 的条目"}
+        ]);
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let overview = inspect_models_file(&path, 17891).unwrap();
+        assert_eq!(overview.total_entries, 3);
+        assert_eq!(overview.entries.len(), 1);
+        assert_eq!(overview.entries[0].id, "relay-1");
+        assert_eq!(overview.external_count, 2);
+        assert_eq!(overview.all_entries.len(), 2);
+        let ext = overview.all_entries.iter().find(|e| e.id == "ext-1").unwrap();
+        assert!(!ext.managed && !ext.loopback);
+        assert_eq!(ext.max_input_tokens, Some(200_000));
+        assert_eq!(ext.max_output_tokens, Some(16_000));
+        assert_eq!(ext.supports_reasoning, Some(true));
+        assert_eq!(ext.only_reasoning, Some(false));
+        assert_eq!(ext.supports_images, Some(true));
+        assert_eq!(ext.supports_tool_call, Some(true));
+        assert_eq!(
+            ext.reasoning,
+            Some(OfficialReasoning {
+                supported_efforts: vec!["low".into(), "high".into()],
+                default_effort: Some("high".into()),
+                can_disable_thinking: Some(false),
+            })
+        );
+        let relay = overview.all_entries.iter().find(|e| e.id == "relay-1").unwrap();
+        assert!(relay.managed && relay.loopback);
+        assert_eq!(relay.max_input_tokens, Some(300_000));
+        assert_eq!(
+            relay.reasoning,
+            Some(OfficialReasoning {
+                supported_efforts: vec!["medium".into()],
+                default_effort: Some("medium".into()),
+                can_disable_thinking: None,
+            })
+        );
+        // 序列化后的 overview 不含任何 apiKey 值。
+        let text = serde_json::to_string(&overview).unwrap();
+        assert!(!text.contains("SENTINEL-KEY-PLAIN"));
+        assert!(!text.contains("SENTINEL-RELAY-TOKEN"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
