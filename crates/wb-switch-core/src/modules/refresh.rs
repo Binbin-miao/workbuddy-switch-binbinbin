@@ -3145,6 +3145,8 @@ mod tests {
         let _serial = crate::modules::at_rest::AT_REST_TEST_MUTEX
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        // 与全 crate 改写 `WB_SWITCH_HOME` 的用例共用同一把进程级串行锁。
+        let _home_lock = crate::modules::config::test_support::lock_home_env().await;
         let _home = RefreshHomeGuard::new("dual-envelope-authority");
         let base = 1_700_000_000_000_i64;
         let env_at = crate::modules::at_rest::seed_test_key_and_envelope("ENV-SESSION-AT");
@@ -3193,6 +3195,8 @@ mod tests {
         let _serial = crate::modules::at_rest::AT_REST_TEST_MUTEX
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        // 与全 crate 改写 `WB_SWITCH_HOME` 的用例共用同一把进程级串行锁。
+        let _home_lock = crate::modules::config::test_support::lock_home_env().await;
         let _home = RefreshHomeGuard::new("undecryptable-envelope-fallback");
         // 预置测试缓存密钥（仅 Windows 需要），确保后续 fake 信封本地解不开、绝不 spawn 子进程。
         #[cfg(windows)]

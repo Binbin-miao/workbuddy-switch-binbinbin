@@ -858,15 +858,11 @@ mod tests {
         }
     }
 
-    /// 环境变量是进程全局的：本文件里有三个用例会临时改写 `WB_SWITCH_HOME`（本组两条 +
-    /// `restore_mirror_backup_reports_lock_conflict_when_held`），用一把测试专用互斥把本组
-    /// 两条串行化，避免彼此把对方占用的锁读成「认证锁冲突」。
-    static HOME_ENV_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_home_env() -> std::sync::MutexGuard<'static, ()> {
-        HOME_ENV_SERIAL
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    /// 环境变量是进程全局的：全 crate 改写 `WB_SWITCH_HOME` 的用例共用 config 的进程级
+    /// 串行锁（本文件两条互斥矩阵用例 + `restore_mirror_backup_reports_lock_conflict_when_held`
+    /// + 其它模块），避免相互把对方临时 HOME 下的锁读成「认证锁冲突」。
+    fn lock_home_env() -> tokio::sync::MutexGuard<'static, ()> {
+        crate::modules::config::test_support::lock_home_env_blocking()
     }
 
     /// 在临时 HOME 下跑一次 `switch_account`，返回 (错误文案, 会话备份根, 认证备份目录, 跑前条目数)。
@@ -890,7 +886,7 @@ mod tests {
         let auth_backup_dir = stores.backup_root();
         let before = entry_count(&transactions);
 
-        // 调用方持有 `HOME_ENV_SERIAL`：`WB_SWITCH_HOME` 在本次调用期间不会被别的用例改写，
+        // 调用方持有 `lock_home_env`：`WB_SWITCH_HOME` 在本次调用期间不会被别的用例改写，
         // 认证锁因此必定空闲（锁路径取自 HOME）。
         let _home = HomeGuard::new(root);
         // 互斥判定在账号解析之前，故意用不存在的 id：证明失败先于任何读账号/备份/写入。

@@ -309,6 +309,7 @@ pub fn local_error_response(
     };
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = (status_code, Json(body)).into_response();
+    resp.extensions_mut().insert(LocalErrorCode(code.to_string()));
     let headers = resp.headers_mut();
     if let Some(secs) = retry_after {
         if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
@@ -320,3 +321,7 @@ pub fn local_error_response(
     }
     resp
 }
+
+/// 本地错误响应携带的机器可读错误码（供 usage 记录等旁路读取，不改变响应体）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalErrorCode(pub String);

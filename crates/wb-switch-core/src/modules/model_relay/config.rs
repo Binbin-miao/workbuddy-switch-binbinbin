@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const MIN_CONCURRENCY: u32 = 1;
@@ -176,7 +176,11 @@ impl RelayConfig {
     }
 }
 
-pub fn resolve_model(requested: &str, cfg: &RelayConfig) -> String {
+pub fn resolve_model_with(
+    requested: &str,
+    cfg: &RelayConfig,
+    official: &BTreeSet<String>,
+) -> String {
     let trimmed = requested.trim();
     if let Some(v) = cfg
         .model_map
@@ -188,6 +192,10 @@ pub fn resolve_model(requested: &str, cfg: &RelayConfig) -> String {
         return v.to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
+    // 官方清单直通：`auto` 即便被手工塞进清单也绝不直通（规则 3 先判 auto）。
+    if lower != "auto" && official.contains(trimmed) {
+        return trimmed.to_string();
+    }
     let prefixed = ["claude", "gpt", "gemini", "o1", "o3", "o4"]
         .iter()
         .any(|p| lower.starts_with(p));
@@ -199,4 +207,8 @@ pub fn resolve_model(requested: &str, cfg: &RelayConfig) -> String {
         return FALLBACK_UPSTREAM_MODEL.to_string();
     }
     trimmed.to_string()
+}
+
+pub fn resolve_model(requested: &str, cfg: &RelayConfig) -> String {
+    resolve_model_with(requested, cfg, &BTreeSet::new())
 }

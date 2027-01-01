@@ -781,7 +781,7 @@ export interface CheckinConfig {
   keepalive_days: number;
   lazy_refresh_hours: number;
   /**
-   * 签到后给每个账号发一条随机对话（点亮额度活跃地图）。
+   * 签到后自动向服务端上报一条活跃事件（点亮额度活跃地图）。
    * 老配置缺这个键时按开启处理，与后端默认一致。
    */
   chat_on_checkin?: boolean;
@@ -1097,8 +1097,8 @@ export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?:
 export interface TokenStatsRequestRow { timestamp: number; model: string; project: string; sessionId: string; title?: string | null; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; thinking: number; total: number; }
 /** 数据源可用性三态：没装 / 装了没数据 / 有数据。 */
 export type TokenStatsAvailability = "ready" | "no-data" | "not-installed";
-/** `workbuddy-ai` 为国际版本地数据源，与国内版分开统计，数据源缺失时为空集；`codebuddy-jetbrains` 为 JetBrains 插件会话。 */
-export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "codebuddy-ide" | "codebuddy-jetbrains"; availability: TokenStatsAvailability; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; /** 仅 CodeBuddy CLI 来源返回的最近请求明细；旧后端或缺失时按空数组处理。 */ requests?: TokenStatsRequestRow[]; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
+/** `workbuddy-ai` 为国际版本地数据源，与国内版分开统计，数据源缺失时为空集；`codebuddy-jetbrains` 为 JetBrains 插件会话；`local-relay` 为接口转换调用记录。 */
+export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "codebuddy-ide" | "codebuddy-jetbrains" | "local-relay"; availability: TokenStatsAvailability; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; /** 最近请求明细：`codebuddy-cli` 与 `local-relay` 来源恒返回；其他来源与旧后端缺失时按空数组处理。 */ requests?: TokenStatsRequestRow[]; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
 export interface TokenStatistics { generatedAt: number; rangeDays?: number | null; sources: TokenStatsSource[]; }
 
 export interface CodeBuddyCliStatus {
@@ -1663,4 +1663,72 @@ export interface ModelRelayConfigPatch {
 export interface ModelRelayTestResult {
   ok: boolean;
   models: number;
+}
+
+/** 官方清单单条模型（`name`/`credits`/上限缺省时后端省略该键）。 */
+export interface ModelRelayOfficialModel {
+  id: string;
+  name?: string | null;
+  credits?: number | null;
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+}
+
+/** `model_relay_official_models` 返回：业务失败不抛错，而用 `source`/`error` 表达。 */
+export interface ModelRelayOfficialModels {
+  variant: "cn" | "ai" | null;
+  models: ModelRelayOfficialModel[];
+  fetchedAt: number | null;
+  source: "live" | "cache" | "stale" | "none";
+  error: string | null;
+  ttlSeconds: number;
+}
+
+export type RelayModelsFileShape =
+  | "array"
+  | "object-array"
+  | "object-map"
+  | "missing"
+  | "invalid"
+  | "unknown";
+
+export interface RelayModelsFileEntry {
+  id: string;
+  name?: string | null;
+  url: string;
+  managed: boolean;
+  loopback: boolean;
+  apiKeyFormat: "encrypted" | "plaintext" | "missing";
+}
+
+/** `model_relay_models_file_overview` 返回；任何字段都不含 apiKey 值，只含形态枚举。 */
+export interface RelayModelsFileOverview {
+  path: string;
+  exists: boolean;
+  shape: RelayModelsFileShape;
+  error: string | null;
+  totalEntries: number;
+  entries: RelayModelsFileEntry[];
+  externalCount: number;
+  relayPort: number;
+}
+
+export interface RelayModelsFileAddResult {
+  backupPath: string | null;
+  written: {
+    id: string;
+    url: string;
+    apiKeyFormat: "plaintext" | "omitted";
+    action: "inserted" | "updated";
+    maxInputTokens: number;
+    maxOutputTokens: number;
+  };
+  nextStep: string;
+  overview: RelayModelsFileOverview;
+}
+
+export interface RelayModelsFileRemoveResult {
+  backupPath: string | null;
+  removed: { id: string; url: string };
+  overview: RelayModelsFileOverview;
 }

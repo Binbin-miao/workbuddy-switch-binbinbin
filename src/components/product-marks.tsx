@@ -215,6 +215,38 @@ export function JetbrainsMark({ size = 32, className }: MarkProps) {
   );
 }
 
+/**
+ * 「接口转换」来源标记：两条反向箭头，表示请求经本机兼容接口转发给上游再返回。
+ */
+export function RelayMark({ size = 32, className }: MarkProps) {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center rounded-[22%] border border-white/10 bg-zinc-950 text-zinc-50 shadow-sm",
+        className,
+      )}
+      style={{ width: size, height: size }}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="size-[72%]"
+        aria-hidden
+      >
+        <path d="M4 8h14" />
+        <path d="M14 4l4 4-4 4" />
+        <path d="M20 16H6" />
+        <path d="M10 12l-4 4 4 4" />
+      </svg>
+    </span>
+  );
+}
+
 export function StatusDot({ on, className }: { on: boolean; className?: string }) {
   return (
     <span

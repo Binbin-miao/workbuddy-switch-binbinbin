@@ -1,17 +1,26 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { AlertTriangle, Check, Copy, Eye, EyeOff, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import { AlertTriangle, Check, Copy, Eye, EyeOff, Loader2, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import * as api from "@/lib/api";
-import type { AccountMeta, ModelRelayConfigPatch, ModelRelayStatus } from "@/lib/types";
+import type {
+  AccountMeta,
+  ModelRelayConfigPatch,
+  ModelRelayOfficialModels,
+  ModelRelayStatus,
+  RelayModelsFileEntry,
+  RelayModelsFileOverview,
+  RelayModelsFileShape,
+} from "@/lib/types";
 
 interface FormDraft {
   port: string;
@@ -22,6 +31,15 @@ interface FormDraft {
   autoStart: boolean;
   scrub11128: boolean;
   retry11128: boolean;
+}
+
+interface LastWrite {
+  backupPath: string | null;
+  message: string;
+  id: string;
+  url: string;
+  maxInputTokens: number;
+  maxOutputTokens: number;
 }
 
 function draftFromStatus(s: ModelRelayStatus): FormDraft {
@@ -41,6 +59,99 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function formatTime(ms: number): string {
+  return new Date(ms).toLocaleString("zh-CN", { hour12: false });
+}
+
+function shapeLabel(shape: RelayModelsFileShape): string {
+  switch (shape) {
+    case "array":
+      return "裸数组";
+    case "object-array":
+      return "对象·数组";
+    case "object-map":
+      return "对象·映射";
+    case "missing":
+      return "文件不存在（首次写入将新建）";
+    case "invalid":
+      return "JSON 无效";
+    case "unknown":
+      return "结构无法识别";
+  }
+}
+
+/** 与后端 `relay_port` 同口径：运行中以实际绑定端口为准，否则用配置端口。 */
+function resolveRelayPort(status: ModelRelayStatus): number {
+  if (status.running && status.url) {
+    try {
+      const parsed = new URL(status.url).port;
+      if (parsed) return Number(parsed);
+    } catch {
+      // status.url 异常时回退配置端口。
+    }
+  }
+  return status.port;
+}
+
+export interface AddModelInputState {
+  value: string;
+  edited: boolean;
+}
+
+export const EMPTY_ADD_MODEL_INPUT: AddModelInputState = { value: "", edited: false };
+
+/** 新增模型输入框的占位建议值（官方首项优先，其次默认模型）；仅展示，不写回输入值。 */
+export function suggestAddModelId(
+  official: ModelRelayOfficialModels | null | undefined,
+  defaultModel: string | null | undefined,
+): string {
+  const fromOfficial = official?.models[0]?.id?.trim();
+  if (fromOfficial) return fromOfficial;
+  return defaultModel?.trim() ?? "";
+}
+
+/** 官方清单到达后的自动采用：仅当用户从未编辑且输入为空时填入 official.models[0].id。 */
+export function adoptOfficialAddModelId(
+  state: AddModelInputState,
+  official: ModelRelayOfficialModels | null | undefined,
+): AddModelInputState {
+  if (state.edited || state.value.trim() !== "") return state;
+  const first = official?.models[0]?.id?.trim();
+  if (!first) return state;
+  return { value: first, edited: false };
+}
+
+/** 生成可粘贴进 models.json 的配置片段（§5.5 契约，与后端 build_relay_entry 同口径）。 */
+export function buildRelaySnippet(
+  modelId: string,
+  basePort: number,
+  token: string,
+  limits?: { maxInputTokens?: number; maxOutputTokens?: number },
+): string {
+  return JSON.stringify(
+    {
+      id: modelId,
+      name: modelId,
+      vendor: "Custom",
+      url: `http://127.0.0.1:${basePort}/v1/chat/completions`,
+      supportsToolCall: true,
+      supportsImages: false,
+      supportsReasoning: false,
+      useCustomProtocol: true,
+      maxInputTokens: limits?.maxInputTokens ?? 128000,
+      maxOutputTokens: limits?.maxOutputTokens ?? 8192,
+      apiKey: token,
+    },
+    null,
+    2,
+  );
+}
+
 export default function LocalRelayPage() {
   const [status, setStatus] = useState<ModelRelayStatus | null>(null);
   const [accounts, setAccounts] = useState<AccountMeta[]>([]);
@@ -49,6 +160,18 @@ export default function LocalRelayPage() {
   const [busy, setBusy] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [draft, setDraft] = useState<FormDraft | null>(null);
+  const [official, setOfficial] = useState<ModelRelayOfficialModels | null>(null);
+  const [officialLoading, setOfficialLoading] = useState(false);
+  const [officialError, setOfficialError] = useState<string | null>(null);
+  const [officialRefreshing, setOfficialRefreshing] = useState(false);
+  const [modelsFile, setModelsFile] = useState<RelayModelsFileOverview | null>(null);
+  const [modelsFileError, setModelsFileError] = useState<string | null>(null);
+  const [modelsFileBusy, setModelsFileBusy] = useState(false);
+  const [writeError, setWriteError] = useState<string | null>(null);
+  const [addModelInput, setAddModelInput] = useState<AddModelInputState>(EMPTY_ADD_MODEL_INPUT);
+  const [addIncludeApiKey, setAddIncludeApiKey] = useState(true);
+  const [lastWrite, setLastWrite] = useState<LastWrite | null>(null);
+  const [snippetModelId, setSnippetModelId] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -66,10 +189,46 @@ export default function LocalRelayPage() {
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+
+    // 官方清单与 models.json 概览只在桌面非演示模式拉取；失败互不阻塞主状态。
+    if (!api.isDemoMode() && api.isDesktop()) {
+      setOfficialLoading(true);
+      api
+        .getOfficialModels(false)
+        .then((data) => {
+          if (cancelled) return;
+          setOfficial(data);
+          setOfficialError(null);
+        })
+        .catch((e: unknown) => {
+          if (cancelled) return;
+          setOfficialError(errMsg(e));
+        })
+        .finally(() => {
+          if (!cancelled) setOfficialLoading(false);
+        });
+      api
+        .getRelayModelsFileOverview()
+        .then((data) => {
+          if (cancelled) return;
+          setModelsFile(data);
+          setModelsFileError(null);
+        })
+        .catch((e: unknown) => {
+          if (cancelled) return;
+          setModelsFileError(errMsg(e));
+        });
+    }
+
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!official) return;
+    setAddModelInput((prev) => adoptOfficialAddModelId(prev, official));
+  }, [official]);
 
   async function runAction(fn: () => Promise<ModelRelayStatus>, okMsg?: string) {
     setBusy(true);
@@ -128,7 +287,7 @@ export default function LocalRelayPage() {
       retry11128: draft.retry11128,
       modelMap: parsedMap,
     };
-    await runAction(() => api.updateModelRelayConfig(patch), "本地接口配置已保存");
+    await runAction(() => api.updateModelRelayConfig(patch), "接口转换配置已保存");
   }
 
   async function onTestConnection() {
@@ -140,6 +299,91 @@ export default function LocalRelayPage() {
       toast.error(errMsg(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function onRefreshOfficial() {
+    if (officialRefreshing) return;
+    setOfficialRefreshing(true);
+    setOfficialError(null);
+    try {
+      const data = await api.getOfficialModels(true);
+      setOfficial(data);
+    } catch (e) {
+      setOfficialError(errMsg(e));
+    } finally {
+      setOfficialRefreshing(false);
+    }
+  }
+
+  async function onRefreshModelsFile() {
+    try {
+      const data = await api.getRelayModelsFileOverview();
+      setModelsFile(data);
+      setModelsFileError(null);
+      setWriteError(null);
+    } catch (e) {
+      setModelsFileError(errMsg(e));
+    }
+  }
+
+  async function onAddModel() {
+    const modelId = addModelInput.value.trim();
+    if (!modelId || modelsFileBusy) return;
+    setModelsFileBusy(true);
+    setWriteError(null);
+    try {
+      const res = await api.addRelayModelToWorkBuddy({ modelId, includeApiKey: addIncludeApiKey });
+      setModelsFile(res.overview);
+      setModelsFileError(null);
+      const actionLabel = res.written.action === "inserted" ? "写入" : "更新";
+      setLastWrite({
+        backupPath: res.backupPath,
+        message: `已${actionLabel}模型 ${res.written.id}`,
+        id: res.written.id,
+        url: res.written.url,
+        maxInputTokens: res.written.maxInputTokens,
+        maxOutputTokens: res.written.maxOutputTokens,
+      });
+      toast.success(
+        `已${actionLabel}模型 ${res.written.id}（备份：${res.backupPath ? fileName(res.backupPath) : "首次创建无需备份"}）`,
+      );
+    } catch (e) {
+      const msg = errMsg(e);
+      toast.error(`导入失败：${msg}`);
+      setLastWrite(null);
+      setWriteError(msg);
+    } finally {
+      setModelsFileBusy(false);
+    }
+  }
+
+  async function onRemoveModel(entry: RelayModelsFileEntry) {
+    if (modelsFileBusy) return;
+    if (!entry.managed) {
+      if (!window.confirm(`该条目地址为 ${entry.url}，并非当前接口转换端口；确定移除？`)) return;
+    }
+    setModelsFileBusy(true);
+    setWriteError(null);
+    try {
+      const res = await api.removeRelayModelFromWorkBuddy(entry.id, entry.url);
+      setModelsFile(res.overview);
+      setModelsFileError(null);
+      setLastWrite(null);
+      toast.success(`已移除 ${entry.id}（备份：${res.backupPath ? fileName(res.backupPath) : "无"}）`);
+    } catch (e) {
+      const msg = errMsg(e);
+      toast.error(`移除失败：${msg}`);
+      setWriteError(msg);
+      try {
+        const overview = await api.getRelayModelsFileOverview();
+        setModelsFile(overview);
+        setModelsFileError(null);
+      } catch {
+        // 保留原列表与错误提示，等待用户手动重试。
+      }
+    } finally {
+      setModelsFileBusy(false);
     }
   }
 
@@ -156,7 +400,7 @@ export default function LocalRelayPage() {
     return (
       <div className="flex items-center gap-2 p-6 text-sm text-muted-foreground">
         <Loader2 className="size-4 animate-spin" />
-        加载本地接口状态…
+        加载接口转换状态…
       </div>
     );
   }
@@ -166,10 +410,10 @@ export default function LocalRelayPage() {
       <div className="max-w-4xl space-y-4 p-4 sm:p-6">
         <Alert variant="destructive">
           <AlertTriangle />
-          <AlertTitle>本地接口不可用</AlertTitle>
+          <AlertTitle>接口转换不可用</AlertTitle>
           <AlertDescription>
             <div>{loadError}</div>
-            {!api.isDesktop() && !api.isDemoMode() && <div>本地接口仅提供于桌面版 App，webui 模式不支持。</div>}
+            {!api.isDesktop() && !api.isDemoMode() && <div>接口转换仅提供于桌面版 App，webui 模式不支持。</div>}
           </AlertDescription>
         </Alert>
       </div>
@@ -182,16 +426,102 @@ export default function LocalRelayPage() {
   const actionDisabled = busy || demo;
   const canStart = Boolean(draft.accountId || status.accountId);
   const base = status.url ?? `http://127.0.0.1:${draft.port}`;
+  const relayPort = resolveRelayPort(status);
+  const relayToken = status.token;
+  const relayBase = `${(status.url ?? `http://127.0.0.1:${status.port}`).replace(/\/+$/, "")}/v1`;
+
+  const officialModels = official?.models ?? [];
+  const officialPayloadError =
+    official && (official.source === "stale" || official.source === "none") ? official.error : null;
+  const officialErrText = officialError ?? officialPayloadError;
+
+  const shape = modelsFile?.shape;
+  const shapeBlocksWrite = shape === "invalid" || shape === "unknown";
+  const managedEntries = (modelsFile?.entries ?? []).filter((e) => e.managed);
+  const otherLoopbackEntries = (modelsFile?.entries ?? []).filter((e) => e.loopback && !e.managed);
+  const modelOptions = Array.from(
+    new Set([...officialModels.map((m) => m.id), status.defaultModel].filter((id) => id.trim() !== "")),
+  );
+  const snippetModel =
+    snippetModelId && modelOptions.includes(snippetModelId)
+      ? snippetModelId
+      : modelOptions.includes(status.defaultModel)
+        ? status.defaultModel
+        : (modelOptions[0] ?? "");
+  const entryDisabled = modelsFileBusy || demo || shapeBlocksWrite;
+
+  function copySnippet(modelId: string, okText: string) {
+    const meta = officialModels.find((m) => m.id === modelId);
+    return copyText(
+      buildRelaySnippet(modelId, relayPort, relayToken, {
+        maxInputTokens: meta?.maxInputTokens,
+        maxOutputTokens: meta?.maxOutputTokens,
+      }),
+      okText,
+    );
+  }
+
+  function renderEntry(entry: RelayModelsFileEntry) {
+    return (
+      <li
+        key={`${entry.managed ? "managed" : "loopback"}-${entry.id}`}
+        className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2"
+      >
+        <code className="font-mono text-sm">{entry.id}</code>
+        {entry.name && entry.name !== entry.id && (
+          <span className="text-xs text-muted-foreground">{entry.name}</span>
+        )}
+        {entry.apiKeyFormat === "encrypted" ? (
+          <Badge variant="secondary">已加密 Key</Badge>
+        ) : entry.apiKeyFormat === "plaintext" ? (
+          <Badge variant="secondary">明文 Key</Badge>
+        ) : (
+          <Badge variant="outline">无 Key</Badge>
+        )}
+        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={entry.url}>
+          {entry.url}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void copyText(entry.id, `已复制模型名 ${entry.id}`)}
+          >
+            <Copy />复制模型名
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void copySnippet(entry.id, `已复制 ${entry.id} 的配置片段`)}
+          >
+            <Copy />复制配置片段
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={entryDisabled}
+            onClick={() => void onRemoveModel(entry)}
+          >
+            <Trash2 />
+            {entry.managed ? "移除" : "移除…"}
+          </Button>
+        </div>
+      </li>
+    );
+  }
 
   return (
     <div className="max-w-4xl space-y-4 p-4 sm:p-6">
       <div className="space-y-1">
         <div className="flex items-center gap-2">
-          <h1 className="text-lg font-semibold">本地接口</h1>
+          <h1 className="text-lg font-semibold">接口转换</h1>
           <Badge variant="secondary">beta</Badge>
         </div>
         <p className="text-sm text-muted-foreground">
-          仅监听 127.0.0.1，为 OpenAI / Anthropic（Claude Code）客户端提供本机接口
+          仅监听 127.0.0.1，把官方模型以 OpenAI / Anthropic（Claude Code）兼容接口转接给本机客户端
         </p>
       </div>
 
@@ -205,7 +535,7 @@ export default function LocalRelayPage() {
       {status.lastError && (
         <Alert variant="destructive">
           <AlertTriangle />
-          <AlertTitle>本地接口运行异常</AlertTitle>
+          <AlertTitle>接口转换运行异常</AlertTitle>
           <AlertDescription>{status.lastError}</AlertDescription>
         </Alert>
       )}
@@ -244,17 +574,17 @@ export default function LocalRelayPage() {
                   type="button"
                   variant="outline"
                   disabled={actionDisabled}
-                  onClick={() => void runAction(api.stopModelRelay, "本地接口已停止")}
+                  onClick={() => void runAction(api.stopModelRelay, "接口转换已停止")}
                 >
-                  <Square />停止本地接口
+                  <Square />停止接口转换
                 </Button>
               ) : (
                 <Button
                   type="button"
                   disabled={actionDisabled || !canStart}
-                  onClick={() => void runAction(api.startModelRelay, "本地接口已启动")}
+                  onClick={() => void runAction(api.startModelRelay, "接口转换已启动")}
                 >
-                  {busy ? <Loader2 className="animate-spin" /> : <Play />}启动本地接口
+                  {busy ? <Loader2 className="animate-spin" /> : <Play />}启动接口转换
                 </Button>
               )}
             </div>
@@ -314,7 +644,7 @@ export default function LocalRelayPage() {
           {!status.accountId && !draft.accountId && (
             <Alert>
               <AlertTitle>尚未绑定扣费账号</AlertTitle>
-              <AlertDescription>尚未绑定扣费账号：请从下方选择账号后点击「保存配置」，然后再启动本地接口。</AlertDescription>
+              <AlertDescription>尚未绑定扣费账号：请从下方选择账号后点击「保存配置」，然后再启动接口转换。</AlertDescription>
             </Alert>
           )}
 
@@ -350,7 +680,8 @@ export default function LocalRelayPage() {
                 onChange={(e) => setDraft({ ...draft, defaultModel: e.target.value })}
               />
               <p className="text-xs text-muted-foreground">
-                客户端填 auto、留空或 claude/gpt 等外部模型名且未命中映射时使用（默认 fast-model，不会把 auto 发给上游）
+                客户端填 auto、留空或带 claude/gpt/gemini 等前缀的未知模型名时使用该默认模型（默认 fast-model）；
+                官方清单里的模型真名会原样直通，不被改写；映射表命中的名字优先于一切（含官方真名）。
               </p>
             </div>
             <div className="space-y-2">
@@ -399,7 +730,7 @@ export default function LocalRelayPage() {
 
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="relay-auto-start">App 启动时自动开启本地接口</Label>
+              <Label htmlFor="relay-auto-start">App 启动时自动开启接口转换</Label>
               <Switch
                 id="relay-auto-start"
                 checked={draft.autoStart}
@@ -435,6 +766,403 @@ export default function LocalRelayPage() {
               {busy ? <Loader2 className="animate-spin" /> : null}测试本地连通
             </Button>
           </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1.5">
+              <CardTitle>官方可用模型</CardTitle>
+              <CardDescription>
+                从你的绑定账号实时拉取官方当前可用模型（与 <code>/v1/models</code> 及实际路由口径一致）；点「复制模型名」直接粘贴到客户端模型设置。
+              </CardDescription>
+            </div>
+            {!demo && (
+              <div className="flex flex-wrap items-center gap-2">
+                {official?.variant === "ai" && <Badge variant="outline">国际版清单</Badge>}
+                {official?.variant === "cn" && <Badge variant="outline">国内版清单</Badge>}
+                {official?.source === "live" && <Badge variant="secondary">实时</Badge>}
+                {official?.source === "cache" && <Badge variant="secondary">缓存·新鲜</Badge>}
+                {official?.source === "stale" && (
+                  <Badge variant="outline" className="border-amber-500/40 text-amber-700 dark:text-amber-300">
+                    离线缓存（可能过期）
+                  </Badge>
+                )}
+                <span className="text-xs text-muted-foreground">
+                  更新于 {official && official.fetchedAt != null ? formatTime(official.fetchedAt) : "尚未拉取"}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void onRefreshOfficial()}
+                  disabled={officialRefreshing || officialLoading}
+                >
+                  <RefreshCw className={officialRefreshing ? "animate-spin" : undefined} />
+                  刷新清单
+                </Button>
+              </div>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {demo ? (
+            <p className="text-xs text-muted-foreground">演示模式不拉取官方模型清单。</p>
+          ) : officialLoading && !official ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              正在拉取官方模型清单…
+            </div>
+          ) : officialModels.length > 0 ? (
+            <>
+              {officialErrText && (
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <AlertTitle>官方清单刷新失败，当前显示上次缓存</AlertTitle>
+                  <AlertDescription>{officialErrText}</AlertDescription>
+                </Alert>
+              )}
+              <ul className="space-y-1.5">
+                {officialModels.map((m) => (
+                  <li key={m.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2">
+                    <code className="font-mono text-sm">{m.id}</code>
+                    {m.name && m.name !== m.id && (
+                      <span className="text-xs text-muted-foreground">{m.name}</span>
+                    )}
+                    {m.id === status.defaultModel && <Badge variant="secondary">默认</Badge>}
+                    {Object.prototype.hasOwnProperty.call(status.modelMap ?? {}, m.id) && (
+                      <Badge variant="outline">已映射</Badge>
+                    )}
+                    {m.credits != null && (
+                      <span className="text-xs text-muted-foreground">credits ×{m.credits}</span>
+                    )}
+                    {(m.maxInputTokens != null || m.maxOutputTokens != null) && (
+                      <span className="text-xs text-muted-foreground">
+                        {m.maxInputTokens != null ? `输入上限 ${m.maxInputTokens}` : ""}
+                        {m.maxInputTokens != null && m.maxOutputTokens != null ? " · " : ""}
+                        {m.maxOutputTokens != null ? `输出上限 ${m.maxOutputTokens}` : ""}
+                      </span>
+                    )}
+                    <div className="ml-auto flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void copyText(m.id, `已复制模型名 ${m.id}`)}
+                      >
+                        <Copy />复制模型名
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void copySnippet(m.id, `已复制 ${m.id} 的配置片段`)}
+                      >
+                        <Copy />复制配置片段
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-xs text-muted-foreground">
+                共 {officialModels.length} 个官方模型（已过滤 router / auto / default-model 与缺 token 上限条目）；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
+              </p>
+            </>
+          ) : (
+            <>
+              {officialErrText && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>官方清单不可用</AlertTitle>
+                  <AlertDescription className="flex flex-wrap items-center gap-2">
+                    <span>{officialErrText}</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void onRefreshOfficial()}
+                      disabled={officialRefreshing}
+                    >
+                      重试
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+              <div className="rounded-md border border-dashed px-4 py-6 text-center text-sm text-muted-foreground">
+                官方清单为空或接口结构已变化，请点「刷新清单」重试；仍为空时请用下方「一键复制接入信息」手动配置。
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1.5">
+              <CardTitle>快捷导入 WorkBuddy 自定义模型</CardTitle>
+              <CardDescription>
+                {
+                  "直接读写 %USERPROFILE%\\.workbuddy\\models.json：只管理指向本机 http://127.0.0.1:<端口> 的条目，其他条目（含你的第三方网关）连未知字段一起原样保留；每次写入前自动备份到 .wb-switch/backups。"
+                }
+              </CardDescription>
+            </div>
+            {!demo && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void onRefreshModelsFile()}
+                disabled={modelsFileBusy}
+              >
+                <RefreshCw />刷新状态
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {demo ? (
+            <p className="text-xs text-muted-foreground">演示模式不读取或写入本机文件。</p>
+          ) : (
+            <>
+              {!status.running && (
+                <Alert>
+                  <AlertTitle>接口转换当前未运行</AlertTitle>
+                  <AlertDescription>条目可以先写入，但客户端调用会连接失败；建议先启动接口转换。</AlertDescription>
+                </Alert>
+              )}
+
+              {modelsFileError && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>读取 models.json 失败</AlertTitle>
+                  <AlertDescription className="flex flex-wrap items-center gap-2">
+                    <span>{modelsFileError}</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => void onRefreshModelsFile()}>
+                      重试
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {modelsFile && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md bg-muted/40 px-3 py-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono" title={modelsFile.path}>
+                    {modelsFile.path}
+                  </span>
+                  <Badge variant="outline">{shapeLabel(modelsFile.shape)}</Badge>
+                  <span className="text-muted-foreground">共 {modelsFile.totalEntries} 条</span>
+                  <span className="text-muted-foreground">另有 {modelsFile.externalCount} 条外部网关条目不受影响</span>
+                </div>
+              )}
+
+              {modelsFile?.shape === "invalid" && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>models.json 不是有效 JSON</AlertTitle>
+                  <AlertDescription className="space-y-1">
+                    <div>{modelsFile.error}</div>
+                    <div>未做任何修改；请修复该文件或备份后删除它，再点「刷新状态」。</div>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {modelsFile?.shape === "unknown" && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>models.json 结构无法识别</AlertTitle>
+                  <AlertDescription>
+                    models.json 结构无法识别，未做任何修改。请使用上方「一键复制」手动配置。
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {modelsFile && (
+                <>
+                  <div className="space-y-1.5">
+                    <p className="text-sm font-medium">
+                      {`由接口转换管理（当前端口 127.0.0.1:${modelsFile.relayPort}）`}
+                    </p>
+                    {managedEntries.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">尚未导入任何模型</p>
+                    ) : (
+                      <ul className="space-y-1.5">{managedEntries.map(renderEntry)}</ul>
+                    )}
+                  </div>
+                  {otherLoopbackEntries.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-sm font-medium">其他本机地址条目（不由本开关管理）</p>
+                      <ul className="space-y-1.5">{otherLoopbackEntries.map(renderEntry)}</ul>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="min-w-[200px] space-y-2">
+                    <Label htmlFor="relay-add-model">选择模型</Label>
+                    <Input
+                      id="relay-add-model"
+                      list="official-models"
+                      value={addModelInput.value}
+                      onChange={(e) => setAddModelInput({ value: e.target.value, edited: true })}
+                      placeholder={suggestAddModelId(official, status.defaultModel) || "选择或输入模型名"}
+                      disabled={modelsFileBusy || shapeBlocksWrite}
+                    />
+                    <datalist id="official-models">
+                      {modelOptions.map((id) => (
+                        <option key={id} value={id} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <Button
+                    type="button"
+                    disabled={modelsFileBusy || !addModelInput.value.trim() || shapeBlocksWrite}
+                    onClick={() => void onAddModel()}
+                  >
+                    {modelsFileBusy ? <Loader2 className="animate-spin" /> : <Plus />}
+                    写入 models.json
+                  </Button>
+                </div>
+                <div className="flex items-start gap-2">
+                  <Checkbox
+                    id="relay-add-apikey"
+                    checked={addIncludeApiKey}
+                    onCheckedChange={(value) => setAddIncludeApiKey(value === true)}
+                    disabled={modelsFileBusy || shapeBlocksWrite}
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-1">
+                    <Label htmlFor="relay-add-apikey" className="font-normal">
+                      同时写入本地 Token 作为 apiKey（明文）
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      客户端若只认加密信封，导入后调用会提示鉴权失败：此时取消勾选重新导入（不带 Key），或在客户端里手动粘贴 Key / 使用「复制配置片段」。
+                    </p>
+                  </div>
+                </div>
+                {writeError && (
+                  <Alert variant="destructive">
+                    <AlertTriangle />
+                    <AlertTitle>models.json 操作失败</AlertTitle>
+                    <AlertDescription>{writeError}</AlertDescription>
+                  </Alert>
+                )}
+              </div>
+
+              {lastWrite && (
+                <Alert>
+                  <AlertTitle>已写入 models.json</AlertTitle>
+                  <AlertDescription className="space-y-2">
+                    <div>
+                      条目 <code className="font-mono">{lastWrite.id}</code> →{" "}
+                      <code className="font-mono break-all">{lastWrite.url}</code>（上限{" "}
+                      <code className="font-mono">{lastWrite.maxInputTokens}</code>/
+                      <code className="font-mono">{lastWrite.maxOutputTokens}</code>）；备份文件：
+                      <code className="font-mono break-all">{lastWrite.backupPath ?? "无（首次创建）"}</code>。
+                      请先<strong>新开任务或刷新客户端的模型选择器</strong>；若未生效再重启 WorkBuddy。若重启后条目消失，说明客户端退出/启动时会重写 models.json，请退出 WorkBuddy 后再导入。
+                    </div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setLastWrite(null)}>
+                      知道了
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              <p className="text-xs text-muted-foreground">
+                建议先退出 WorkBuddy 客户端再导入，避免其退出时用内存配置覆盖刚写入的条目；写入为原子替换，期间客户端读取只会看到旧文件或新文件。
+              </p>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>一键复制接入信息</CardTitle>
+          <CardDescription>
+            把下面三项填入客户端的「自定义模型 / 自定义接口」设置；或直接复制配置片段粘贴进 models.json。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="relay-copy-base">接口地址（OpenAI Base URL）</Label>
+            <div className="flex flex-wrap gap-2">
+              <Input
+                id="relay-copy-base"
+                readOnly
+                value={relayBase}
+                className="min-w-[200px] flex-1 font-mono"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void copyText(relayBase, "已复制接口地址")}
+                disabled={busy}
+              >
+                <Copy />复制地址
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="relay-copy-token">本地 Token（API Key）</Label>
+            <div className="flex flex-wrap gap-2">
+              <Input
+                id="relay-copy-token"
+                type="password"
+                readOnly
+                value={status.token}
+                className="min-w-[200px] flex-1 font-mono"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void copyText(status.token, "已复制本地 Token")}
+                disabled={busy}
+              >
+                <Copy />复制 Key
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label>模型名</Label>
+            <div className="flex flex-wrap gap-2">
+              <div className="min-w-[200px] flex-1">
+                <Select value={snippetModel || undefined} onValueChange={setSnippetModelId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择模型" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {modelOptions.map((id) => (
+                      <SelectItem key={id} value={id}>
+                        {id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void copyText(snippetModel, `已复制模型名 ${snippetModel}`)}
+                disabled={!snippetModel || busy}
+              >
+                <Copy />复制模型名
+              </Button>
+            </div>
+          </div>
+
+          <Button
+            type="button"
+            onClick={() => void copySnippet(snippetModel, `已复制配置片段（${snippetModel}）`)}
+            disabled={!snippetModel || busy}
+          >
+            <Copy />复制配置片段
+          </Button>
         </CardContent>
       </Card>
 

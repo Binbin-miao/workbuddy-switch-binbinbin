@@ -93,6 +93,7 @@ async fn start_locked(inner: &mut RelayInner) -> Result<(), String> {
     inner.task = Some(handle);
     inner.bound_port = Some(bound_port);
     inner.last_error = None;
+    inner.service.refresh_official_catalog_bg();
     Ok(())
 }
 
@@ -162,13 +163,110 @@ pub async fn model_relay_test_connection(
     let port = {
         let inner = state.inner.lock().await;
         if !is_running(&inner) {
-            return Err("本地接口尚未运行，请先启动再测试连通".into());
+            return Err("接口转换尚未运行，请先启动再测试连通".into());
         }
         inner.bound_port.unwrap()
     };
     let svc = { state.inner.lock().await.service.clone() };
     let token = svc.config_snapshot().await.token;
     model_relay::probe_loopback(port, &token).await
+}
+
+async fn overview_json_locked(inner: &RelayInner) -> Result<Value, String> {
+    let cfg = inner.service.config_snapshot().await;
+    let relay_port = inner.bound_port.unwrap_or(cfg.port);
+    let overview =
+        model_relay::inspect_models_file(&model_relay::models_json_path(), relay_port)?;
+    serde_json::to_value(&overview)
+        .map_err(|e| format!("序列化 models.json 总览失败：{e}"))
+}
+
+#[tauri::command]
+pub async fn model_relay_official_models(
+    state: tauri::State<'_, RelayServerState>,
+    refresh: Option<bool>,
+) -> Result<Value, String> {
+    let service = { state.inner.lock().await.service.clone() };
+    Ok(service.official_catalog(refresh.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+pub async fn model_relay_models_file_overview(
+    state: tauri::State<'_, RelayServerState>,
+) -> Result<Value, String> {
+    let inner = state.inner.lock().await;
+    overview_json_locked(&inner).await
+}
+
+#[tauri::command]
+pub async fn model_relay_models_file_add(
+    state: tauri::State<'_, RelayServerState>,
+    model_id: String,
+    name: Option<String>,
+    include_api_key: Option<bool>,
+) -> Result<Value, String> {
+    let inner = state.inner.lock().await;
+    let cfg = inner.service.config_snapshot().await;
+    let relay_port = inner.bound_port.unwrap_or(cfg.port);
+    let relay_token = cfg.token.clone();
+    let trimmed_id = model_id.trim().to_string();
+    let meta = inner.service.official_model_meta(&trimmed_id);
+    let draft = model_relay::RelayModelDraft {
+        id: trimmed_id,
+        name,
+        include_api_key: include_api_key.unwrap_or(true),
+    };
+    let path = model_relay::models_json_path();
+    let outcome = model_relay::add_relay_model(
+        &path,
+        &core_config::backup_dir(),
+        &draft,
+        relay_port,
+        &relay_token,
+        meta.as_ref(),
+    )?;
+    let overview = model_relay::inspect_models_file(&path, relay_port)?;
+    let overview_json = serde_json::to_value(&overview)
+        .map_err(|e| format!("序列化 models.json 总览失败：{e}"))?;
+    Ok(serde_json::json!({
+        "backupPath": outcome.backup_path.map(|p| p.to_string_lossy().to_string()),
+        "written": {
+            "id": outcome.id,
+            "url": outcome.url,
+            "apiKeyFormat": outcome.api_key_format,
+            "action": outcome.action,
+            "maxInputTokens": outcome.max_input_tokens,
+            "maxOutputTokens": outcome.max_output_tokens,
+        },
+        "nextStep": "请新开任务或刷新客户端模型选择器；未生效再重启 WorkBuddy",
+        "overview": overview_json,
+    }))
+}
+
+#[tauri::command]
+pub async fn model_relay_models_file_remove(
+    state: tauri::State<'_, RelayServerState>,
+    model_id: String,
+    expected_url: String,
+) -> Result<Value, String> {
+    let inner = state.inner.lock().await;
+    let cfg = inner.service.config_snapshot().await;
+    let relay_port = inner.bound_port.unwrap_or(cfg.port);
+    let path = model_relay::models_json_path();
+    let outcome = model_relay::remove_relay_model(
+        &path,
+        &core_config::backup_dir(),
+        &model_id,
+        &expected_url,
+    )?;
+    let overview = model_relay::inspect_models_file(&path, relay_port)?;
+    let overview_json = serde_json::to_value(&overview)
+        .map_err(|e| format!("序列化 models.json 总览失败：{e}"))?;
+    Ok(serde_json::json!({
+        "backupPath": outcome.backup_path.map(|p| p.to_string_lossy().to_string()),
+        "removed": {"id": outcome.id, "url": outcome.url},
+        "overview": overview_json,
+    }))
 }
 
 pub fn auto_start_if_enabled(app: &tauri::AppHandle) {

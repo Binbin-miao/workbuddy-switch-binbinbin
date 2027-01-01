@@ -373,7 +373,7 @@ function Layout() {
             }
           >
             <ListChecks className="size-4" />
-            本地接口
+            接口转换
             <span className="ml-auto rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
               beta
             </span>

@@ -762,7 +762,7 @@ pub async fn run_checkin_cycle(_mode: CheckinCycleMode) -> Value {
     if eligible.is_empty() {
         return json!({"status": "no_accounts"});
     }
-    // 日常对话与签到窗口无关：只要今天还没发过就先发掉，避免「白天手动签过之后
+    // 活跃上报与签到窗口无关：只要今天还没报过就先报掉，避免「白天手动签过之后
     // 定时轮次再也不处理这个账号」导致活跃地图漏记录。
     let chat = maybe_daily_chat(&eligible, &cfg).await;
     let window = window_minutes(&cfg);
@@ -938,7 +938,7 @@ pub async fn run_checkin_all(variant: Option<WbVariant>, respect_window: bool) -
     summary
 }
 
-/// 日常对话目标账号：允许自动签到，且凭据可用（明文可用，或客户端信封可现解现用）。
+/// 活跃上报目标账号：允许自动签到，且凭据可用（明文可用，或客户端信封可现解现用）。
 ///
 /// 纯信封账号与「旧明文落后于桌面快照」的托管账号由 [`envelope_token_error`] 拦下；
 /// 但只要本机此刻能把客户端信封现解现用（[`crate::modules::at_rest::can_resolve_client_account`]），
@@ -949,10 +949,10 @@ fn daily_chat_target(account: &Value, cfg: &Value) -> bool {
             || crate::modules::at_rest::can_resolve_client_account(account))
 }
 
-/// 签到后是否要顺手发「日常对话」，以及给谁发。
+/// 签到后是否要顺手「上报每日活跃」，以及给谁报。
 ///
-/// 与自动签到同一批账号（国内版、未被排除）：活跃地图要求「当天完成一次对话」，
-/// 光签到不计数。开关关闭时返回 None，一个请求都不发。
+/// 与自动签到同一批账号（国内版、未被排除）：活跃地图要求当天有活跃上报
+/// （`POST /v2/report`），光签到不计数。开关关闭时返回 None，一个请求都不发。
 async fn maybe_daily_chat(accounts: &[Value], cfg: &Value) -> Option<Value> {
     if cfg.get("chat_on_checkin").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -966,7 +966,7 @@ async fn maybe_daily_chat(accounts: &[Value], cfg: &Value) -> Option<Value> {
         return None;
     }
     // 本地发送下界小时（默认 9，0 = 不限时）：0 点前后那一批点不亮活跃地图。
-    // 配置层已归一化，这里再挡一次非法值，避免负数字强转成 u32 把整轮对话永久拦死。
+    // 配置层已归一化，这里再挡一次非法值，避免负数字强转成 u32 把整轮上报永久拦死。
     let after_hour = cfg
         .get("chat_after_hour")
         .and_then(Value::as_i64)
@@ -1118,7 +1118,7 @@ mod tests {
         assert!(status_err.contains("托管"), "状态查询同样短路：{status_err}");
     }
 
-    /// 日常对话目标过滤：纯信封与「旧明文 + 快照新」账号在 Windows（且未禁用信封解密）上
+    /// 活跃上报目标过滤：纯信封与「旧明文 + 快照新」账号在 Windows（且未禁用信封解密）上
     /// 可现解现用 → 放行；解不出时与签到请求守卫同口径排除。
     ///
     /// 夹具一律不带 `uid`：`can_resolve_client_account` 因此不会去读本机 live 认证文件。
@@ -1156,7 +1156,7 @@ mod tests {
         });
         assert_eq!(daily_chat_target(&envelope_only, &cfg), resoluble);
 
-        // 排除名单与不支持签到的档位同样不进入日常对话目标（即便凭据可现解现用）。
+        // 排除名单与不支持签到的档位同样不进入活跃上报目标（即便凭据可现解现用）。
         assert!(!daily_chat_target(
             &normal,
             &json!({"excluded_account_ids": ["plain-ok"]})

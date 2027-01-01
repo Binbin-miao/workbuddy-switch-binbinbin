@@ -357,6 +357,10 @@ pub fn run() {
             relay_server::model_relay_rotate_token,
             relay_server::model_relay_update_config,
             relay_server::model_relay_test_connection,
+            relay_server::model_relay_official_models,
+            relay_server::model_relay_models_file_overview,
+            relay_server::model_relay_models_file_add,
+            relay_server::model_relay_models_file_remove,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

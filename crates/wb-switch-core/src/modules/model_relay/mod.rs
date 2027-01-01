@@ -7,13 +7,24 @@ pub(crate) mod auth;
 pub(crate) mod convert;
 pub(crate) mod errors;
 pub(crate) mod headers;
+pub(crate) mod models_json;
+pub(crate) mod official_models;
 pub(crate) mod sanitize;
 pub(crate) mod sse;
+pub(crate) mod usage_log;
 #[cfg(test)]
 mod tests;
 
+// 供 src-tauri（独立 crate）使用的公开入口：models_json 模块本身保持 crate 私有。
+pub use models_json::{
+    add_relay_model, backup_models_file, build_relay_entry, detect_shape, inspect_models_file,
+    models_json_path, remove_relay_model, AddOutcome, FileShape, ModelsFileEntry,
+    ModelsFileOverview, RelayModelDraft, RemoveOutcome,
+};
+pub use official_models::OfficialModel;
+
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,6 +92,11 @@ pub struct RelayService {
     stream_sem: Mutex<Arc<tokio::sync::Semaphore>>,
     active_requests: Arc<AtomicUsize>,
     total_requests: AtomicU64,
+    usage_log: Arc<usage_log::RelayUsageLog>,
+    catalog: Mutex<official_models::OfficialCatalogCache>,
+    catalog_fetch_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    catalog_urls_for_test: Mutex<Option<Vec<String>>>,
 }
 
 impl RelayService {
@@ -93,6 +109,9 @@ impl RelayService {
                 ))
             }),
         };
+        let store_dir = crate::modules::config::store_dir();
+        let usage_log = usage_log::RelayUsageLog::new(&store_dir);
+        let catalog = official_models::load_catalog_cache(&store_dir);
         Self::build(
             config,
             deps,
@@ -103,6 +122,8 @@ impl RelayService {
                 server_retry_delay_ms: 500,
                 queue_wait_timeout_ms: LOCAL_BUSY_QUEUE_TIMEOUT_MS,
             },
+            usage_log,
+            catalog,
         )
     }
 
@@ -111,6 +132,8 @@ impl RelayService {
         deps: RelayDeps,
         upstream_base_override: Option<String>,
         retry: RetryPolicy,
+        usage_log: Arc<usage_log::RelayUsageLog>,
+        catalog: official_models::OfficialCatalogCache,
     ) -> Arc<Self> {
         let concurrency = config
             .concurrency
@@ -131,6 +154,11 @@ impl RelayService {
             stream_sem: Mutex::new(Arc::new(tokio::sync::Semaphore::new(concurrency))),
             active_requests: Arc::new(AtomicUsize::new(0)),
             total_requests: AtomicU64::new(0),
+            usage_log,
+            catalog: Mutex::new(catalog),
+            catalog_fetch_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            catalog_urls_for_test: Mutex::new(None),
         })
     }
 
@@ -141,7 +169,274 @@ impl RelayService {
         upstream_base: String,
         retry: RetryPolicy,
     ) -> Arc<Self> {
-        Self::build(config, deps, Some(upstream_base), retry)
+        let log_dir = std::env::temp_dir().join(format!(
+            "wb-switch-relay-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let usage_log = usage_log::RelayUsageLog::new(&log_dir);
+        Self::build(
+            config,
+            deps,
+            Some(upstream_base),
+            retry,
+            usage_log,
+            official_models::OfficialCatalogCache::empty(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage_log(&self) -> &Arc<usage_log::RelayUsageLog> {
+        &self.usage_log
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_official_models_for_test(
+        &self,
+        variant: WbVariant,
+        models: Vec<OfficialModel>,
+    ) {
+        if let Ok(mut cache) = self.catalog.lock() {
+            let slot = cache.slot_mut(variant);
+            slot.models = models;
+            slot.fetched_at = crate::modules::config::now_ms();
+        }
+    }
+
+    /// 该档位槽位的模型名集合（只读内存，永不联网）。
+    pub fn official_names(&self, variant: WbVariant) -> BTreeSet<String> {
+        let cache = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache
+            .slot(variant)
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_catalog_urls_for_test(&self, urls: Vec<String>) {
+        *self
+            .catalog_urls_for_test
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(urls);
+    }
+
+    fn variant_from_account_id(&self, account_id: &str) -> Option<WbVariant> {
+        if account_id.trim().is_empty() {
+            return None;
+        }
+        let account = (self.deps.account_lookup)(account_id)?;
+        Some(account::variant_of(&account))
+    }
+
+    /// 当前绑定账号的档位（异步入口：请求路径 / `/v1/models` / 官方清单刷新）。
+    /// 等待配置读锁，避免与 `update_config` 写锁短暂竞争时误判为无档位而丢官方清单。
+    pub async fn active_variant(&self) -> Option<WbVariant> {
+        let account_id = {
+            let cfg = self.config.read().await;
+            cfg.account_id.clone()?
+        };
+        self.variant_from_account_id(&account_id)
+    }
+
+    /// 同步上下文专用变体：仅当配置读锁立即可取时返回档位；锁被写占用时返回 None。
+    /// 唯一调用方是同步的 `official_model_meta`（Tauri 命令取 models.json 导入的 token 上限，
+    /// 取不到时回落默认上限，不影响请求路由；请求路径必须用 `active_variant().await`）。
+    pub fn active_variant_sync(&self) -> Option<WbVariant> {
+        let account_id = {
+            let cfg = self.config.try_read().ok()?;
+            cfg.account_id.clone()?
+        };
+        self.variant_from_account_id(&account_id)
+    }
+
+    /// 当前档位内存清单里按 id 查官方条目（供 models.json 导入取上限；同步上下文，见 `active_variant_sync`）。
+    pub fn official_model_meta(&self, id: &str) -> Option<OfficialModel> {
+        let variant = self.active_variant_sync()?;
+        let cache = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache
+            .slot(variant)
+            .models
+            .iter()
+            .find(|model| model.id == id)
+            .cloned()
+    }
+
+    /// UI 命令用：只操作当前绑定账号档位的槽，业务失败不返回 Err。
+    pub async fn official_catalog(self: &Arc<Self>, refresh: bool) -> Value {
+        let ttl = official_models::OFFICIAL_MODELS_TTL_SECS;
+        let cfg = self.config_snapshot().await;
+        let account_id = match cfg.account_id.clone().filter(|s| !s.trim().is_empty()) {
+            Some(id) => id,
+            None => {
+                return json!({
+                    "variant": Value::Null,
+                    "models": [],
+                    "fetchedAt": Value::Null,
+                    "source": "none",
+                    "error": "请先绑定账号",
+                    "ttlSeconds": ttl,
+                });
+            }
+        };
+        let account = match (self.deps.account_lookup)(&account_id) {
+            Some(account) => account,
+            None => {
+                return json!({
+                    "variant": Value::Null,
+                    "models": [],
+                    "fetchedAt": Value::Null,
+                    "source": "none",
+                    "error": "绑定账号不存在，请重新选择账号",
+                    "ttlSeconds": ttl,
+                });
+            }
+        };
+        let variant = account::variant_of(&account);
+        let variant_str = variant.as_str();
+
+        let cached_snapshot = || {
+            let cache = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let slot = cache.slot(variant);
+            (slot.models.clone(), slot.fetched_at)
+        };
+        let cache_payload = |source: &str, error: Option<&str>| {
+            let (models, fetched_at) = cached_snapshot();
+            json!({
+                "variant": variant_str,
+                "models": models,
+                "fetchedAt": if fetched_at > 0 { json!(fetched_at) } else { Value::Null },
+                "source": source,
+                "error": error.map(|e| Value::String(e.to_string())).unwrap_or(Value::Null),
+                "ttlSeconds": ttl,
+            })
+        };
+
+        let now = crate::modules::config::now_ms();
+        {
+            let (models, fetched_at) = cached_snapshot();
+            if !refresh && official_models::catalog_is_fresh(fetched_at, now, ttl) {
+                return json!({
+                    "variant": variant_str,
+                    "models": models,
+                    "fetchedAt": fetched_at,
+                    "source": "cache",
+                    "error": Value::Null,
+                    "ttlSeconds": ttl,
+                });
+            }
+        }
+
+        let _guard = self.catalog_fetch_lock.lock().await;
+        let now = crate::modules::config::now_ms();
+        {
+            let (models, fetched_at) = cached_snapshot();
+            if !refresh && official_models::catalog_is_fresh(fetched_at, now, ttl) {
+                return json!({
+                    "variant": variant_str,
+                    "models": models,
+                    "fetchedAt": fetched_at,
+                    "source": "cache",
+                    "error": Value::Null,
+                    "ttlSeconds": ttl,
+                });
+            }
+        }
+
+        // 凭据解析链与 run_chat 相同（只读副本，不落盘、不进日志）。
+        let fetch_result: Result<Vec<OfficialModel>, String> = async {
+            if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+                return Err("账号已被标记需重新登录，请先在应用内重新登录该账号".to_string());
+            }
+            let resolved = crate::modules::at_rest::client_backed_account(&account)
+                .await
+                .unwrap_or_else(|| account.clone());
+            if let Some(err_msg) = account::envelope_token_error(&resolved) {
+                let short: String = err_msg.chars().take(120).collect();
+                return Err(short);
+            }
+            if account::get_str(&resolved, "access_token").is_none() {
+                return Err("账号缺少可用凭据，请重新登录该账号".to_string());
+            }
+            #[cfg(test)]
+            {
+                let injected = self
+                    .catalog_urls_for_test
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
+                if let Some(urls) = injected {
+                    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+                    return official_models::fetch_official_models_with(
+                        &self.client,
+                        &resolved,
+                        variant,
+                        &refs,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            official_models::fetch_official_models(&self.client, &resolved, variant).await
+        }
+        .await;
+
+        match fetch_result {
+            Ok(models) => {
+                let fetched_at = crate::modules::config::now_ms();
+                let snapshot = {
+                    let mut cache = self
+                        .catalog
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let slot = cache.slot_mut(variant);
+                    slot.models = models.clone();
+                    slot.fetched_at = fetched_at;
+                    cache.clone()
+                };
+                official_models::save_catalog_cache(
+                    &crate::modules::config::store_dir(),
+                    &snapshot,
+                );
+                json!({
+                    "variant": variant_str,
+                    "models": models,
+                    "fetchedAt": fetched_at,
+                    "source": "live",
+                    "error": Value::Null,
+                    "ttlSeconds": ttl,
+                })
+            }
+            Err(err) => {
+                let (models, fetched_at) = cached_snapshot();
+                let source = if fetched_at > 0 || !models.is_empty() {
+                    "stale"
+                } else {
+                    "none"
+                };
+                cache_payload(source, Some(err.as_str()))
+            }
+        }
+    }
+
+    /// 启动预热：异步拉一次（不 await），无绑定账号直接返回。
+    pub fn refresh_official_catalog_bg(self: &Arc<Self>) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            if service.active_variant().await.is_none() {
+                return;
+            }
+            let _ = service.official_catalog(false).await;
+        });
     }
 
     pub async fn update_config(&self, cfg: RelayConfig) {
@@ -291,7 +586,7 @@ pub async fn probe_loopback(port: u16, token: &str) -> Result<Value, String> {
     Ok(json!({"ok": true, "models": count}))
 }
 
-fn known_models(cfg: &RelayConfig) -> BTreeSet<String> {
+fn known_models(cfg: &RelayConfig, official: &BTreeSet<String>) -> BTreeSet<String> {
     let mut set: BTreeSet<String> = BUILTIN_MODELS.iter().map(|s| s.to_string()).collect();
     let def = cfg.default_model.trim();
     if !def.is_empty() {
@@ -302,7 +597,19 @@ fn known_models(cfg: &RelayConfig) -> BTreeSet<String> {
             set.insert(k.clone());
         }
     }
+    for id in official {
+        if !id.trim().is_empty() {
+            set.insert(id.clone());
+        }
+    }
     set
+}
+
+async fn active_official_names(service: &RelayService) -> BTreeSet<String> {
+    match service.active_variant().await {
+        Some(variant) => service.official_names(variant),
+        None => BTreeSet::new(),
+    }
 }
 
 async fn healthz_handler() -> Response {
@@ -311,7 +618,8 @@ async fn healthz_handler() -> Response {
 
 async fn models_list_handler(State(service): State<Arc<RelayService>>) -> Response {
     let cfg = service.config_snapshot().await;
-    let data: Vec<Value> = known_models(&cfg)
+    let official = active_official_names(&service).await;
+    let data: Vec<Value> = known_models(&cfg, &official)
         .into_iter()
         .map(|m| json!({"id": m, "object": "model", "created": 1700000000u64, "owned_by": "workbuddy"}))
         .collect();
@@ -323,7 +631,8 @@ async fn models_get_handler(
     Path(id): Path<String>,
 ) -> Response {
     let cfg = service.config_snapshot().await;
-    if known_models(&cfg).contains(&id) {
+    let official = active_official_names(&service).await;
+    if known_models(&cfg, &official).contains(&id) {
         return Json(json!({"id": id, "object": "model", "created": 1700000000u64, "owned_by": "workbuddy"}))
             .into_response();
     }
@@ -503,6 +812,155 @@ fn map_class_to_local(
     )
 }
 
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::OpenAi => "openai",
+        Protocol::Anthropic => "anthropic",
+    }
+}
+
+const USAGE_PENDING: u8 = 0;
+const USAGE_HANDED_OFF: u8 = 1;
+const USAGE_WRITTEN: u8 = 2;
+
+/// 每个中继请求恰好写 1 行 `relay_usage.jsonl`（成功/失败/中断），幂等。
+struct UsageGuard {
+    log: Arc<usage_log::RelayUsageLog>,
+    started: Instant,
+    protocol: Protocol,
+    requested_model: String,
+    resolved_model: String,
+    stream: bool,
+    estimated_input: u64,
+    state: AtomicU8,
+}
+
+impl UsageGuard {
+    fn new(
+        log: Arc<usage_log::RelayUsageLog>,
+        protocol: Protocol,
+        requested_model: String,
+        resolved_model: String,
+        stream: bool,
+        estimated_input: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            log,
+            started: Instant::now(),
+            protocol,
+            requested_model,
+            resolved_model,
+            stream,
+            estimated_input,
+            state: AtomicU8::new(USAGE_PENDING),
+        })
+    }
+
+    fn is_pending(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == USAGE_PENDING
+    }
+
+    /// Pending → HandedOff；返回 true 表示本次交接成功。
+    fn hand_off(&self) -> bool {
+        self.state
+            .compare_exchange(
+                USAGE_PENDING,
+                USAGE_HANDED_OFF,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// 任意非 Written 状态 → Written；已写过返回 false（幂等）。
+    fn mark_written(&self) -> bool {
+        loop {
+            let current = self.state.load(Ordering::SeqCst);
+            if current == USAGE_WRITTEN {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange(
+                    current,
+                    USAGE_WRITTEN,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn finish_ok(&self, usage: Option<usage_log::UpstreamUsage>) {
+        if !self.mark_written() {
+            return;
+        }
+        let (prompt, completion, cache_read, cache_write, usage_source) = match usage {
+            Some(u) => (u.prompt, u.completion, u.cache_read, u.cache_write, "upstream"),
+            None => (self.estimated_input, 0, 0, 0, "estimated"),
+        };
+        let record = usage_log::RelayUsageRecord {
+            v: 1,
+            ts: crate::modules::config::now_ms(),
+            ok: true,
+            protocol: protocol_name(self.protocol).to_string(),
+            stream: self.stream,
+            requested_model: self.requested_model.clone(),
+            model: self.resolved_model.clone(),
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt.saturating_add(completion),
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            usage_source: usage_source.to_string(),
+            duration_ms: elapsed_ms(self.started),
+            status: 200,
+            error_code: None,
+        };
+        self.log.record(&record);
+    }
+
+    fn finish_err(&self, status: u16, code: &str) {
+        if !self.mark_written() {
+            return;
+        }
+        let record = usage_log::RelayUsageRecord {
+            v: 1,
+            ts: crate::modules::config::now_ms(),
+            ok: false,
+            protocol: protocol_name(self.protocol).to_string(),
+            stream: self.stream,
+            requested_model: self.requested_model.clone(),
+            model: self.resolved_model.clone(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            usage_source: "none".to_string(),
+            duration_ms: elapsed_ms(self.started),
+            status,
+            error_code: Some(code.to_string()),
+        };
+        self.log.record(&record);
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+impl Drop for UsageGuard {
+    fn drop(&mut self) {
+        if self.state.load(Ordering::SeqCst) == USAGE_PENDING {
+            self.finish_err(0, "aborted");
+        }
+    }
+}
+
 struct BridgeState {
     _permit: tokio::sync::OwnedSemaphorePermit,
     _in_flight: InFlightGuard,
@@ -512,6 +970,16 @@ struct BridgeState {
     protocol: Protocol,
     finished: bool,
     pending: VecDeque<Event>,
+    guard: Option<Arc<UsageGuard>>,
+    usage: Option<usage_log::UpstreamUsage>,
+}
+
+impl Drop for BridgeState {
+    fn drop(&mut self) {
+        if let Some(guard) = &self.guard {
+            guard.finish_err(0, "aborted");
+        }
+    }
 }
 
 impl BridgeState {
@@ -554,6 +1022,9 @@ impl BridgeState {
                     }
                 }
             }
+            if let Some(guard) = &self.guard {
+                guard.finish_ok(self.usage);
+            }
             self.finished = true;
             return;
         }
@@ -563,9 +1034,19 @@ impl BridgeState {
                 let class = classify_upstream(200, payload);
                 let (_, code, err_type) = class_spec(Protocol::OpenAi, class, 502);
                 let _ = c;
+                if let Some(guard) = &self.guard {
+                    guard.finish_err(200, code);
+                }
                 self.push_error_event(code, err_type, class_message(class));
                 self.finished = true;
                 return;
+            }
+            if payload.contains("\"usage\"") {
+                if let Ok(value) = serde_json::from_str::<Value>(payload) {
+                    if let Some(usage) = usage_log::parse_openai_usage(&value) {
+                        self.usage = Some(usage);
+                    }
+                }
             }
             self.pending
                 .push_back(Event::default().data(payload.to_string()));
@@ -582,9 +1063,15 @@ impl BridgeState {
             let class = classify_upstream(200, payload);
             let (_, code, err_type) = class_spec(Protocol::Anthropic, class, 502);
             let _ = c;
+            if let Some(guard) = &self.guard {
+                guard.finish_err(200, code);
+            }
             self.push_error_event(code, err_type, class_message(class));
             self.finished = true;
             return;
+        }
+        if let Some(usage) = usage_log::parse_openai_usage(&val) {
+            self.usage = Some(usage);
         }
         if let Some(anth) = self.anth.as_mut() {
             let evs = anth.feed(&val);
@@ -606,6 +1093,31 @@ impl BridgeState {
                 self.push_error_event("upstream_stream_interrupted", "api_error", "upstream stream interrupted")
             }
         }
+        if let Some(guard) = &self.guard {
+            guard.finish_err(200, "upstream_stream_interrupted");
+        }
+    }
+
+    /// 上游空闲超时：流已以 200 建立但未正常结束，按失败记录（不伪造 ok/200）。
+    fn finish_timeout(&mut self) {
+        match self.protocol {
+            Protocol::OpenAi => self.push_error_event(
+                "upstream_timeout",
+                "server_error",
+                "upstream stream idle timeout",
+            ),
+            Protocol::Anthropic => {
+                self.push_error_event(
+                    "upstream_timeout",
+                    "api_error",
+                    "upstream stream idle timeout",
+                )
+            }
+        }
+        if let Some(guard) = &self.guard {
+            guard.finish_err(200, "upstream_timeout");
+        }
+        self.finished = true;
     }
 
     fn finish_eof(&mut self) {
@@ -626,6 +1138,9 @@ impl BridgeState {
             }
             self.finished = true;
         }
+        if let Some(guard) = &self.guard {
+            guard.finish_ok(self.usage);
+        }
     }
 }
 
@@ -636,6 +1151,7 @@ fn build_sse_response(
     protocol: Protocol,
     model: String,
     estimated_input_tokens: u64,
+    guard: Option<Arc<UsageGuard>>,
 ) -> Response {
     let anth = if protocol == Protocol::Anthropic {
         Some(AnthropicSseState::new(model, estimated_input_tokens))
@@ -651,6 +1167,8 @@ fn build_sse_response(
         protocol,
         finished: false,
         pending: VecDeque::new(),
+        guard,
+        usage: None,
     };
     let stream = futures_util::stream::unfold(state, |mut st: BridgeState| async move {
         loop {
@@ -676,8 +1194,11 @@ fn build_sse_response(
                     st.push_transport_error();
                     st.finished = true;
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     st.finish_eof();
+                }
+                Err(_) => {
+                    st.finish_timeout();
                 }
             }
         }
@@ -720,6 +1241,45 @@ fn process_nonstream_payload(payload: &str, chunks: &mut Vec<Value>) -> Option<U
 
 async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) -> Response {
     service.total_requests.fetch_add(1, Ordering::Relaxed);
+    let requested_model = raw
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let estimated_input = convert::estimate_input_tokens(&raw);
+    let cfg0 = service.config_snapshot().await;
+    let official = active_official_names(&service).await;
+    let resolved_model = config::resolve_model_with(&requested_model, &cfg0, &official);
+    let guard = UsageGuard::new(
+        service.usage_log.clone(),
+        protocol,
+        requested_model,
+        resolved_model.clone(),
+        stream,
+        estimated_input,
+    );
+    let resp = run_chat_inner(&service, raw, protocol, &cfg0, &resolved_model, &guard).await;
+    if guard.is_pending() {
+        let status = resp.status().as_u16();
+        let code = resp
+            .extensions()
+            .get::<errors::LocalErrorCode>()
+            .map(|c| c.0.clone())
+            .unwrap_or_else(|| "error".to_string());
+        guard.finish_err(status, &code);
+    }
+    resp
+}
+
+async fn run_chat_inner(
+    service: &Arc<RelayService>,
+    raw: Value,
+    protocol: Protocol,
+    cfg0: &RelayConfig,
+    resolved_model: &str,
+    guard: &Arc<UsageGuard>,
+) -> Response {
     let valid_messages = raw
         .get("messages")
         .and_then(Value::as_array)
@@ -736,18 +1296,16 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
         );
     }
 
-    let cfg0 = service.config_snapshot().await;
     let client_req_model = raw
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let resolved_model = config::resolve_model(&client_req_model, &cfg0);
     let client_wants_stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let clean_base = if protocol == Protocol::OpenAi {
         raw.clone()
     } else {
-        match convert::anthropic_request_to_openai(&raw, &cfg0) {
+        match convert::anthropic_request_to_openai(&raw, cfg0) {
             Ok(v) => v,
             Err(msg) => {
                 return errors::local_error_response(
@@ -810,7 +1368,7 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
         let msgs_ref = clean_base.get("messages").unwrap_or(&Value::Null);
         headers::derive_conversation_id(
             &cfg0.account_id.clone().unwrap_or_default(),
-            &resolved_model,
+            resolved_model,
             msgs_ref,
         )
     };
@@ -952,7 +1510,7 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
             );
         }
 
-        let mut prepared = sanitize::prepare_upstream_body(&clean_base, &resolved_model, cfg.scrub_11128);
+        let mut prepared = sanitize::prepare_upstream_body(&clean_base, resolved_model, cfg.scrub_11128);
         while channel_rung > 0 {
             let next = match channel_rung {
                 1 => sanitize::force_system_head(&prepared),
@@ -1056,13 +1614,19 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
                     .record_success(&account_id);
             }
             if client_wants_stream {
+                let sse_guard = if guard.hand_off() {
+                    Some(guard.clone())
+                } else {
+                    None
+                };
                 return build_sse_response(
                     permit,
                     in_flight,
                     resp,
                     protocol,
-                    resolved_model.clone(),
+                    resolved_model.to_string(),
                     estimated_input_tokens,
+                    sse_guard,
                 );
             }
             let mut stream = Box::pin(resp.bytes_stream());
@@ -1130,7 +1694,9 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
                     None,
                 );
             }
-            let agg = sse::aggregate_openai_chunks(&chunks, &resolved_model);
+            let agg = sse::aggregate_openai_chunks(&chunks, resolved_model);
+            let usage = usage_log::parse_openai_usage(&agg);
+            guard.finish_ok(usage);
             return match protocol {
                 Protocol::OpenAi => Json(agg).into_response(),
                 Protocol::Anthropic => Json(convert::openai_to_anthropic_message(&agg, &client_req_model)).into_response(),

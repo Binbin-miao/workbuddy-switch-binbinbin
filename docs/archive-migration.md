@@ -28,7 +28,7 @@ Tauri commands.rs::archive_*        server api.rs GET/POST /api/archive/*      C
 |---|---|---|
 | `accounts` | `accounts.json`（含 access_token） | 是 |
 | `settings` | 签到 / 旅行 / 限流 / GitHub 更新 / 自动轮换配置 | 否 |
-| `logs` | 签到、每日对话、自动轮换日志 + `notifications.json` | 否 |
+| `logs` | 签到、每日活跃上报、自动轮换日志 + `notifications.json` | 否 |
 | `stats` | `credit_usage_snapshots.json`、`official_usage_cache.json` | 否 |
 | `memory` | **两个档位根**（`.workbuddy` / `.workbuddy-ai`）下 `user-*-personal/` 的 `*.md` 与 `memory/**/*.md` | 否 |
 | `experts` | 两个档位根下 `experts/custom/<uid>/experts.json`（只带名字，不带 GB 级插件本体） | 否 |

@@ -164,7 +164,7 @@ describe("Token 统计会话内缓存（30min TTL + inflight 去重）", () => {
 });
 
 describe("数据源映射表与可用性三态", () => {
-  it("TOKEN_SOURCES 按固定顺序覆盖 5 个数据源，第 5 个是 JetBrains 插件", async () => {
+  it("TOKEN_SOURCES 按固定顺序覆盖 6 个数据源，第 6 个是接口转换", async () => {
     const page = await freshModule();
 
     expect(page.TOKEN_SOURCES.map((item) => item.key)).toEqual([
@@ -173,6 +173,7 @@ describe("数据源映射表与可用性三态", () => {
       "codebuddy-cli",
       "codebuddy-ide",
       "codebuddy-jetbrains",
+      "local-relay",
     ]);
     expect(page.TOKEN_SOURCES.map((item) => item.label)).toEqual([
       "WorkBuddy",
@@ -180,6 +181,7 @@ describe("数据源映射表与可用性三态", () => {
       "CodeBuddy CLI",
       "CodeBuddy IDE / VS Code",
       "CodeBuddy 插件（JetBrains）",
+      "接口转换",
     ]);
   });
 

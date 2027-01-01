@@ -780,13 +780,9 @@ mod tests {
         }
     }
 
-    /// `WB_SWITCH_HOME` 是进程级全局变量：本模块里改写它的用例互相串行。
-    static HOME_ENV_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_home_env() -> std::sync::MutexGuard<'static, ()> {
-        HOME_ENV_SERIAL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// `WB_SWITCH_HOME` 是进程级全局变量：全 crate 改写它的用例共用 config 的串行锁。
+    fn lock_home_env() -> tokio::sync::MutexGuard<'static, ()> {
+        crate::modules::config::test_support::lock_home_env_blocking()
     }
 
     #[test]

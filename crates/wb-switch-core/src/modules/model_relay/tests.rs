@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde_json::{json, Value};
 
 use super::*;
@@ -27,8 +27,6 @@ fn temp_dir() -> TempDirGuard {
     TempDirGuard(p)
 }
 
-static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 struct HomeGuard {
     dir: TempDirGuard,
     prev: Option<OsString>,
@@ -36,7 +34,8 @@ struct HomeGuard {
 }
 
 async fn isolate_home() -> HomeGuard {
-    let lock = HOME_LOCK.lock().await;
+    // 与全 crate 改写 `WB_SWITCH_HOME` 的用例共用同一把进程级串行锁。
+    let lock = crate::modules::config::test_support::lock_home_env().await;
     let dir = temp_dir();
     let prev = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
     std::env::set_var(crate::modules::config::HOME_ENV_VAR, &dir.0);
@@ -246,6 +245,93 @@ async fn start_relay_with_policy(
 async fn stop_server(tx: tokio::sync::oneshot::Sender<()>, handle: tokio::task::JoinHandle<()>) {
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}
+
+const CATALOG_PRIMARY_PATH: &str = "/v3/config";
+const CATALOG_FALLBACK_PATH: &str = "/v2/enterprises/personal/models";
+
+struct CatalogMockState {
+    hits: Mutex<Vec<(String, HashMap<String, String>)>>,
+    replies: Mutex<HashMap<String, (u16, String)>>,
+}
+
+async fn catalog_mock_handler(
+    State(state): State<Arc<CatalogMockState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let hmap: HashMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let path = uri.path().to_string();
+    state.hits.lock().unwrap().push((path.clone(), hmap));
+    let (status, body) = state
+        .replies
+        .lock()
+        .unwrap()
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| (404, "{}".to_string()));
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap())
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+async fn start_catalog_mock(
+    routes: &[(&str, u16, String)],
+) -> (
+    String,
+    Arc<CatalogMockState>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut map = HashMap::new();
+    for (path, status, body) in routes {
+        map.insert((*path).to_string(), (*status, body.clone()));
+    }
+    let state = Arc::new(CatalogMockState {
+        hits: Mutex::new(Vec::new()),
+        replies: Mutex::new(map),
+    });
+    let app = axum::Router::new()
+        .route(CATALOG_PRIMARY_PATH, get(catalog_mock_handler))
+        .route(CATALOG_FALLBACK_PATH, get(catalog_mock_handler))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (format!("http://127.0.0.1:{port}"), state, tx, handle)
+}
+
+fn catalog_ok_body(ids: &[&str]) -> String {
+    let models: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "name": format!("name-{id}"),
+                "credits": 2,
+                "maxInputTokens": 200000,
+                "maxOutputTokens": 16000,
+            })
+        })
+        .collect();
+    json!({"code": 0, "data": {"models": models}}).to_string()
 }
 
 fn http_client() -> reqwest::Client {
@@ -2242,4 +2328,1148 @@ async fn client_disconnect_releases_permit_and_active_stream_returns_zero() {
 
 fn service_active(svc: &RelayService) -> usize {
     svc.runtime_stats().0
+}
+
+fn official_model(id: &str) -> OfficialModel {
+    OfficialModel {
+        id: id.to_string(),
+        name: None,
+        credits: None,
+        max_input_tokens: Some(128_000),
+        max_output_tokens: Some(8_192),
+    }
+}
+
+fn usage_records(svc: &RelayService) -> Vec<usage_log::RelayUsageRecord> {
+    let path = svc.usage_log().path();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<usage_log::RelayUsageRecord>(line).unwrap())
+        .collect()
+}
+
+fn sse_no_usage_body() -> String {
+    concat!(
+        "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fast-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string()
+}
+
+#[test]
+fn resolve_model_with_truth_table_all_rows() {
+    use std::collections::BTreeSet;
+    let official: BTreeSet<String> = [
+        "claude-sonnet-4-5",
+        "gpt-6-astra",
+        "gemini-3-flash",
+        "o3-xxx",
+        "o4-mini",
+        "deep-model",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let mut cfg = RelayConfig::default();
+    assert_eq!(cfg.default_model, "fast-model");
+
+    // 行 1：显式映射优先于官方真名与前缀。
+    cfg.model_map.insert("claude-sonnet-4-5".into(), "custom-up".into());
+    cfg.model_map.insert("claude-x".into(), "custom-up".into());
+    assert_eq!(
+        config::resolve_model_with("claude-sonnet-4-5", &cfg, &official),
+        "custom-up"
+    );
+    assert_eq!(config::resolve_model_with("claude-x", &cfg, &official), "custom-up");
+    cfg.model_map.clear();
+
+    // 行 2/3：官方真名带前缀也原样直通。
+    for name in [
+        "claude-sonnet-4-5",
+        "gpt-6-astra",
+        "gemini-3-flash",
+        "o3-xxx",
+        "o4-mini",
+    ] {
+        assert_eq!(config::resolve_model_with(name, &cfg, &official), name);
+    }
+    // 行 4：不带前缀的官方真名不变。
+    assert_eq!(config::resolve_model_with("deep-model", &cfg, &official), "deep-model");
+    // 行 5：不在清单的带前缀名仍改写为 default_model。
+    assert_eq!(
+        config::resolve_model_with("claude-other", &cfg, &official),
+        "fast-model"
+    );
+    // 行 6：空 / auto / AUTO → default_model。
+    for input in ["", "auto", "AUTO", "   "] {
+        assert_eq!(config::resolve_model_with(input, &cfg, &official), "fast-model");
+    }
+    // 行 7：auto 即便被塞进 official 也绝不直通。
+    let mut poisoned = official.clone();
+    poisoned.insert("auto".into());
+    assert_eq!(
+        config::resolve_model_with("auto", &cfg, &poisoned),
+        "fast-model"
+    );
+    assert_eq!(
+        config::resolve_model_with("AUTO", &cfg, &poisoned),
+        "fast-model"
+    );
+    // 行 8：不在清单、无前缀 → 原样。
+    assert_eq!(config::resolve_model_with("kimi-k2", &cfg, &official), "kimi-k2");
+    // 行 9：前后空白 trim。
+    assert_eq!(
+        config::resolve_model_with(" claude-sonnet-4-5 ", &cfg, &official),
+        "claude-sonnet-4-5"
+    );
+    // 行 10：被 sanitize 丢弃的映射（→空 / →auto）回落到前缀规则。
+    let cfg_sanitized = cfg
+        .apply_patch(RelayConfigPatch {
+            model_map: Some(BTreeMap::from([
+                ("claude-x".to_string(), "".to_string()),
+                ("claude-y".to_string(), "auto".to_string()),
+            ])),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(cfg_sanitized.model_map.is_empty());
+    assert_eq!(
+        config::resolve_model_with("claude-x", &cfg_sanitized, &official),
+        "fast-model"
+    );
+    assert_eq!(
+        config::resolve_model_with("claude-y", &cfg_sanitized, &official),
+        "fast-model"
+    );
+
+    // 空集合与旧 resolve_model 等价（矩阵复跑）。
+    let empty = BTreeSet::new();
+    for input in [
+        "",
+        "auto",
+        "AUTO",
+        "claude-sonnet-4-5",
+        "gpt-5",
+        "gemini-2.5-pro",
+        "o1-preview",
+        "o3-mini",
+        "o4-mini",
+        " fast-model ",
+        "kimi-k2",
+        "deep-model",
+    ] {
+        assert_eq!(
+            config::resolve_model_with(input, &cfg_sanitized, &empty),
+            config::resolve_model(input, &cfg_sanitized),
+            "mismatch for {input:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn official_models_list_union_and_variant_isolation() {
+    let _home = isolate_home().await;
+    let (mock_base, _mock, mtx, mh) = start_mock(sse_success_reply(), vec![]).await;
+    let mut cfg = base_cfg(Some("a1"));
+    cfg.model_map.insert("mapped-key".into(), "upstream-target".into());
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base).await;
+    svc.set_official_models_for_test(
+        WbVariant::Cn,
+        vec![official_model("m1"), official_model("m2")],
+    );
+    svc.set_official_models_for_test(WbVariant::Ai, vec![official_model("ai-only")]);
+
+    let client = http_client();
+    let resp = client
+        .get(format!("{relay}/v1/models"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let json: Value = resp.json().await.unwrap();
+    let ids: std::collections::BTreeSet<String> = json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    let expected: std::collections::BTreeSet<String> = [
+        "auto",
+        "fast-model",
+        "mapped-key",
+        "m1",
+        "m2",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(ids, expected);
+    assert!(!ids.contains("ai-only"));
+
+    let one = client
+        .get(format!("{relay}/v1/models/m1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(one.status(), 200);
+    assert_eq!(one.json::<Value>().await.unwrap()["id"], "m1");
+    let ai_only = client
+        .get(format!("{relay}/v1/models/ai-only"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_only.status(), 404);
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn official_names_passthrough_map_priority_and_fallback_end_to_end() {
+    let _home = isolate_home().await;
+    let (mock_base, mock, mtx, mh) = start_mock(sse_success_reply(), vec![]).await;
+    let client = http_client();
+
+    // A-1：官方真名直通。
+    let cfg = base_cfg(Some("a1"));
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base.clone()).await;
+    svc.set_official_models_for_test(WbVariant::Cn, vec![official_model("claude-sonnet-4-5")]);
+    let r = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &token,
+        &json!({"model": "claude-sonnet-4-5", "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().unwrap().last().unwrap().0["model"], "claude-sonnet-4-5");
+    stop_server(tx, h).await;
+
+    // A-2：显式映射优先于官方真名。
+    let mut cfg2 = base_cfg(Some("a1"));
+    cfg2.model_map
+        .insert("claude-sonnet-4-5".into(), "custom-up".into());
+    let token2 = cfg2.token.clone();
+    let (relay2, svc2, tx2, h2) = start_relay(
+        cfg2,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mock_base.clone(),
+    )
+    .await;
+    svc2.set_official_models_for_test(WbVariant::Cn, vec![official_model("claude-sonnet-4-5")]);
+    let r2 = post_json(
+        &client,
+        &format!("{relay2}/v1/chat/completions"),
+        &token2,
+        &json!({"model": "claude-sonnet-4-5", "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(r2.status(), 200);
+    let _ = r2.bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().unwrap().last().unwrap().0["model"], "custom-up");
+    stop_server(tx2, h2).await;
+
+    // A-3：auto 不变量 → default_model。
+    let mut cfg3 = base_cfg(Some("a1"));
+    cfg3.default_model = "deep-model".into();
+    let token3 = cfg3.token.clone();
+    let (relay3, svc3, tx3, h3) = start_relay(
+        cfg3,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mock_base.clone(),
+    )
+    .await;
+    svc3.set_official_models_for_test(WbVariant::Cn, vec![official_model("m1")]);
+    let r3 = post_json(
+        &client,
+        &format!("{relay3}/v1/chat/completions"),
+        &token3,
+        &json!({"model": "auto", "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(r3.status(), 200);
+    let _ = r3.bytes().await.unwrap();
+    assert_eq!(mock.seen.lock().unwrap().last().unwrap().0["model"], "deep-model");
+    stop_server(tx3, h3).await;
+
+    // A-4：清单为空 → 退回旧行为（claude-x → default_model；kimi-k2 原样）。
+    let cfg4 = base_cfg(Some("a1"));
+    let token4 = cfg4.token.clone();
+    let (relay4, _svc4, tx4, h4) = start_relay(
+        cfg4,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mock_base.clone(),
+    )
+    .await;
+    for (requested, expected) in [("claude-x", "fast-model"), ("kimi-k2", "kimi-k2")] {
+        let r4 = post_json(
+            &client,
+            &format!("{relay4}/v1/chat/completions"),
+            &token4,
+            &json!({"model": requested, "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(r4.status(), 200);
+        let _ = r4.bytes().await.unwrap();
+        assert_eq!(
+            mock.seen.lock().unwrap().last().unwrap().0["model"],
+            expected,
+            "requested={requested}"
+        );
+    }
+    stop_server(tx4, h4).await;
+    stop_server(mtx, mh).await;
+}
+
+#[test]
+fn classify_upstream_is_variant_independent() {
+    let cn_account = json!({"id": "a-cn", "variant": "cn"});
+    let ai_account = json!({"id": "a-ai", "variant": "ai"});
+    assert_eq!(account::variant_of(&cn_account), WbVariant::Cn);
+    assert_eq!(account::variant_of(&ai_account), WbVariant::Ai);
+
+    // 每个用例给出 CN / AI 各自档位的响应文本（如 11140 的中英文文案），
+    // 用真实账号解析出的档位选择 body，断言两档位分类结果与期望一致。
+    let cases: [(u16, &str, &str, UpstreamClass); 6] = [
+        (401, "{}", "{}", UpstreamClass::AuthEdge),
+        (
+            200,
+            "{\"code\":12153,\"message\":\"offline user session not found\"}",
+            "{\"code\":12153,\"message\":\"offline user session not found\"}",
+            UpstreamClass::SessionDead,
+        ),
+        (
+            429,
+            "{\"code\":6004,\"msg\":\"rate\"}",
+            "{\"code\":6004,\"msg\":\"rate\"}",
+            UpstreamClass::SoftRate,
+        ),
+        (
+            403,
+            "{\"code\":11128,\"msg\":\"blocked\"}",
+            "{\"code\":11128,\"msg\":\"blocked\"}",
+            UpstreamClass::ChannelPrompt,
+        ),
+        (
+            403,
+            "{\"code\":11140,\"msg\":\"账号存在异常行为\"}",
+            "{\"code\":11140,\"msg\":\"Restricted due to unusual activity\"}",
+            UpstreamClass::AccountRestricted,
+        ),
+        (500, "boom", "boom", UpstreamClass::Server),
+    ];
+    let classify_for = |account: &Value, status: u16, cn_body: &str, ai_body: &str| {
+        let body = match account::variant_of(account) {
+            WbVariant::Cn => cn_body,
+            WbVariant::Ai => ai_body,
+        };
+        classify_upstream(status, body)
+    };
+    for (status, cn_body, ai_body, expected) in &cases {
+        let cn_class = classify_for(&cn_account, *status, cn_body, ai_body);
+        let ai_class = classify_for(&ai_account, *status, cn_body, ai_body);
+        assert_eq!(cn_class, *expected, "cn status={status} body={cn_body}");
+        assert_eq!(ai_class, *expected, "ai status={status} body={ai_body}");
+        assert_eq!(cn_class, ai_class, "status={status}");
+    }
+}
+
+#[test]
+fn local_error_response_carries_local_error_code_extension() {
+    let openai = errors::local_error_response(
+        Protocol::OpenAi,
+        400,
+        "channel_reject",
+        "invalid_request_error",
+        "upstream rejected",
+        None,
+    );
+    assert_eq!(
+        openai
+            .extensions()
+            .get::<errors::LocalErrorCode>()
+            .map(|c| c.0.as_str()),
+        Some("channel_reject")
+    );
+    let anthropic = errors::local_error_response(
+        Protocol::Anthropic,
+        429,
+        "local_busy",
+        "rate_limit_error",
+        "busy",
+        Some(10),
+    );
+    assert_eq!(
+        anthropic
+            .extensions()
+            .get::<errors::LocalErrorCode>()
+            .map(|c| c.0.as_str()),
+        Some("local_busy")
+    );
+    assert_eq!(anthropic.headers()["retry-after"], "10");
+    assert_eq!(anthropic.headers()["x-should-retry"], "false");
+}
+
+#[test]
+fn copilot_host_literal_appears_only_in_official_models() {
+    let needle = ["copilot", "tencent", "com"].join(".");
+    let sources = [
+        ("mod.rs", include_str!("mod.rs")),
+        ("config.rs", include_str!("config.rs")),
+        ("errors.rs", include_str!("errors.rs")),
+        ("headers.rs", include_str!("headers.rs")),
+        ("auth.rs", include_str!("auth.rs")),
+        ("convert.rs", include_str!("convert.rs")),
+        ("sanitize.rs", include_str!("sanitize.rs")),
+        ("sse.rs", include_str!("sse.rs")),
+        ("models_json.rs", include_str!("models_json.rs")),
+        ("usage_log.rs", include_str!("usage_log.rs")),
+        ("tests.rs", include_str!("tests.rs")),
+    ];
+    for (name, source) in sources {
+        assert!(
+            !source.contains(&needle),
+            "copilot host literal leaked into {name}"
+        );
+    }
+    assert!(include_str!("official_models.rs").contains(&needle));
+    assert!(official_models::catalog_urls(WbVariant::Ai)
+        .iter()
+        .all(|url| !url.contains(&needle)));
+}
+
+#[tokio::test]
+async fn usage_record_openai_nonstream_and_stream_success() {
+    let _home = isolate_home().await;
+    let (mock_base, _m, mtx, mh) = start_mock(sse_success_reply(), vec![]).await;
+    let cfg = base_cfg(Some("a1"));
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base).await;
+    let client = http_client();
+
+    // 非流式
+    let r = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &token,
+        &json!({"model": "fast-model", "stream": false, "messages": [{"role": "user", "content": "你好"}]}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1);
+    let rec = &recs[0];
+    assert!(rec.ok);
+    assert_eq!(rec.v, 1);
+    assert_eq!(rec.protocol, "openai");
+    assert!(!rec.stream);
+    assert_eq!(rec.requested_model, "fast-model");
+    assert_eq!(rec.model, "fast-model");
+    assert_eq!(rec.usage_source, "upstream");
+    assert_eq!(rec.prompt_tokens, 10);
+    assert_eq!(rec.completion_tokens, 4);
+    assert_eq!(rec.total_tokens, 14);
+    assert_eq!(rec.status, 200);
+    assert_eq!(rec.error_code, None);
+
+    // 流式（同一服务，追加第 2 行）
+    let r2 = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &token,
+        &json!({"model": "auto", "stream": true, "messages": [{"role": "user", "content": "你好"}]}),
+    )
+    .await;
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while usage_records(&svc).len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 2);
+    let rec2 = &recs[1];
+    assert!(rec2.ok);
+    assert!(rec2.stream);
+    assert_eq!(rec2.requested_model, "auto");
+    assert_eq!(rec2.model, "fast-model");
+    assert_eq!(rec2.usage_source, "upstream");
+    assert_eq!(rec2.prompt_tokens, 10);
+    assert_eq!(rec2.completion_tokens, 4);
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn usage_record_estimated_when_upstream_omits_usage() {
+    let _home = isolate_home().await;
+    let no_usage = MockReply {
+        status: 200,
+        content_type: "text/event-stream",
+        body: sse_no_usage_body(),
+        headers: Vec::new(),
+        delay_ms: 0,
+    };
+    let (mock_base, _m, mtx, mh) = start_mock(no_usage, vec![]).await;
+    let cfg = base_cfg(Some("a1"));
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base).await;
+    let client = http_client();
+
+    let body = json!({"model": "fast-model", "stream": false, "messages": [{"role": "user", "content": "估算一下"}]});
+    let expected = convert::estimate_input_tokens(&body);
+    let r = post_json(&client, &format!("{relay}/v1/chat/completions"), &token, &body).await;
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].usage_source, "estimated");
+    assert_eq!(recs[0].prompt_tokens, expected);
+    assert_eq!(recs[0].completion_tokens, 0);
+    assert!(expected > 0);
+
+    let sbody = json!({"model": "fast-model", "stream": true, "messages": [{"role": "user", "content": "估算一下"}]});
+    let sexpected = convert::estimate_input_tokens(&sbody);
+    let r2 = post_json(&client, &format!("{relay}/v1/chat/completions"), &token, &sbody).await;
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while usage_records(&svc).len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].usage_source, "estimated");
+    assert_eq!(recs[1].prompt_tokens, sexpected);
+    assert_eq!(recs[1].completion_tokens, 0);
+    assert!(recs[1].stream);
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn usage_record_anthropic_stream_protocol_and_model() {
+    let _home = isolate_home().await;
+    let (mock_base, _m, mtx, mh) = start_mock(sse_success_reply(), vec![]).await;
+    let cfg = base_cfg(Some("a1"));
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base).await;
+    let client = http_client();
+
+    let r = post_json(
+        &client,
+        &format!("{relay}/v1/messages"),
+        &token,
+        &json!({"model": "claude-3", "max_tokens": 16, "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while usage_records(&svc).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].ok);
+    assert_eq!(recs[0].protocol, "anthropic");
+    assert_eq!(recs[0].requested_model, "claude-3");
+    assert_eq!(recs[0].model, "fast-model");
+    assert!(recs[0].stream);
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn usage_record_failures_and_count_tokens_exclusion() {
+    let _home = isolate_home().await;
+    let client = http_client();
+
+    // 11128 渠道拒绝
+    let (mb, _m, mtx, mh) = start_mock(
+        json_reply(403, json!({"code": 11128, "msg": "prompt fingerprint blocked"})),
+        vec![],
+    )
+    .await;
+    let cfg = base_cfg(Some("a1"));
+    let tok = cfg.token.clone();
+    let (relay, svc, tx, h) = start_relay(
+        cfg,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mb,
+    )
+    .await;
+    let r = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &tok,
+        &chat_body(false),
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+    let _ = r.bytes().await.unwrap();
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1);
+    let rec = &recs[0];
+    assert!(!rec.ok);
+    assert_eq!(rec.error_code.as_deref(), Some("channel_reject"));
+    assert_eq!(rec.status, 400);
+    assert_eq!(rec.usage_source, "none");
+    assert_eq!(rec.prompt_tokens, 0);
+    assert_eq!(rec.completion_tokens, 0);
+    assert_eq!(rec.total_tokens, 0);
+
+    // 本地 400（messages 为空）
+    let r2 = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &tok,
+        &json!({"model": "auto", "messages": []}),
+    )
+    .await;
+    assert_eq!(r2.status(), 400);
+    let _ = r2.bytes().await.unwrap();
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 2);
+    assert!(!recs[1].ok);
+    assert_eq!(recs[1].error_code.as_deref(), Some("invalid_request_error"));
+    assert_eq!(recs[1].status, 400);
+
+    // count_tokens 不写记录
+    let before = usage_records(&svc).len();
+    let ct = post_json(
+        &client,
+        &format!("{relay}/v1/messages/count_tokens"),
+        &tok,
+        &json!({"model": "claude-3", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(ct.status(), 200);
+    let _ = ct.bytes().await.unwrap();
+    assert_eq!(usage_records(&svc).len(), before);
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn usage_record_local_busy_429() {
+    let _home = isolate_home().await;
+    let mut delayed = sse_success_reply();
+    delayed.delay_ms = 300;
+    let (mb, mock, mtx, mh) = start_mock(delayed.clone(), vec![]).await;
+    *mock.fallback.lock().unwrap() = delayed;
+    let mut cfg = base_cfg(Some("a1"));
+    cfg.concurrency = 1;
+    let tok = cfg.token.clone();
+    let policy = RetryPolicy {
+        queue_wait_timeout_ms: 100,
+        ..fast_retry()
+    };
+    let (relay, svc, tx, h) = start_relay_with_policy(
+        cfg,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mb,
+        policy,
+    )
+    .await;
+    let client = http_client();
+    let url = format!("{relay}/v1/chat/completions");
+    let c2 = client.clone();
+    let u2 = url.clone();
+    let t2 = tok.clone();
+    let task = tokio::spawn(async move { post_json(&c2, &u2, &t2, &chat_body(false)).await });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mock.hits.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "mock never received first request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let busy = post_json(&client, &url, &tok, &chat_body(false)).await;
+    assert_eq!(busy.status(), 429);
+    assert_eq!(busy.json::<Value>().await.unwrap()["error"]["code"], "local_busy");
+    let first = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("first request timed out")
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let _ = first.bytes().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while usage_records(&svc).len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs.iter().filter(|r| r.ok).count(), 1);
+    let busy_rec = recs
+        .iter()
+        .find(|r| r.error_code.as_deref() == Some("local_busy"))
+        .expect("local_busy record");
+    assert!(!busy_rec.ok);
+    assert_eq!(busy_rec.status, 429);
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn usage_record_client_disconnect_writes_single_aborted_record() {
+    let _home = isolate_home().await;
+    async fn slow_stream() -> Response {
+        let s = futures_util::stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(
+                        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fast-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"first\"}}]}\n\n",
+                    )),
+                    1,
+                )),
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    None
+                }
+            }
+        });
+        Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(s))
+            .unwrap()
+    }
+    let app = axum::Router::new().route("/v2/chat/completions", post(slow_stream));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = listener.local_addr().unwrap().port();
+    let (mtx, mrx) = tokio::sync::oneshot::channel::<()>();
+    let mh = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = mrx.await;
+            })
+            .await;
+    });
+    let mb = format!("http://127.0.0.1:{mport}");
+    let cfg = base_cfg(Some("a1"));
+    let tok = cfg.token.clone();
+    let (relay, svc, tx, h) = start_relay(
+        cfg,
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        mb,
+    )
+    .await;
+    let client = http_client();
+    {
+        let resp = post_json(
+            &client,
+            &format!("{relay}/v1/chat/completions"),
+            &tok,
+            &chat_body(true),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let mut bs = resp.bytes_stream();
+        let first = bs.next().await;
+        assert!(first.is_some());
+        // 丢弃响应流，模拟客户端中途断开。
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (service_active(&svc) != 0 || usage_records(&svc).is_empty())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    if !recs[0].ok {
+        assert_eq!(recs[0].error_code.as_deref(), Some("aborted"));
+        assert_eq!(recs[0].status, 0);
+    }
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
+async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
+    let client = http_client();
+    let cn_account = fake_account("a-cn", "tok-cn", true);
+    let ai_account = fake_account("a-ai", "tok-ai", false);
+
+    // CN：主 500 → 回退 /v2 一次成功；设备票只在 CN 头发送。
+    let (base, mock, tx, h) = start_catalog_mock(&[
+        (CATALOG_PRIMARY_PATH, 500, "{}".into()),
+        (
+            CATALOG_FALLBACK_PATH,
+            200,
+            catalog_ok_body(&["m-b", "m-a"]),
+        ),
+    ])
+    .await;
+    let urls = [
+        format!("{base}{CATALOG_PRIMARY_PATH}"),
+        format!("{base}{CATALOG_FALLBACK_PATH}"),
+    ];
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let models = official_models::fetch_official_models_with(
+        &client,
+        &cn_account,
+        WbVariant::Cn,
+        &url_refs,
+        Some("v3:device-ticket"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m-a", "m-b"]
+    );
+    assert_eq!(models[0].max_input_tokens, Some(200_000));
+    assert_eq!(models[0].max_output_tokens, Some(16_000));
+    {
+        let hits = mock.hits.lock().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
+        assert_eq!(hits[1].0, CATALOG_FALLBACK_PATH);
+        for (path, headers) in hits.iter() {
+            assert_eq!(
+                headers.get("x-device-token").map(String::as_str),
+                Some("v3:device-ticket"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer tok-cn"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("accept-language").map(String::as_str),
+                Some("zh-CN"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-requested-with").map(String::as_str),
+                Some("XMLHttpRequest"),
+                "{path}"
+            );
+            assert!(headers
+                .get("user-agent")
+                .is_some_and(|ua| ua.starts_with("WorkBuddy/")));
+            for banned in ["origin", "referer", "cookie", "x-machine-id", "x-session-id"] {
+                assert!(!headers.contains_key(banned), "{path} {banned}");
+            }
+        }
+    }
+    stop_server(tx, h).await;
+
+    // CN：主返回空清单 → 也回退一次；无设备票时不发送该头。
+    let (base, mock, tx, h) = start_catalog_mock(&[
+        (CATALOG_PRIMARY_PATH, 200, catalog_ok_body(&[])),
+        (CATALOG_FALLBACK_PATH, 500, "{}".into()),
+    ])
+    .await;
+    let urls = [
+        format!("{base}{CATALOG_PRIMARY_PATH}"),
+        format!("{base}{CATALOG_FALLBACK_PATH}"),
+    ];
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let err = official_models::fetch_official_models_with(
+        &client,
+        &cn_account,
+        WbVariant::Cn,
+        &url_refs,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "官方清单为空");
+    {
+        let hits = mock.hits.lock().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(!hits[0].1.contains_key("x-device-token"));
+        assert!(!hits[1].1.contains_key("x-device-token"));
+    }
+    stop_server(tx, h).await;
+
+    // CN：两个端点都 500 → 返回主错误，只尝试一次兜底（共 2 次请求）。
+    let (base, mock, tx, h) = start_catalog_mock(&[
+        (CATALOG_PRIMARY_PATH, 500, "{}".into()),
+        (CATALOG_FALLBACK_PATH, 500, "{}".into()),
+    ])
+    .await;
+    let urls = [
+        format!("{base}{CATALOG_PRIMARY_PATH}"),
+        format!("{base}{CATALOG_FALLBACK_PATH}"),
+    ];
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let err = official_models::fetch_official_models_with(
+        &client,
+        &cn_account,
+        WbVariant::Cn,
+        &url_refs,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("HTTP 500"), "{err}");
+    assert_eq!(mock.hits.lock().unwrap().len(), 2);
+    stop_server(tx, h).await;
+
+    // AI：失败不回退（即便兜底端点可用也不请求）；绝不发送设备头。
+    let (base, mock, tx, h) = start_catalog_mock(&[
+        (CATALOG_PRIMARY_PATH, 500, "{}".into()),
+        (
+            CATALOG_FALLBACK_PATH,
+            200,
+            catalog_ok_body(&["must-not-be-hit"]),
+        ),
+    ])
+    .await;
+    let urls = [format!("{base}{CATALOG_PRIMARY_PATH}")];
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let err = official_models::fetch_official_models_with(
+        &client,
+        &ai_account,
+        WbVariant::Ai,
+        &url_refs,
+        Some("v3:must-not-send"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("HTTP 500"), "{err}");
+    {
+        let hits = mock.hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
+        let headers = &hits[0].1;
+        assert!(!headers.contains_key("x-device-token"));
+        assert!(!headers.contains_key("x-device-token-error"));
+        assert_eq!(
+            headers.get("accept-language").map(String::as_str),
+            Some("en-US")
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer tok-ai")
+        );
+        assert!(headers
+            .get("user-agent")
+            .is_some_and(|ua| ua.starts_with("workbuddy-ai/")));
+        for banned in ["origin", "referer", "cookie"] {
+            assert!(!headers.contains_key(banned), "{banned}");
+        }
+    }
+    stop_server(tx, h).await;
+
+    // AI 成功路径同样只取一份清单。
+    let (base, mock, tx, h) = start_catalog_mock(&[(
+        CATALOG_PRIMARY_PATH,
+        200,
+        catalog_ok_body(&["ai-m1"]),
+    )])
+    .await;
+    let urls = [format!("{base}{CATALOG_PRIMARY_PATH}")];
+    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let models = official_models::fetch_official_models_with(
+        &client,
+        &ai_account,
+        WbVariant::Ai,
+        &url_refs,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "ai-m1");
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+    stop_server(tx, h).await;
+}
+
+#[tokio::test]
+async fn official_catalog_reports_none_stale_live_and_cache_without_err() {
+    let _home = isolate_home().await;
+
+    // 无绑定账号 → variant null + source none + error，不联网。
+    let svc_no_account = RelayService::new_for_test(
+        base_cfg(None),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    let no_account = svc_no_account.official_catalog(true).await;
+    assert_eq!(no_account["variant"], Value::Null);
+    assert_eq!(no_account["source"], "none");
+    assert_eq!(no_account["models"].as_array().unwrap().len(), 0);
+    assert_eq!(no_account["fetchedAt"], Value::Null);
+    assert_eq!(no_account["error"], "请先绑定账号");
+
+    // 官方 500 + 无缓存 → source none + error 非空（业务失败不 Err、不阻塞）。
+    let (base, mock, tx, h) = start_catalog_mock(&[
+        (CATALOG_PRIMARY_PATH, 500, "{}".into()),
+        (CATALOG_FALLBACK_PATH, 500, "{}".into()),
+    ])
+    .await;
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    svc.set_catalog_urls_for_test(vec![
+        format!("{base}{CATALOG_PRIMARY_PATH}"),
+        format!("{base}{CATALOG_FALLBACK_PATH}"),
+    ]);
+    let none = svc.official_catalog(true).await;
+    assert_eq!(none["variant"], "cn");
+    assert_eq!(none["source"], "none");
+    assert_eq!(none["models"].as_array().unwrap().len(), 0);
+    assert_eq!(none["fetchedAt"], Value::Null);
+    assert!(
+        none["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("HTTP 500")),
+        "{none}"
+    );
+    assert_eq!(mock.hits.lock().unwrap().len(), 2);
+
+    // 官方 500 + 有旧缓存 → source stale，旧列表照常返回，error 非空。
+    svc.set_official_models_for_test(WbVariant::Cn, vec![official_model("cached-m1")]);
+    let stale = svc.official_catalog(true).await;
+    assert_eq!(stale["variant"], "cn");
+    assert_eq!(stale["source"], "stale");
+    assert_eq!(stale["models"][0]["id"], "cached-m1");
+    assert!(stale["fetchedAt"].as_i64().is_some());
+    assert!(
+        stale["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("HTTP 500")),
+        "{stale}"
+    );
+    assert_eq!(mock.hits.lock().unwrap().len(), 4);
+
+    // 官方成功 → live；随后 refresh=false 命中内存缓存（cache），不再发请求。
+    mock.replies.lock().unwrap().insert(
+        CATALOG_PRIMARY_PATH.to_string(),
+        (200, catalog_ok_body(&["live-a", "live-b"])),
+    );
+    let live = svc.official_catalog(true).await;
+    assert_eq!(live["variant"], "cn");
+    assert_eq!(live["source"], "live");
+    assert_eq!(live["error"], Value::Null);
+    let ids: Vec<&str> = live["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["live-a", "live-b"]);
+    let after_live = mock.hits.lock().unwrap().len();
+    assert_eq!(after_live, 5);
+    assert!(svc.official_names(WbVariant::Cn).contains("live-a"));
+
+    let cached = svc.official_catalog(false).await;
+    assert_eq!(cached["source"], "cache");
+    assert_eq!(cached["error"], Value::Null);
+    assert_eq!(cached["models"][0]["id"], "live-a");
+    assert_eq!(mock.hits.lock().unwrap().len(), after_live);
+
+    stop_server(tx, h).await;
+}
+
+#[tokio::test]
+async fn active_variant_awaits_config_write_lock() {
+    let _home = isolate_home().await;
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    svc.set_official_models_for_test(WbVariant::Cn, vec![official_model("m-locked")]);
+
+    let guard = svc.config.write().await;
+    let svc_for_task = svc.clone();
+    let waiter = tokio::spawn(async move { svc_for_task.active_variant().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !waiter.is_finished(),
+        "active_variant 在写锁竞争时必须等待读锁而不是立即返回 None"
+    );
+    drop(guard);
+    let variant = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(variant, Some(WbVariant::Cn));
+
+    let names = active_official_names(&svc).await;
+    assert!(names.contains("m-locked"), "{names:?}");
+    assert_eq!(svc.active_variant_sync(), Some(WbVariant::Cn));
+}
+
+#[tokio::test]
+async fn stream_idle_timeout_records_failed_usage_not_fake_ok() {
+    let _home = isolate_home().await;
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let guard = UsageGuard::new(
+            svc.usage_log().clone(),
+            protocol,
+            "m-req".to_string(),
+            "m-res".to_string(),
+            true,
+            9,
+        );
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let stream: std::pin::Pin<
+            Box<dyn futures_util::Stream<Item = reqwest::Result<axum::body::Bytes>> + Send>,
+        > = Box::pin(futures_util::stream::pending());
+        let mut state = BridgeState {
+            _permit: permit,
+            _in_flight: InFlightGuard(Arc::new(AtomicUsize::new(0))),
+            stream,
+            buf: SseBuffer::default(),
+            anth: None,
+            protocol,
+            finished: false,
+            pending: VecDeque::new(),
+            guard: Some(guard),
+            usage: None,
+        };
+        state.finish_timeout();
+        assert!(state.finished);
+        assert_eq!(state.pending.len(), 1, "超时必须产出错误帧");
+        drop(state);
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    for (rec, protocol) in recs.iter().zip(["openai", "anthropic"]) {
+        assert!(!rec.ok);
+        assert_eq!(rec.protocol, protocol);
+        assert_eq!(rec.status, 200);
+        assert_eq!(rec.error_code.as_deref(), Some("upstream_timeout"));
+        assert_eq!(rec.usage_source, "none");
+        assert_eq!(rec.prompt_tokens, 0);
+        assert_eq!(rec.completion_tokens, 0);
+        assert_eq!(rec.total_tokens, 0);
+    }
 }

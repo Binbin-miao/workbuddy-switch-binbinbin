@@ -37,7 +37,7 @@ import {
 } from "@/components/ui/chart";
 import { DemoAction } from "@/components/demo-action";
 import { ScanProgress } from "@/components/scan-progress";
-import { CodeBuddyCnIdeMark, CodeBuddyMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
+import { CodeBuddyCnIdeMark, CodeBuddyMark, RelayMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
 import {
   Dialog,
   DialogContent,
@@ -77,6 +77,8 @@ type DistributionKey = "projects" | "models";
 const TOKEN_SOURCE_STORAGE_KEY = "wb-switch:token-stats:source";
 const RANKING_LIMIT = 10;
 const REQUEST_PAGE_SIZE = 50;
+/** 支持「查看请求明细」的来源。 */
+const DETAIL_SOURCES: SourceKey[] = ["codebuddy-cli", "local-relay"];
 
 /**
  * 数据源 Tab 的唯一事实源：顺序、文案、图标都在这里，加第 6 个源只加一行。
@@ -88,6 +90,7 @@ export const TOKEN_SOURCES = [
   { key: "codebuddy-cli", label: "CodeBuddy CLI", Icon: CodeBuddyMark },
   { key: "codebuddy-ide", label: "CodeBuddy IDE / VS Code", Icon: CodeBuddyCnIdeMark },
   { key: "codebuddy-jetbrains", label: "CodeBuddy 插件（JetBrains）", Icon: CodeBuddyCnIdeMark },
+  { key: "local-relay", label: "接口转换", Icon: RelayMark },
 ] as const satisfies readonly {
   key: SourceKey;
   label: string;
@@ -112,6 +115,9 @@ export function sourceAvailability(
 
 /** 空态文案按三态分流：没装 / 装了没数据 / 有数据但记录为 0。 */
 export function emptySourceMessage(source: TokenStatsSource): string {
+  if (source.source === "local-relay") {
+    return "尚无接口转换调用记录：通过本机接口发起一次模型调用后，这里会出现用量（含失败调用数）。";
+  }
   if (source.availability === "not-installed") {
     return "本机未检测到 CodeBuddy 数据目录（可忽略此栏）。";
   }
@@ -1414,7 +1420,9 @@ function RequestDetailDialog({
         <DialogHeader>
           <DialogTitle>请求明细</DialogTitle>
           <DialogDescription>
-            每次模型调用一行，按时间倒序展示本地 CodeBuddy CLI 日志记录。
+            {source.source === "local-relay"
+              ? "每次接口转换调用一行，按时间倒序展示本地接口用量记录。"
+              : "每次模型调用一行，按时间倒序展示本地 CodeBuddy CLI 日志记录。"}
           </DialogDescription>
         </DialogHeader>
         {rows.length === 0 ? (
@@ -1741,7 +1749,7 @@ export default function TokenStatsPage() {
           )}
         </div>
         <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
-          {active === "codebuddy-cli" && (
+          {DETAIL_SOURCES.includes(active) && (
             <Button
               className="shrink-0"
               variant="outline"

@@ -1406,6 +1406,21 @@ pub async fn http_request_raw(
     proxy: Option<&str>,
     follow_redirects: bool,
 ) -> (u16, HashMap<String, String>, String) {
+    http_request_raw_with_content_type(url, method, body, headers, proxy, follow_redirects, None)
+        .await
+}
+
+/// 同 [`http_request_raw`]，`content_type = Some(ct)` 时请求线上**只有这一份** Content-Type
+/// （`headers` 里的同名头被忽略，避免 reqwest `.header` 追加出双头）；`None` 保持原行为。
+pub async fn http_request_raw_with_content_type(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+    proxy: Option<&str>,
+    follow_redirects: bool,
+    content_type: Option<&str>,
+) -> (u16, HashMap<String, String>, String) {
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let client = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
         Some(proxy) => {
@@ -1437,9 +1452,15 @@ pub async fn http_request_raw(
         }
     };
     let mut req = client.request(method, url);
-    req = req.header("Content-Type", "application/json");
+    req = req.header(
+        "Content-Type",
+        content_type.unwrap_or("application/json"),
+    );
     if let Some(h) = headers {
         for (k, v) in h {
+            if content_type.is_some() && k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             req = req.header(k, v);
         }
     }
@@ -1459,6 +1480,27 @@ pub async fn http_request_raw(
             (status, resp_headers, text)
         }
         Err(e) => (0, HashMap::new(), describe_transport_error(&e)),
+    }
+}
+
+/// 测试专用：进程级 `WB_SWITCH_HOME` 串行锁。
+///
+/// `WB_SWITCH_HOME` 是进程级全局环境变量，而测试默认多线程并行；各模块若各持一把
+/// 模块内锁，跨模块用例仍会互相改写/还原该变量。改写它的所有测试必须共用这一把锁：
+/// 同步 `#[test]` 用 [`lock_home_env_blocking`]，异步 `#[tokio::test]` 用
+/// [`lock_home_env`]（跨 await 持锁不阻塞运行时线程）。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use tokio::sync::{Mutex, MutexGuard};
+
+    static HOME_ENV_SERIAL: Mutex<()> = Mutex::const_new(());
+
+    pub(crate) fn lock_home_env_blocking() -> MutexGuard<'static, ()> {
+        HOME_ENV_SERIAL.blocking_lock()
+    }
+
+    pub(crate) async fn lock_home_env() -> MutexGuard<'static, ()> {
+        HOME_ENV_SERIAL.lock().await
     }
 }
 

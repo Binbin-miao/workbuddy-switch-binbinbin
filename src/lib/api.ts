@@ -28,8 +28,12 @@ import type {
   MirrorPreview,
   MirrorReport,
   ModelRelayConfigPatch,
+  ModelRelayOfficialModels,
   ModelRelayStatus,
   ModelRelayTestResult,
+  RelayModelsFileAddResult,
+  RelayModelsFileOverview,
+  RelayModelsFileRemoveResult,
   DisplayField,
   TokenStatistics,
   ErrorLogKind,
@@ -1091,7 +1095,7 @@ export function checkin(accountId: string): Promise<CheckinResult> {
  */
 export function checkinAll(variant?: WbVariant, respectWindow?: boolean): Promise<{
   accounts: { accountId: string; email: string; result: string; error?: string; inactive?: boolean; reason?: string }[];
-  /** 签到后补发的「日常对话」汇总；开关关闭或没有可发账号时不返回。 */
+  /** 签到后补发的「活跃上报」汇总；开关关闭或没有可发账号时不返回。 */
   chat?: { sent: number; skipped: number; failed: number };
   status?: string;
   reason?: string;
@@ -1528,10 +1532,10 @@ export function restoreSettingsSyncBackup(
 
 function requireLocalRelayDesktop(): void {
   if (demoModeEnabled) throw new Error(DEMO_UNAVAILABLE_MESSAGE);
-  if (!isDesktop()) throw new Error("本地接口仅在桌面版中可用");
+  if (!isDesktop()) throw new Error("接口转换仅在桌面版中可用");
 }
 
-/** 本地接口状态：桌面宿主查询本机 Tauri 命令，演示模式返回虚构快照；webui 直接拒绝。 */
+/** 接口转换状态：桌面宿主查询本机 Tauri 命令，演示模式返回虚构快照；webui 直接拒绝。 */
 export function getModelRelayStatus(): Promise<ModelRelayStatus> {
   try {
     if (!demoModeEnabled) requireLocalRelayDesktop();
@@ -1581,6 +1585,56 @@ export function testModelRelayConnection(): Promise<ModelRelayTestResult> {
   try {
     requireLocalRelayDesktop();
     return call("model_relay_test_connection");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** 官方当前可用模型清单（按绑定账号档位拉取；业务失败走返回里的 source/error，不抛错）。 */
+export function getOfficialModels(refresh = false): Promise<ModelRelayOfficialModels> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_official_models", { refresh });
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** %USERPROFILE%\.workbuddy\models.json 概览（只含 apiKey 形态枚举，不含明文）。 */
+export function getRelayModelsFileOverview(): Promise<RelayModelsFileOverview> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_models_file_overview");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** 向 models.json 写入一条指向本机接口转换端口的模型条目（后端校验与备份，前端不自解析文件）。 */
+export function addRelayModelToWorkBuddy(options: {
+  modelId: string;
+  name?: string;
+  includeApiKey?: boolean;
+}): Promise<RelayModelsFileAddResult> {
+  try {
+    requireLocalRelayDesktop();
+    const args: Record<string, unknown> = { modelId: options.modelId };
+    if (options.name !== undefined) args.name = options.name;
+    if (options.includeApiKey !== undefined) args.includeApiKey = options.includeApiKey;
+    return call("model_relay_models_file_add", args);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/** 从 models.json 移除一条本机条目（后端三重校验：loopback + expectedUrl 相等）。 */
+export function removeRelayModelFromWorkBuddy(
+  modelId: string,
+  expectedUrl: string,
+): Promise<RelayModelsFileRemoveResult> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_models_file_remove", { modelId, expectedUrl });
   } catch (error) {
     return Promise.reject(error);
   }

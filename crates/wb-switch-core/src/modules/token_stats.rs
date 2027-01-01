@@ -13,7 +13,7 @@
 use chrono::{Datelike, Local, Timelike};
 use serde_json::{json, Map, Value};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -1276,6 +1276,76 @@ fn count_files(roots: &[PathBuf]) -> usize {
     found.len()
 }
 
+pub(crate) const RELAY_SOURCE: &str = "local-relay";
+const RELAY_PROJECT: &str = "接口转换";
+const RELAY_SESSION_OPENAI: &str = "OpenAI 兼容";
+const RELAY_SESSION_ANTHROPIC: &str = "Anthropic 兼容";
+
+/// 纯函数：把 `relay_usage.jsonl` 的 ok 记录折算成一个标准 source 对象。
+pub(crate) fn relay_usage_source(cutoff: Option<i64>, log_path: &Path) -> Value {
+    let file_exists = log_path.is_file();
+    let (records, parse_errors) =
+        crate::modules::model_relay::usage_log::read_ok_records(log_path, cutoff);
+    let mut collector = SourceCollector {
+        collect_requests: true,
+        ..SourceCollector::default()
+    };
+    let mut session_totals: BTreeMap<&'static str, Totals> = BTreeMap::new();
+    for record in &records {
+        let usage = Usage {
+            input: record.prompt_tokens,
+            output: record.completion_tokens,
+            read: record.cache_read_tokens,
+            write: record.cache_write_tokens,
+        };
+        let model_name = if record.model.trim().is_empty() {
+            "未知模型".to_string()
+        } else {
+            record.model.clone()
+        };
+        let value = json!({"timestamp": record.ts, "model": model_name});
+        collector.add(usage, &value, RELAY_PROJECT);
+        let session_id = match record.protocol.as_str() {
+            "anthropic" => RELAY_SESSION_ANTHROPIC,
+            "openai" => RELAY_SESSION_OPENAI,
+            _ => RELAY_SESSION_OPENAI,
+        };
+        session_totals
+            .entry(session_id)
+            .or_default()
+            .add(usage);
+        collector.push_request(RequestRow {
+            timestamp: record.ts,
+            model: model_name,
+            project: RELAY_PROJECT.to_string(),
+            session_id: session_id.to_string(),
+            title: None,
+            usage,
+            thinking: 0,
+        });
+    }
+    for (session_id, totals) in session_totals {
+        collector.push_session(
+            session_id.to_string(),
+            None,
+            RELAY_PROJECT.to_string(),
+            totals,
+        );
+    }
+    let availability = if collector.total.records == 0 {
+        "no-data"
+    } else {
+        "ready"
+    };
+    let mut value = collector.into_value(
+        RELAY_SOURCE,
+        if file_exists { 1 } else { 0 },
+        availability,
+    );
+    value["parseErrors"] = json!(parse_errors);
+    value
+}
+
 /// 预枚举分母（IDE 侧）：与 `ide_source` 内部用同一个 `ide_index_files` 口径。
 fn count_ide_index_files(roots: &[PathBuf]) -> usize {
     let mut found = Vec::new();
@@ -1286,7 +1356,7 @@ fn count_ide_index_files(roots: &[PathBuf]) -> usize {
 }
 
 /// Return independent WorkBuddy (CN), WorkBuddy AI, CodeBuddy CLI,
-/// CodeBuddy IDE, and CodeBuddy JetBrains-plugin aggregates.
+/// CodeBuddy IDE, CodeBuddy JetBrains-plugin, and local-relay aggregates.
 /// `days` is interpreted in Rust using the same millisecond clock for every source.
 pub fn get_statistics(days: Option<i64>) -> Value {
     get_statistics_with_progress(days, None)
@@ -1344,7 +1414,7 @@ pub fn get_statistics_with_progress(
                 scan_ref,
                 WbVariant::Ai.data_root().is_dir(),
             ),
-            // 请求明细目前只对 CodeBuddy CLI 开放（见 spec 的 requests 契约）。
+            // 请求明细目前对 CodeBuddy CLI 与 local-relay 开放（见 spec 的 requests 契约）。
             source_from_roots(
                 &cli_roots,
                 "codebuddy-cli",
@@ -1368,6 +1438,13 @@ pub fn get_statistics_with_progress(
                 cutoff,
                 &ide_projects,
                 scan_ref,
+            ),
+            // 接口转换（local-relay）：本机 127.0.0.1 中继的脱敏 usage 记录。
+            relay_usage_source(
+                cutoff,
+                &crate::modules::model_relay::usage_log::log_path(
+                    &crate::modules::config::store_dir(),
+                ),
             ),
         ],
     });
@@ -2405,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn get_statistics_returns_five_isolated_sources() {
+    fn get_statistics_returns_six_isolated_sources() {
         let value = get_statistics(None);
         let sources = value["sources"].as_array().expect("sources");
         let names: Vec<_> = sources
@@ -2419,7 +2496,8 @@ mod tests {
                 "workbuddy-ai",
                 "codebuddy-cli",
                 "codebuddy-ide",
-                "codebuddy-jetbrains"
+                "codebuddy-jetbrains",
+                "local-relay"
             ]
         );
         // 国际版与国内版是两个独立 source，不合并。
@@ -2432,6 +2510,125 @@ mod tests {
                 "{availability} 不是合法可用性"
             );
         }
+    }
+
+    #[test]
+    fn relay_usage_source_aggregates_ok_records_only() {
+        use crate::modules::model_relay::usage_log::{log_path, RelayUsageRecord};
+        let dir = std::env::temp_dir().join(format!(
+            "wb-switch-token-stats-relay-{}-{}",
+            std::process::id(),
+            crate::modules::config::now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = log_path(&dir);
+        let ts1 = 1_767_225_600_000i64;
+        let ts2 = ts1 + 86_400_000;
+        let ts3 = ts2 + 1_000;
+        let mk = |ts: i64, ok: bool, protocol: &str, model: &str, p: u64, c: u64, r: u64, w: u64| RelayUsageRecord {
+            v: 1,
+            ts,
+            ok,
+            protocol: protocol.to_string(),
+            stream: false,
+            requested_model: model.to_string(),
+            model: model.to_string(),
+            prompt_tokens: p,
+            completion_tokens: c,
+            total_tokens: p + c,
+            cache_read_tokens: r,
+            cache_write_tokens: w,
+            usage_source: (if ok { "upstream" } else { "none" }).to_string(),
+            duration_ms: 5,
+            status: if ok { 200 } else { 400 },
+            error_code: if ok { None } else { Some("channel_reject".into()) },
+        };
+        let mut raw = String::new();
+        for rec in [
+            mk(ts1, true, "openai", "m1", 100, 10, 20, 5),
+            mk(ts2, false, "openai", "m2", 0, 0, 0, 0),
+            mk(ts2, true, "anthropic", "m2", 50, 5, 0, 0),
+            mk(ts3, true, "openai", "m1", 30, 3, 0, 0),
+        ] {
+            raw.push_str(&serde_json::to_string(&rec).unwrap());
+            raw.push('\n');
+        }
+        raw.push_str("{not-json\n");
+        fs::write(&path, raw).unwrap();
+
+        let source = relay_usage_source(None, &path);
+        assert_eq!(source["source"], "local-relay");
+        assert_eq!(source["availability"], "ready");
+        assert_eq!(source["filesScanned"], 1);
+        assert_eq!(source["parseErrors"], 1);
+        assert_eq!(source["summary"]["records"], 3);
+        assert_eq!(source["summary"]["input"], 180);
+        assert_eq!(source["summary"]["output"], 18);
+        assert_eq!(source["summary"]["cacheRead"], 20);
+        assert_eq!(source["summary"]["cacheWrite"], 5);
+        assert_eq!(source["summary"]["total"], 203);
+        assert_eq!(source["coverageStartAt"], ts1);
+        assert_eq!(source["coverageEndAt"], ts3);
+
+        let models = source["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        let model_total = |name: &str| {
+            models
+                .iter()
+                .find(|m| m["key"] == name)
+                .map(|m| m["total"].as_u64().unwrap())
+                .unwrap()
+        };
+        assert_eq!(model_total("m1"), 148);
+        assert_eq!(model_total("m2"), 55);
+
+        let projects = source["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["key"], "接口转换");
+
+        let sessions = source["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let mut session_ids: Vec<&str> = sessions
+            .iter()
+            .map(|s| s["sessionId"].as_str().unwrap())
+            .collect();
+        session_ids.sort_unstable();
+        assert_eq!(session_ids, vec!["Anthropic 兼容", "OpenAI 兼容"]);
+
+        let daily = source["daily"].as_array().unwrap();
+        assert_eq!(daily.len(), 2);
+        let daily_by_model = source["dailyByModel"].as_object().unwrap();
+        assert_eq!(daily_by_model.len(), 2);
+        assert!(source["hours"].as_array().is_some_and(|h| !h.is_empty()));
+
+        let requests = source["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 3);
+        let stamps: Vec<i64> = requests
+            .iter()
+            .map(|r| r["timestamp"].as_i64().unwrap())
+            .collect();
+        assert_eq!(stamps, vec![ts3, ts2, ts1]);
+        assert_eq!(requests[0]["model"], "m1");
+
+        // cutoff 过滤。
+        let filtered = relay_usage_source(Some(ts2), &path);
+        assert_eq!(filtered["summary"]["records"], 2);
+        assert_eq!(filtered["requests"].as_array().unwrap().len(), 2);
+
+        // 空文件 / 缺失文件。
+        let empty_path = log_path(&dir.join("empty"));
+        fs::create_dir_all(dir.join("empty")).unwrap();
+        fs::write(&empty_path, "").unwrap();
+        let empty = relay_usage_source(None, &empty_path);
+        assert_eq!(empty["availability"], "no-data");
+        assert_eq!(empty["filesScanned"], 1);
+        assert_eq!(empty["summary"]["records"], 0);
+        let missing = relay_usage_source(None, &dir.join("nope.jsonl"));
+        assert_eq!(missing["availability"], "no-data");
+        assert_eq!(missing["filesScanned"], 0);
+        assert_eq!(missing["summary"]["records"], 0);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 国际版数据根缺少 jsonl 根时返回空集，不报错。

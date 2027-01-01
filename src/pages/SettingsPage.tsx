@@ -478,7 +478,7 @@ function AutoCheckinCard() {
     enqueueCheckinSave({ enabled }, { title: enabled ? "自动签到已开启" : "自动签到已关闭" });
   }
 
-  /** 签到后自动发对话：拨动即落盘，失败回滚到上一份已确认配置。 */
+  /** 签到后自动上报活跃：拨动即落盘，失败回滚到上一份已确认配置。 */
   function onToggleChatOnCheckin(chat: boolean) {
     const current = draftRef.current;
     if (!current) return;
@@ -486,7 +486,7 @@ function AutoCheckinCard() {
     enqueueCheckinSave(
       { chat_on_checkin: chat },
       {
-        title: chat ? "已开启：签到后自动发对话" : "已关闭：签到后不再自动发对话",
+        title: chat ? "已开启：签到后自动上报活跃" : "已关闭：签到后不再自动上报活跃",
       },
     );
   }
@@ -578,7 +578,7 @@ function AutoCheckinCard() {
         .map((a) => `${a.email}（${a.error}）`)
         .join("；");
       const chatSent = res.chat?.sent ?? 0;
-      const chatNote = chatSent > 0 ? `，已发对话 ${chatSent} 个` : "";
+      const chatNote = chatSent > 0 ? `，已上报活跃 ${chatSent} 个` : "";
       const text = `签到完成：成功 ${ok}，已签 ${already}，失败 ${err}，已忽略 ${skipped} 个关闭自动签到的账号${chatNote}${detail ? `。${detail}` : ""}`;
       const allFailed = res.accounts.length > 0 && err === res.accounts.length;
       const allSkippedOrUnavailable =
@@ -761,12 +761,12 @@ function AutoCheckinCard() {
 
                   <SettingsFieldRow
                     className={PANEL_ROW}
-                    label="签到后自动发一条对话"
-                    description="让每个账号当天完成一次对话，点亮「额度活跃地图」；每号每天最多一条，内容随机"
+                    label="签到后自动上报活跃（不消耗积分）"
+                    description="签到后为每个账号上报一次活跃事件，点亮「额度活跃地图」；不发起对话、不消耗积分；每号每天最多一次"
                   >
                     <DemoAction>
                       <Switch
-                        aria-label="签到后自动发一条对话"
+                        aria-label="签到后自动上报活跃（不消耗积分）"
                         checked={cfg.chat_on_checkin !== false}
                         onCheckedChange={onToggleChatOnCheckin}
                       />
