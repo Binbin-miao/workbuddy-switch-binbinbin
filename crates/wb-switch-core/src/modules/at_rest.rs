@@ -34,9 +34,11 @@
 //!   托管提示语义原样保留），绝不 panic、绝不发空 Bearer。
 //! - 副本没有 `refresh_token`，因此上游的 401 刷新分支不会因本次改动被触发——
 //!   本次改动**不引入任何刷新/写库行为**。
-//! - 仅国内版（`WbVariant::Cn`）支持；仅 Windows 能取到 at-rest 密钥，其它平台
-//!   `client_backed_account` 直接 `None`（`account_has_client_envelope` /
-//!   `client_account_with_token` 仍可用、可测）。
+//! - 仅 Windows 能取到 at-rest 密钥，其它平台 `client_backed_account` 直接 `None`
+//!   （`account_has_client_envelope` / `client_account_with_token` 仍可用、可测）。
+//! - 国内版 / 国际版（两档 `WbVariant`）都支持：live 认证文件按账号档位读取；取 key 时
+//!   先试本档位 exe，再回退另一档位 exe（两档客户端共用同一 at-rest 密钥派生，跨机实测
+//!   国内版 exe 的 `loggerGet()` 也能解国际版信封）。
 
 use serde_json::{json, Value};
 
@@ -174,7 +176,7 @@ pub fn can_resolve_client_account(account: &Value) -> bool {
     if disabled_by_env() || !cfg!(windows) {
         return false;
     }
-    if !account_has_client_envelope(account) || variant_of(account) != WbVariant::Cn {
+    if !account_has_client_envelope(account) {
         return false;
     }
     if account.get("access_token").is_some_and(is_envelope_value) {
@@ -185,9 +187,7 @@ pub fn can_resolve_client_account(account: &Value) -> bool {
 
 /// 纯判定（live 根注入；不看环境/平台、不读盘），供单测。
 fn can_resolve_with_live_root(account: &Value, live_root: Option<&Value>) -> bool {
-    account_has_client_envelope(account)
-        && variant_of(account) == WbVariant::Cn
-        && prefer_client_envelope_with(account, live_root)
+    account_has_client_envelope(account) && prefer_client_envelope_with(account, live_root)
 }
 
 /// 测试专用：串行化会修改 / 读取 `WB_SWITCH_DISABLE_AT_REST` 或密钥缓存的单测，防并发抖动。
@@ -233,20 +233,16 @@ pub(crate) fn seed_test_key_and_envelope(plain_at: &str) -> Value {
 /// 尝试把账号解析成「客户端当前会话的明文请求副本」。
 ///
 /// - 无客户端信封 → 立刻 `None`（不 spawn 子进程）；
-/// - 非国内版 / 非 Windows / 已置 `WB_SWITCH_DISABLE_AT_REST` → `None`；
+/// - 非 Windows / 已置 `WB_SWITCH_DISABLE_AT_REST` → `None`；
 /// - 明文族代次比客户端信封更新（`prefer_client_envelope_with` 为 `false`）→ `None`，
 ///   让调用方回落既有明文 / 托管逻辑，绝不把请求钉到旧信封 AT 上；
 /// - 否则按序尝试候选信封：live 认证文件（同 uid）→ `account.desktop_credentials.access_token`
 ///   → `account.access_token`，取第一个「解密成功且 JWT `exp` 未过期（或没有 `exp`）」的明文；
-/// - 解密用本进程缓存的 at-rest key（10 分钟 TTL，并发单飞；取密钥失败后 60s 冷却期内
-///   直接 `None`，不 spawn 子进程）；
+/// - 解密用本进程缓存的 at-rest key（按信封 keyId 命中；10 分钟 TTL，并发单飞；取密钥失败后
+///   60s 冷却期内直接 `None`，不 spawn 子进程）；
 /// - 成功返回 [`client_account_with_token`] 副本；任何失败/异常一律 `None`（不 panic）。
 pub async fn client_backed_account(account: &Value) -> Option<Value> {
     if disabled_by_env() || !account_has_client_envelope(account) {
-        return None;
-    }
-    // at-rest key 只有国内版客户端有；国际版账号保持既有行为。
-    if variant_of(account) != WbVariant::Cn {
         return None;
     }
     // 纯信封账号门控无需 live 根即可放行，不必为它先读文件；其余账号读一次 live 根，
@@ -292,10 +288,25 @@ pub fn client_account_with_token(account: &Value, at: &str, exp_ms: Option<i64>)
 }
 
 /// 选出第一个可用的明文 AT，并包成请求副本。
+///
+/// 每个候选信封先解析 `keyId`：命中缓存直接用；未命中才按候选 exe 取密钥（只取一次，
+/// 同一 `keyId` 在本轮不重复 spawn）。取到的 key 与信封 keyId 不匹配绝不拿去解密——
+/// [`open_field`] 自身也会校验 keyId，双保险。
 #[cfg(windows)]
 async fn resolve_client_account(account: &Value, live_root: Option<&Value>) -> Option<Value> {
-    let cached = cached_at_rest_key().await?;
+    let preferred = variant_of(account);
+    let mut attempted_key_ids: Vec<String> = Vec::new();
     for envelope in envelope_candidates_with(account, live_root) {
+        let Some(key_id) = envelope_key_id(&envelope) else {
+            continue;
+        };
+        if attempted_key_ids.contains(&key_id) {
+            continue;
+        }
+        let Some(cached) = at_rest_key_for(&key_id, preferred).await else {
+            attempted_key_ids.push(key_id);
+            continue;
+        };
         if let Some((plain, exp_ms)) = accept_candidate(&envelope, &cached.key, &cached.key_id) {
             return Some(client_account_with_token(account, &plain, exp_ms));
         }
@@ -369,10 +380,11 @@ fn live_envelope_from_account(account: &Value, live_root: Option<&Value>) -> Opt
     live_envelope_from_root(root, &uid)
 }
 
-/// 读本机 live 认证文件根对象（国内版）；读不到 / 账号无 uid → `None`。
+/// 读本机 live 认证文件根对象（按账号档位选文件，国内版 / 国际版各一份）；
+/// 读不到 / 账号无 uid → `None`。
 fn live_auth_root_for(account: &Value) -> Option<Value> {
     get_str(account, "uid")?;
-    let path = crate::modules::auth_file::auth_file_path(WbVariant::Cn);
+    let path = crate::modules::auth_file::auth_file_path(variant_of(account));
     crate::modules::auth_file::read_auth_file_at(&path)
 }
 
@@ -421,51 +433,82 @@ struct CachedKey {
 }
 
 /// 密钥缓存 + 失败退避状态。时刻一律由调用方注入，便于单测不必真等 60s。
+///
+/// 可同时持有多个 keyId（国内版 / 国际版安装实例或客户端密钥轮换后 keyId 可能不同），
+/// 按 keyId 命中；TTL 与失败冷却语义与单 key 版本一致。
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct KeyCache {
-    key: Option<CachedKey>,
+    keys: Vec<CachedKey>,
     failed_at: Option<Instant>,
+    /// 负缓存：取到了密钥但 keyId 与目标不匹配的 keyId → 最近一次未命中时刻。
+    /// 只在 `FAILURE_BACKOFF` 内对**该 keyId** 短路，不误伤其它 keyId。
+    missed_at: Vec<(String, Instant)>,
 }
 
 #[cfg(any(windows, test))]
 impl KeyCache {
-    /// TTL 内未过期的缓存密钥。
-    fn fresh_key(&self, now: Instant) -> Option<CachedKey> {
-        self.key
-            .as_ref()
-            .filter(|cached| now.saturating_duration_since(cached.at) < KEY_CACHE_TTL)
+    /// TTL 内未过期且 keyId 匹配的缓存密钥。
+    fn fresh_key_for(&self, key_id: &str, now: Instant) -> Option<CachedKey> {
+        self.keys
+            .iter()
+            .find(|cached| {
+                cached.key_id == key_id && now.saturating_duration_since(cached.at) < KEY_CACHE_TTL
+            })
             .cloned()
     }
 
-    /// 距上次失败是否仍在冷却期内（期内一律短路，不 spawn、不阻塞）。
+    /// 距上次取密钥失败是否仍在冷却期内（期内一律短路，不 spawn、不阻塞）。
     fn in_failure_backoff(&self, now: Instant) -> bool {
         self.failed_at
             .is_some_and(|at| now.saturating_duration_since(at) < FAILURE_BACKOFF)
     }
 
-    /// 单次取密钥的闸门判定：命中新鲜缓存 → `Fresh`；失败冷却期内 → `Backoff`
-    /// （缓存即使过期也一样短路）；否则才允许 `Fetch`（spawn 一次）。
-    fn lookup(&self, now: Instant) -> KeyLookup {
-        if let Some(cached) = self.fresh_key(now) {
+    /// 该 keyId 是否处于「取到了密钥但 keyId 不匹配」的负缓存期内。
+    fn in_miss_backoff(&self, key_id: &str, now: Instant) -> bool {
+        self.missed_at.iter().any(|(missed_id, at)| {
+            missed_id == key_id && now.saturating_duration_since(*at) < FAILURE_BACKOFF
+        })
+    }
+
+    /// 单次取密钥的闸门判定（按目标 keyId）：命中新鲜缓存 → `Fresh`；未命中且失败
+    /// 冷却期内或该 keyId 处于不匹配负缓存期内 → `Backoff`（不 spawn）；否则才允许
+    /// `Fetch`（spawn 候选 exe）。
+    fn lookup(&self, key_id: &str, now: Instant) -> KeyLookup {
+        if let Some(cached) = self.fresh_key_for(key_id, now) {
             return KeyLookup::Fresh(cached);
         }
-        if self.in_failure_backoff(now) {
+        if self.in_failure_backoff(now) || self.in_miss_backoff(key_id, now) {
             return KeyLookup::Backoff;
         }
         KeyLookup::Fetch
     }
 
-    /// 成功：写缓存并清除失败标记。
+    /// 成功：按 keyId 写入/替换缓存、清该 keyId 的 miss，并清除失败标记（多个 keyId 并存）。
     fn store_success(&mut self, key: CachedKey) {
-        self.key = Some(key);
+        self.clear_miss(&key.key_id);
+        self.keys.retain(|cached| cached.key_id != key.key_id);
+        self.keys.push(key);
         self.failed_at = None;
     }
 
-    /// 失败：清缓存并记录失败时刻，进入冷却期。
+    /// 失败：记录失败时刻，进入冷却期（已取得的其它 keyId 缓存继续可用；过期判定由 TTL 管）。
     fn store_failure(&mut self, now: Instant) {
-        self.key = None;
         self.failed_at = Some(now);
+    }
+
+    /// 记录「取到密钥但 keyId 与目标不匹配」：只对目标 keyId 负缓存（同 keyId 重记刷新时刻，
+    /// 顺带清掉已过期的其它 miss 条目）。
+    fn store_miss(&mut self, key_id: &str, now: Instant) {
+        self.missed_at.retain(|(missed_id, at)| {
+            missed_id != key_id && now.saturating_duration_since(*at) < FAILURE_BACKOFF
+        });
+        self.missed_at.push((key_id.to_string(), now));
+    }
+
+    /// 清除单个 keyId 的 miss（成功拿到该 keyId 时调用；不动其它 keyId）。
+    fn clear_miss(&mut self, key_id: &str) {
+        self.missed_at.retain(|(missed_id, _)| missed_id != key_id);
     }
 }
 
@@ -482,38 +525,38 @@ enum KeyLookup {
 
 #[cfg(windows)]
 static KEY_CACHE: Mutex<KeyCache> = Mutex::new(KeyCache {
-    key: None,
+    keys: Vec::new(),
     failed_at: None,
+    missed_at: Vec::new(),
 });
 
 #[cfg(windows)]
 static KEY_FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 取可用密钥：先查缓存；冷却期内直接 `None`；否则单飞 spawn 取一次。
-/// 失败进入 `FAILURE_BACKOFF` 冷却期（期间不 spawn），成功写缓存并清除失败标记。
+/// 取指定 keyId 的可用密钥：先查缓存；冷却期内（取密钥失败或不匹配负缓存）直接 `None`；
+/// 否则单飞 spawn 候选 exe 取。
+///
+/// 取到的每把密钥都按各自 keyId 写入缓存；有 exe 成功取到密钥但 keyId 全不匹配时，为
+/// 目标 keyId 记 `FAILURE_BACKOFF` 负缓存并返回 `None`（同一不匹配 keyId 期内不再 spawn，
+/// 其它 keyId 不受影响）；所有候选 exe 都失败才进入全局 `FAILURE_BACKOFF` 冷却期。
 #[cfg(windows)]
-async fn cached_at_rest_key() -> Option<CachedKey> {
-    match lookup_cached_key() {
+async fn at_rest_key_for(key_id: &str, preferred: WbVariant) -> Option<CachedKey> {
+    match lookup_cached_key(key_id) {
         KeyLookup::Fresh(cached) => return Some(cached),
         KeyLookup::Backoff => return None,
         KeyLookup::Fetch => {}
     }
     let _guard = KEY_FETCH_LOCK.lock().await;
-    // 等锁期间别的请求可能已经取好了，或刚失败进入冷却期。
-    match lookup_cached_key() {
+    // 等锁期间别的请求可能已经取好了，或刚失败/记了 miss 进入冷却期。
+    match lookup_cached_key(key_id) {
         KeyLookup::Fresh(cached) => return Some(cached),
         KeyLookup::Backoff => return None,
         KeyLookup::Fetch => {}
     }
-    match fetch_at_rest_key().await {
-        Ok((key, key_id)) => {
-            let cached = CachedKey {
-                key,
-                key_id,
-                at: Instant::now(),
-            };
-            KEY_CACHE.lock().unwrap_or_else(|p| p.into_inner()).store_success(cached.clone());
-            Some(cached)
+    match fetch_at_rest_keys(preferred, key_id).await {
+        Ok(fetched) => {
+            let mut cache = KEY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            apply_fetch_outcome(&mut cache, fetched, key_id, Instant::now())
         }
         Err(error) => {
             KEY_CACHE
@@ -530,64 +573,190 @@ async fn cached_at_rest_key() -> Option<CachedKey> {
     }
 }
 
+/// 把一次取回的密钥集合落到缓存并判定目标 keyId 是否命中（纯函数，时刻注入便于单测）。
+///
+/// - 取到的每把密钥按各自 keyId 写入缓存（清各自 keyId 的 miss）；
+/// - 命中目标 keyId → 返回匹配密钥；
+/// - 未命中 → 为目标 keyId 记负缓存（`FAILURE_BACKOFF` 内同一 keyId 不再 spawn），
+///   不影响其它 keyId。
+#[cfg(any(windows, test))]
+fn apply_fetch_outcome(
+    cache: &mut KeyCache,
+    fetched: Vec<CachedKey>,
+    wanted_key_id: &str,
+    now: Instant,
+) -> Option<CachedKey> {
+    let mut matched = pick_matching_key(&fetched, wanted_key_id);
+    for mut key in fetched {
+        key.at = now;
+        cache.store_success(key);
+    }
+    match matched.as_mut() {
+        Some(key) => key.at = now,
+        None => cache.store_miss(wanted_key_id, now),
+    }
+    matched
+}
+
 #[cfg(windows)]
-fn lookup_cached_key() -> KeyLookup {
+fn lookup_cached_key(key_id: &str) -> KeyLookup {
     // 前一个持锁者 panic 时恢复缓存而非让整条链路永久中毒（同 account.rs 口径）。
     KEY_CACHE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .lookup(Instant::now())
+        .lookup(key_id, Instant::now())
 }
 
-/// 拉起 WorkBuddy 自带 Electron（Node 模式）读 at-rest 密钥；失败等 `SPAWN_RETRY_DELAY` 再试一次。
+/// 从一次取回的密钥集合里挑出与目标 keyId 匹配的那把（纯函数；不匹配一律 `None`）。
+#[cfg(any(windows, test))]
+fn pick_matching_key(keys: &[CachedKey], key_id: &str) -> Option<CachedKey> {
+    keys.iter().find(|cached| cached.key_id == key_id).cloned()
+}
+
+/// 取 at-rest 密钥的候选 exe 档位顺序：先账号本档位，再回退另一档位。
+///
+/// 两档客户端共用同一 at-rest 密钥派生；本机未安装国际版客户端时，国内版 exe 的
+/// `loggerGet()` 也能取到解国际版信封的 keyId（跨机实测一致）。
+#[cfg(any(windows, test))]
+fn candidate_variants(preferred: WbVariant) -> [WbVariant; 2] {
+    match preferred {
+        WbVariant::Cn => [WbVariant::Cn, WbVariant::Ai],
+        WbVariant::Ai => [WbVariant::Ai, WbVariant::Cn],
+    }
+}
+
+/// 把一次成功取回的 secret 派生成密钥并记录，返回「是否命中目标 keyId」。
+///
+/// 调用方命中即刻停止后续候选 exe 探测：本机常见情况是账号本档位 exe 就取到了目标
+/// keyId，不该再为另一档位白拉起一次 Electron（每次 2 个 PowerShell + 4 次 Electron）。
+#[cfg(any(windows, test))]
+fn record_fetched_secret(
+    keys: &mut Vec<CachedKey>,
+    secret: &str,
+    wanted_key_id: &str,
+    now: Instant,
+) -> bool {
+    let (key, key_id) = derive_at_rest_key(secret);
+    let matched = key_id == wanted_key_id;
+    keys.push(CachedKey { key, key_id, at: now });
+    matched
+}
+
+/// 依次用候选档位 exe 取 at-rest 密钥并派生；某候选派生出的 keyId 命中 `wanted_key_id`
+/// 立即停止探测后续 exe。至少一把 exe 成功即 `Ok`（可含多把不同 keyId 的密钥），所有候选
+/// exe 均不可用/失败才 `Err`。错误文案不含 stdout/stderr/密钥。
 #[cfg(windows)]
-async fn fetch_at_rest_key() -> Result<([u8; 32], String), String> {
-    let exe = crate::modules::device_token::workbuddy_node_exe()
-        .ok_or_else(|| "未找到已安装的 WorkBuddy（无法取 at-rest 密钥）".to_string())?;
+async fn fetch_at_rest_keys(
+    preferred: WbVariant,
+    wanted_key_id: &str,
+) -> Result<Vec<CachedKey>, String> {
+    let mut keys = Vec::new();
+    let mut last_error = None;
+    for variant in candidate_variants(preferred) {
+        let Some(exe) = crate::modules::device_token::workbuddy_node_exe_for(variant) else {
+            continue;
+        };
+        match fetch_key_from_exe(&exe).await {
+            Ok(secret) => {
+                if record_fetched_secret(&mut keys, &secret, wanted_key_id, Instant::now()) {
+                    break;
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if keys.is_empty() {
+        return Err(last_error
+            .unwrap_or_else(|| "未找到已安装的 WorkBuddy（无法取 at-rest 密钥）".to_string()));
+    }
+    Ok(keys)
+}
+
+/// 拉起单个 exe 读 at-rest 密钥；失败等 `SPAWN_RETRY_DELAY` 再试一次。
+#[cfg(windows)]
+async fn fetch_key_from_exe(exe: &Path) -> Result<String, String> {
     let mut last_error = None;
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(SPAWN_RETRY_DELAY).await;
         }
-        match logger_get_once(&exe).await {
-            Ok(secret) => return Ok(derive_at_rest_key(&secret)),
+        match logger_get_once(exe).await {
+            Ok(secret) => return Ok(secret),
             Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| "at-rest 密钥辅助进程未成功".to_string()))
 }
 
-/// 单次 `loggerGet()`：只取 stdout 里的密钥 JSON，错误文案绝不带 stdout / stderr 原文。
+/// 单次 `loggerGet()`：阻塞子进程调用放到 `spawn_blocking`，不占 tokio worker；
+/// 错误文案绝不带 stdout / stderr 原文、密钥或 key 字节。
 #[cfg(windows)]
 async fn logger_get_once(exe: &Path) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(exe);
+    let exe = exe.to_path_buf();
+    tokio::task::spawn_blocking(move || logger_get_once_blocking(&exe))
+        .await
+        .map_err(|error| format!("at-rest 密钥辅助进程任务失败: {error}"))?
+}
+
+/// [`logger_get_once`] 的同步实现：`KEY_FETCH_TIMEOUT` 硬超时，到点 kill + wait 回收子进程。
+/// stderr 置 null：既保证错误文案不含子进程输出，也避免 stderr 管道写满阻塞子进程。
+#[cfg(windows)]
+fn logger_get_once_blocking(exe: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new(exe);
     cmd.arg("-e")
         .arg(LOGGER_GET_SCRIPT)
         .env("ELECTRON_RUN_AS_NODE", "1")
         .env("ELECTRON_NO_ATTACH_CONSOLE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     // CREATE_NO_WINDOW：绝不弹控制台窗口。
     cmd.creation_flags(0x0800_0000);
 
-    let output = tokio::time::timeout(KEY_FETCH_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            format!(
-                "at-rest 密钥辅助进程超时（{}s）",
-                KEY_FETCH_TIMEOUT.as_secs()
-            )
-        })?
+    let mut child = cmd
+        .spawn()
         .map_err(|error| format!("拉起 at-rest 密钥辅助进程失败: {error}"))?;
-    if !output.status.success() {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "at-rest 密钥辅助进程缺少 stdout 管道".to_string())?;
+
+    let deadline = Instant::now() + KEY_FETCH_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "at-rest 密钥辅助进程超时（{}s）",
+                        KEY_FETCH_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 at-rest 密钥辅助进程失败: {error}"));
+            }
+        }
+    };
+    if !status.success() {
         return Err(format!(
             "at-rest 密钥辅助进程退出码异常（exit={:?}）",
-            output.status.code()
+            status.code()
         ));
     }
-    parse_at_rest_secret(&String::from_utf8_lossy(&output.stdout))
+    let mut output = Vec::new();
+    stdout
+        .read_to_end(&mut output)
+        .map_err(|error| format!("读取 at-rest 密钥输出失败: {error}"))?;
+    parse_at_rest_secret(&String::from_utf8_lossy(&output))
 }
 
 /// stdout → `atRestSecretKey`。客户端可能把 JSON 再编码一层字符串，所以允许解析两层。
@@ -668,21 +837,7 @@ fn push_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// 错误文案只描述失败位置，**不含**任何密钥或明文片段。
 #[cfg(any(windows, test))]
 fn open_field(envelope: &Value, key: &[u8; 32], key_id: &str) -> Result<String, String> {
-    let outer = envelope.as_object().ok_or("信封不是 JSON 对象")?;
-    if outer.get(ENCRYPTED_FIELD).and_then(Value::as_i64) != Some(1) {
-        return Err(format!("信封缺少 {ENCRYPTED_FIELD}=1"));
-    }
-    let payload = outer
-        .get(ENVELOPE_PAYLOAD_FIELD)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| format!("信封缺少 {ENVELOPE_PAYLOAD_FIELD} 字段"))?;
-    let inner_bytes = STANDARD
-        .decode(payload)
-        .map_err(|_| "信封 envelope 不是合法 base64".to_string())?;
-    let inner: Value =
-        serde_json::from_slice(&inner_bytes).map_err(|_| "信封内层不是合法 JSON".to_string())?;
+    let inner = envelope_inner(envelope)?;
 
     let suite = inner
         .get("suite")
@@ -733,6 +888,38 @@ fn open_field(envelope: &Value, key: &[u8; 32], key_id: &str) -> Result<String, 
         return Err("信封明文为空".to_string());
     }
     Ok(plain)
+}
+
+/// 解析信封内层 JSON（外层形态 → base64 → JSON）。错误文案不含任何密文/明文内容。
+#[cfg(any(windows, test))]
+fn envelope_inner(envelope: &Value) -> Result<Value, String> {
+    let outer = envelope.as_object().ok_or("信封不是 JSON 对象")?;
+    if outer.get(ENCRYPTED_FIELD).and_then(Value::as_i64) != Some(1) {
+        return Err(format!("信封缺少 {ENCRYPTED_FIELD}=1"));
+    }
+    let payload = outer
+        .get(ENVELOPE_PAYLOAD_FIELD)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("信封缺少 {ENVELOPE_PAYLOAD_FIELD} 字段"))?;
+    let inner_bytes = STANDARD
+        .decode(payload)
+        .map_err(|_| "信封 envelope 不是合法 base64".to_string())?;
+    serde_json::from_slice(&inner_bytes).map_err(|_| "信封内层不是合法 JSON".to_string())
+}
+
+/// 从信封内层取合法形态的 `keyId`（16 位小写十六进制）；形态异常/缺字段 → `None`。
+///
+/// 取密钥阶段用它决定要哪把 at-rest key；绝不用 keyId 不匹配的 key 去解信封。
+#[cfg(any(windows, test))]
+fn envelope_key_id(envelope: &Value) -> Option<String> {
+    let inner = envelope_inner(envelope).ok()?;
+    inner
+        .get("keyId")
+        .and_then(Value::as_str)
+        .filter(|value| is_hex_key_id(value))
+        .map(str::to_string)
 }
 
 #[cfg(any(windows, test))]
@@ -1300,11 +1487,60 @@ mod tests {
         );
     }
 
-    /// 国际版账号：不做信封解密（at-rest key 只有国内版客户端有）。
+    /// 国际版账号同样支持信封解密：种入测试 key 后，AI 纯信封账号与 AI 快照信封账号
+    /// 都应解出明文请求副本（含档位保留、信封字段剥离）。
+    #[cfg(windows)]
     #[tokio::test]
-    async fn client_backed_account_skips_other_variants() {
+    async fn client_backed_account_resolves_ai_variant_envelope() {
+        let _serial = AT_REST_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let envelope = seed_test_key_and_envelope("AI-ENVELOPE-AT");
+
+        // 纯信封国际版账号（无 uid：不读本机 live 文件）。
+        let pure = json!({
+            "id": "ai-pure",
+            "variant": "ai",
+            "access_token": envelope.clone(),
+        });
+        let resolved = client_backed_account(&pure)
+            .await
+            .expect("AI 纯信封账号应能用缓存的测试 key 解出明文副本");
+        assert_eq!(resolved["access_token"], "AI-ENVELOPE-AT");
+        assert_eq!(variant_of(&resolved), WbVariant::Ai, "档位必须随副本保留");
+        assert!(!crate::modules::account::is_envelope(
+            &resolved,
+            "access_token"
+        ));
+        assert!(
+            crate::modules::account::envelope_token_error(&resolved).is_none(),
+            "解密后的请求副本不得再被信封 / 托管拦截"
+        );
+
+        // 快照信封比明文族更新（旧明文 + 新快照信封）。
+        let snapshot_newer = json!({
+            "id": "ai-snapshot",
+            "variant": "ai",
+            "access_token": "PLAIN-OLD-AT",
+            "refresh_token": "PLAIN-RT",
+            "refreshedAt": OLDER_TS,
+            "desktop_credentials": {
+                "access_token": envelope,
+                "refreshedAt": NEWER_TS,
+            },
+        });
+        let resolved = client_backed_account(&snapshot_newer)
+            .await
+            .expect("AI 快照信封更新时也应解出明文副本");
+        assert_eq!(resolved["access_token"], "AI-ENVELOPE-AT");
+        assert!(resolved.get("desktop_credentials").is_none());
+        assert!(resolved.get("refresh_token").is_none());
+        assert_eq!(resolved["variant"], "ai");
+    }
+
+    /// 形态异常的信封（非合法 base64 / 缺 keyId）：任何档位都直接 `None`，不 spawn。
+    #[tokio::test]
+    async fn client_backed_account_rejects_malformed_ai_envelope() {
         let ai = json!({
-            "uid": "u-1",
+            "uid": "u-malformed",
             "variant": "ai",
             "access_token": {"$wbEncrypted": 1, "envelope": "ENV-AT"},
         });
@@ -1583,7 +1819,7 @@ mod tests {
         });
         assert!(!can_resolve_with_live_root(&equal_markers, None));
 
-        // 快照信封但国际版：at-rest 密钥只有国内版客户端有 → 不可解。
+        // 快照信封但国际版：两档同样支持（live 根按档位读）→ 可解。
         let ai_snapshot = json!({
             "uid": "u-1",
             "variant": "ai",
@@ -1594,7 +1830,15 @@ mod tests {
                 "refreshedAt": NEWER_TS,
             },
         });
-        assert!(!can_resolve_with_live_root(&ai_snapshot, None));
+        assert!(can_resolve_with_live_root(&ai_snapshot, None));
+
+        // 国际版纯信封账号：同样无条件可解。
+        let ai_pure_envelope = json!({
+            "uid": "u-1",
+            "variant": "ai",
+            "access_token": envelope("TOP-AT"),
+        });
+        assert!(can_resolve_with_live_root(&ai_pure_envelope, None));
 
         // 纯明文、完全没有信封 → 不可解（零开销快路径）。
         let plain = json!({
@@ -1626,7 +1870,7 @@ mod tests {
             ("单持有者快照更新", &single_snapshot_newer, true),
             ("明文族更新", &api_newer, false),
             ("marker 相等", &equal_markers, false),
-            ("国际版", &ai_snapshot, false),
+            ("国际版", &ai_snapshot, true),
             ("纯明文", &plain, false),
             ("无 api marker", &no_api_marker, true),
         ] {
@@ -1659,20 +1903,27 @@ mod tests {
         });
         assert_eq!(can_resolve_client_account(&snapshot_newer), resoluble);
 
-        // 以下一律 false，与平台/开关无关。
-        assert!(!can_resolve_client_account(&json!({
-            "variant": "ai",
-            "access_token": fake_envelope.clone(),
-        })));
-        assert!(!can_resolve_client_account(&json!({
-            "variant": "ai",
-            "access_token": "PLAIN-AT",
-            "refreshedAt": API_TS,
-            "desktop_credentials": {
+        // 国际版同样放行（两档都支持信封解密）。
+        assert_eq!(
+            can_resolve_client_account(&json!({
+                "variant": "ai",
                 "access_token": fake_envelope.clone(),
-                "refreshedAt": NEWER_TS,
-            },
-        })));
+            })),
+            resoluble
+        );
+        assert_eq!(
+            can_resolve_client_account(&json!({
+                "variant": "ai",
+                "access_token": "PLAIN-AT",
+                "refreshedAt": API_TS,
+                "desktop_credentials": {
+                    "access_token": fake_envelope.clone(),
+                    "refreshedAt": NEWER_TS,
+                },
+            })),
+            resoluble
+        );
+        // 以下一律 false，与平台/开关无关。
         assert!(!can_resolve_client_account(&json!({
             "variant": "cn",
             "access_token": "PLAIN-AT",
@@ -1698,45 +1949,52 @@ mod tests {
         }
     }
 
+    fn cached_key_with_id(secret: &str, at: Instant) -> CachedKey {
+        let (key, key_id) = derive_at_rest_key(secret);
+        CachedKey { key, key_id, at }
+    }
+
     /// (a) 取密钥失败后 60s 冷却期内再次调用直接短路（`Backoff`，不 spawn、不阻塞）。
     #[test]
     fn key_cache_backoff_blocks_refetch_within_cooldown() {
         let t0 = Instant::now();
         let mut cache = KeyCache::default();
         assert!(
-            matches!(cache.lookup(t0), KeyLookup::Fetch),
+            matches!(cache.lookup(TEST_KEY_ID, t0), KeyLookup::Fetch),
             "初始无缓存、无失败标记，应允许取一次"
         );
 
         cache.store_failure(t0);
         assert!(
-            cache.fresh_key(t0).is_none(),
+            cache.fresh_key_for(TEST_KEY_ID, t0).is_none(),
             "失败不得留下可用密钥"
         );
         for elapsed in [0u64, 1, 30, 59] {
             let now = t0 + Duration::from_secs(elapsed);
             assert!(
-                matches!(cache.lookup(now), KeyLookup::Backoff),
+                matches!(cache.lookup(TEST_KEY_ID, now), KeyLookup::Backoff),
                 "失败后 {elapsed}s 仍在冷却期内，必须短路不 spawn"
             );
         }
         assert!(matches!(
-            cache.lookup(t0 + FAILURE_BACKOFF - Duration::from_millis(1)),
+            cache.lookup(TEST_KEY_ID, t0 + FAILURE_BACKOFF - Duration::from_millis(1)),
             KeyLookup::Backoff
         ));
 
         // 缓存过期但仍在冷却期内：同样直接短路。
         let mut expired_with_backoff = cache;
-        expired_with_backoff.key = Some(test_cached_key(t0));
+        expired_with_backoff.keys = vec![test_cached_key(t0)];
         let expired_failure = t0 + KEY_CACHE_TTL;
         expired_with_backoff.failed_at = Some(expired_failure);
         let now = expired_failure + Duration::from_secs(1);
         assert!(
-            expired_with_backoff.fresh_key(now).is_none(),
+            expired_with_backoff
+                .fresh_key_for(TEST_KEY_ID, now)
+                .is_none(),
             "夹具里的缓存在此刻必须已过期"
         );
         assert!(matches!(
-            expired_with_backoff.lookup(now),
+            expired_with_backoff.lookup(TEST_KEY_ID, now),
             KeyLookup::Backoff
         ));
     }
@@ -1749,21 +2007,27 @@ mod tests {
         cache.store_failure(t0);
 
         assert!(
-            matches!(cache.lookup(t0 + FAILURE_BACKOFF), KeyLookup::Fetch),
+            matches!(
+                cache.lookup(TEST_KEY_ID, t0 + FAILURE_BACKOFF),
+                KeyLookup::Fetch
+            ),
             "满 60s 冷却期即允许重试"
         );
         assert!(matches!(
-            cache.lookup(t0 + FAILURE_BACKOFF + Duration::from_secs(5)),
+            cache.lookup(TEST_KEY_ID, t0 + FAILURE_BACKOFF + Duration::from_secs(5)),
             KeyLookup::Fetch
         ));
         // 重试再度失败：从新的失败时刻重新计冷却期。
         let t1 = t0 + FAILURE_BACKOFF;
         cache.store_failure(t1);
         assert!(matches!(
-            cache.lookup(t1 + Duration::from_secs(30)),
+            cache.lookup(TEST_KEY_ID, t1 + Duration::from_secs(30)),
             KeyLookup::Backoff
         ));
-        assert!(matches!(cache.lookup(t1 + FAILURE_BACKOFF), KeyLookup::Fetch));
+        assert!(matches!(
+            cache.lookup(TEST_KEY_ID, t1 + FAILURE_BACKOFF),
+            KeyLookup::Fetch
+        ));
     }
 
     /// (c) 成功后清除失败标记并写缓存：缓存期内直接命中，不再等待冷却。
@@ -1773,20 +2037,23 @@ mod tests {
         let mut cache = KeyCache::default();
         cache.store_failure(t0);
         assert!(matches!(
-            cache.lookup(t0 + Duration::from_secs(1)),
+            cache.lookup(TEST_KEY_ID, t0 + Duration::from_secs(1)),
             KeyLookup::Backoff
         ));
 
         // 冷却期满后重试成功（与真实流程一致：此时才允许 Fetch）。
         let fetched_at = t0 + FAILURE_BACKOFF;
-        assert!(matches!(cache.lookup(fetched_at), KeyLookup::Fetch));
+        assert!(matches!(
+            cache.lookup(TEST_KEY_ID, fetched_at),
+            KeyLookup::Fetch
+        ));
         cache.store_success(test_cached_key(fetched_at));
 
         assert!(
             !cache.in_failure_backoff(fetched_at),
             "成功必须清除失败标记"
         );
-        match cache.lookup(fetched_at + Duration::from_secs(1)) {
+        match cache.lookup(TEST_KEY_ID, fetched_at + Duration::from_secs(1)) {
             KeyLookup::Fresh(cached) => {
                 assert_eq!(cached.key_id, TEST_KEY_ID);
                 assert_eq!(cached.key, test_key());
@@ -1795,13 +2062,276 @@ mod tests {
         }
         // 缓存 TTL 内不再进入冷却、也不重取；TTL 过后（无新失败）允许重取。
         assert!(matches!(
-            cache.lookup(fetched_at + KEY_CACHE_TTL - Duration::from_secs(1)),
+            cache.lookup(
+                TEST_KEY_ID,
+                fetched_at + KEY_CACHE_TTL - Duration::from_secs(1)
+            ),
             KeyLookup::Fresh(_)
         ));
         assert!(matches!(
-            cache.lookup(fetched_at + KEY_CACHE_TTL),
+            cache.lookup(TEST_KEY_ID, fetched_at + KEY_CACHE_TTL),
             KeyLookup::Fetch
         ));
+    }
+
+    /// (d) 多 keyId 缓存：不同 keyId 并存、各自 TTL、按 keyId 精确命中；
+    /// 冷却期内未命中 keyId 短路 `Backoff`，已缓存的新鲜 keyId 照常命中 `Fresh`。
+    #[test]
+    fn key_cache_holds_multiple_key_ids_with_per_key_ttl() {
+        let t0 = Instant::now();
+        let key_a = cached_key_with_id("multi-key-a", t0);
+        let key_b = cached_key_with_id("multi-key-b", t0 + Duration::from_secs(300));
+        assert_ne!(key_a.key_id, key_b.key_id);
+
+        let mut cache = KeyCache::default();
+        cache.store_success(key_a.clone());
+        cache.store_success(key_b.clone());
+        assert_eq!(cache.keys.len(), 2, "不同 keyId 必须并存");
+
+        // 同一 keyId 再次写入是替换而不是追加。
+        cache.store_success(key_a.clone());
+        assert_eq!(cache.keys.len(), 2, "同 keyId 写入不得重复堆叠");
+
+        // 按 keyId 精确命中，不会拿别的 key 顶替。
+        let hit_a = cache
+            .fresh_key_for(&key_a.key_id, t0 + Duration::from_secs(1))
+            .expect("key A 应命中");
+        assert_eq!(hit_a.key, key_a.key);
+        let hit_b = cache
+            .fresh_key_for(&key_b.key_id, t0 + Duration::from_secs(301))
+            .expect("key B 应命中");
+        assert_eq!(hit_b.key, key_b.key);
+        assert!(cache
+            .fresh_key_for("0123456789abcdef", t0 + Duration::from_secs(1))
+            .is_none());
+        assert!(matches!(
+            cache.lookup("0123456789abcdef", t0 + Duration::from_secs(1)),
+            KeyLookup::Fetch
+        ));
+
+        // 各自 TTL：t0+601 时 A 过期、B 仍新鲜。
+        let t_later = t0 + Duration::from_secs(601);
+        assert!(cache.fresh_key_for(&key_a.key_id, t_later).is_none());
+        assert!(cache.fresh_key_for(&key_b.key_id, t_later).is_some());
+        assert!(matches!(
+            cache.lookup(&key_a.key_id, t_later),
+            KeyLookup::Fetch
+        ));
+        assert!(matches!(
+            cache.lookup(&key_b.key_id, t_later),
+            KeyLookup::Fresh(_)
+        ));
+
+        // 取密钥失败进入冷却：已缓存的新鲜 keyId 仍可用，未命中 keyId 短路 Backoff。
+        cache.store_failure(t_later);
+        assert!(matches!(
+            cache.lookup(&key_b.key_id, t_later + Duration::from_secs(1)),
+            KeyLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup("0123456789abcdef", t_later + Duration::from_secs(1)),
+            KeyLookup::Backoff
+        ));
+    }
+
+    /// (e) 负缓存：取到密钥但目标 keyId 不匹配 → 同一 keyId 在 `FAILURE_BACKOFF` 内
+    /// `Backoff`（不 spawn），不误伤其它 keyId；满冷却期允许重试。
+    #[test]
+    fn key_cache_miss_backoff_is_scoped_to_target_key_id() {
+        let t0 = Instant::now();
+        let key_a = cached_key_with_id("miss-scope-a", t0);
+        let key_b = cached_key_with_id("miss-scope-b", t0);
+        let other = "0123456789abcdef";
+        assert_ne!(key_a.key_id, other);
+        assert_ne!(key_b.key_id, other);
+
+        let mut cache = KeyCache::default();
+        cache.store_miss(&key_a.key_id, t0);
+
+        for elapsed in [0u64, 1, 30, 59] {
+            assert!(
+                matches!(
+                    cache.lookup(&key_a.key_id, t0 + Duration::from_secs(elapsed)),
+                    KeyLookup::Backoff
+                ),
+                "负缓存期 {elapsed}s 内同一 keyId 必须短路不 spawn"
+            );
+        }
+        assert!(matches!(
+            cache.lookup(
+                &key_a.key_id,
+                t0 + FAILURE_BACKOFF - Duration::from_millis(1)
+            ),
+            KeyLookup::Backoff
+        ));
+        assert!(
+            matches!(
+                cache.lookup(&key_a.key_id, t0 + FAILURE_BACKOFF),
+                KeyLookup::Fetch
+            ),
+            "满 60s 负缓存过期后允许重试"
+        );
+        // 不误伤其它 keyId：未 miss 的照常 Fetch，已缓存的照常 Fresh。
+        assert!(matches!(
+            cache.lookup(other, t0 + Duration::from_secs(1)),
+            KeyLookup::Fetch
+        ));
+        cache.store_success(key_b.clone());
+        assert!(matches!(
+            cache.lookup(&key_b.key_id, t0 + Duration::from_secs(1)),
+            KeyLookup::Fresh(_)
+        ));
+        assert!(matches!(
+            cache.lookup(&key_a.key_id, t0 + Duration::from_secs(1)),
+            KeyLookup::Backoff
+        ));
+    }
+
+    /// (f) 一次取回密钥的落缓存判定：不匹配 → 目标 keyId 记负缓存（第二次被判 `Backoff`，
+    /// 即不再 Fetch/spawn），取到的其它 keyId 照常入缓存；命中目标 keyId 时清该 keyId 的
+    /// miss 并返回密钥；别的 keyId 成功不得清掉目标 keyId 的 miss。
+    #[test]
+    fn apply_fetch_outcome_negative_caches_unmatched_target_key_id() {
+        let t0 = Instant::now();
+        let key_a = cached_key_with_id("outcome-target-a", t0);
+        let key_b = cached_key_with_id("outcome-other-b", t0);
+        let key_c = cached_key_with_id("outcome-other-c", t0);
+        let wanted = key_a.key_id.clone();
+
+        let mut cache = KeyCache::default();
+        // 第一次：闸门放行 Fetch（会 spawn），取回的密钥是别的 keyId。
+        assert!(matches!(cache.lookup(&wanted, t0), KeyLookup::Fetch));
+        assert!(
+            apply_fetch_outcome(&mut cache, vec![key_b.clone()], &wanted, t0).is_none(),
+            "取到的 keyId 不匹配时不得返回密钥"
+        );
+        assert!(
+            cache.fresh_key_for(&key_b.key_id, t0).is_some(),
+            "取回的其它 keyId 仍要入缓存"
+        );
+
+        // 同一不匹配 keyId 连续调用：第二次起直接 Backoff，不再 Fetch（也就不会 spawn）。
+        for elapsed in [0u64, 1, 30, 59] {
+            assert!(
+                matches!(
+                    cache.lookup(&wanted, t0 + Duration::from_secs(elapsed)),
+                    KeyLookup::Backoff
+                ),
+                "负缓存期 {elapsed}s 内同一不匹配 keyId 必须短路"
+            );
+        }
+        // 不误伤其它 keyId。
+        assert!(matches!(
+            cache.lookup(&key_c.key_id, t0 + Duration::from_secs(1)),
+            KeyLookup::Fetch
+        ));
+        assert!(matches!(
+            cache.lookup(&key_b.key_id, t0 + Duration::from_secs(1)),
+            KeyLookup::Fresh(_)
+        ));
+
+        // 满 60s 允许重试；这次取得目标 keyId → 返回密钥并清该 keyId 的 miss。
+        let t1 = t0 + FAILURE_BACKOFF;
+        assert!(matches!(cache.lookup(&wanted, t1), KeyLookup::Fetch));
+        let matched = apply_fetch_outcome(&mut cache, vec![key_a.clone()], &wanted, t1)
+            .expect("命中目标 keyId 必须返回密钥");
+        assert_eq!(matched.key_id, wanted);
+        assert_eq!(matched.key, key_a.key);
+        assert!(matches!(
+            cache.lookup(&wanted, t1 + Duration::from_secs(1)),
+            KeyLookup::Fresh(_)
+        ));
+
+        // 别的 keyId 成功不得清掉目标 keyId 的 miss（用无缓存 key 的独立缓存验证）。
+        let mut isolated = KeyCache::default();
+        isolated.store_miss(&wanted, t0);
+        isolated.store_success(cached_key_with_id("outcome-other-d", t0));
+        assert!(
+            matches!(
+                isolated.lookup(&wanted, t0 + Duration::from_secs(1)),
+                KeyLookup::Backoff
+            ),
+            "store_success 只清自己 keyId 的 miss，不误伤其它 keyId"
+        );
+        assert!(matches!(
+            isolated.lookup(&key_c.key_id, t0 + Duration::from_secs(1)),
+            KeyLookup::Fetch
+        ));
+    }
+
+    /// (g) 候选 exe 探测的停止条件：只有派生出的 keyId 命中目标才返回 true（调用方 break），
+    /// 不匹配必须继续探测下一候选档位。
+    #[test]
+    fn fetched_secret_stops_probing_only_when_key_id_matches() {
+        let t0 = Instant::now();
+        let (_, wanted) = derive_at_rest_key("probe-stop-wanted-secret");
+        let (_, other) = derive_at_rest_key("probe-stop-other-secret");
+        assert_ne!(wanted, other);
+
+        let mut keys = Vec::new();
+        assert!(
+            !record_fetched_secret(&mut keys, "probe-stop-other-secret", &wanted, t0),
+            "第一档 keyId 不匹配 → 继续探测下一档"
+        );
+        assert!(
+            record_fetched_secret(&mut keys, "probe-stop-wanted-secret", &wanted, t0),
+            "命中目标 keyId → 调用方即刻 break，不再探测后续档位"
+        );
+        assert_eq!(keys.len(), 2);
+        assert_eq!(
+            pick_matching_key(&keys, &wanted).map(|key| key.key_id),
+            Some(wanted)
+        );
+        assert!(!keys.is_empty());
+    }
+
+    /// 取密钥候选 exe 顺序：先本档位，再回退另一档位。
+    #[test]
+    fn candidate_variants_prefers_account_variant_then_other() {
+        assert_eq!(
+            candidate_variants(WbVariant::Cn),
+            [WbVariant::Cn, WbVariant::Ai]
+        );
+        assert_eq!(
+            candidate_variants(WbVariant::Ai),
+            [WbVariant::Ai, WbVariant::Cn]
+        );
+    }
+
+    /// 信封 -> keyId 解析：合法信封取出内层 keyId；形态异常一律 None（不 panic）。
+    #[test]
+    fn envelope_key_id_extracts_valid_key_id_and_rejects_malformed() {
+        let key = test_key();
+        let sealed = seal_field("payload", &key, TEST_KEY_ID, 1);
+        assert_eq!(envelope_key_id(&sealed).as_deref(), Some(TEST_KEY_ID));
+
+        // 非对象 / 缺 $wbEncrypted / 非 base64 / 非法 keyId 形态。
+        assert_eq!(envelope_key_id(&json!("not-an-object")), None);
+        assert_eq!(envelope_key_id(&json!({"$wbEncrypted": 2, "envelope": "x"})), None);
+        assert_eq!(envelope_key_id(&json!({"$wbEncrypted": 1, "envelope": "!!!"})), None);
+        for bad_key_id in [json!("0123456789ABCDEF"), json!("short"), json!(123), Value::Null] {
+            let inner = json!({"suite": 1, "keyId": bad_key_id});
+            let outer = json!({
+                "$wbEncrypted": 1,
+                "envelope": STANDARD.encode(inner.to_string().as_bytes()),
+            });
+            assert_eq!(envelope_key_id(&outer), None, "非法 keyId: {bad_key_id}");
+        }
+    }
+
+    /// 取回的密钥集合按 keyId 匹配：不匹配一律 None（绝不拿错 key 去解）。
+    #[test]
+    fn pick_matching_key_selects_only_exact_key_id() {
+        let t0 = Instant::now();
+        let key_a = cached_key_with_id("pick-key-a", t0);
+        let key_b = cached_key_with_id("pick-key-b", t0);
+        let fetched = vec![key_a.clone(), key_b.clone()];
+
+        let picked = pick_matching_key(&fetched, &key_b.key_id).expect("应匹配 key B");
+        assert_eq!(picked.key, key_b.key);
+        assert_eq!(picked.key_id, key_b.key_id);
+        assert!(pick_matching_key(&fetched, "0123456789abcdef").is_none());
+        assert!(pick_matching_key(&[], TEST_KEY_ID).is_none());
     }
 
     /// 真机冒烟（二）：用本机账号库里第一个「客户端信封」账号走完整
@@ -1859,7 +2389,8 @@ mod tests {
             "live accessToken 应为信封对象"
         );
 
-        let cached = cached_at_rest_key()
+        let key_id = envelope_key_id(&envelope).expect("live 信封应带合法 keyId");
+        let cached = at_rest_key_for(&key_id, WbVariant::Cn)
             .await
             .expect("本机应能取到 at-rest 密钥");
         let plain = open_field(&envelope, &cached.key, &cached.key_id).expect("live 信封应可解");
@@ -1878,5 +2409,43 @@ mod tests {
             cached.key_id,
             plain.len()
         );
+    }
+
+    /// 真机冒烟（三）：国际版（variant=ai）客户端信封账号走完整 [`client_backed_account`]。
+    /// 默认忽略，验收时手动跑：
+    /// `cargo test -p wb-switch-core --lib at_rest::tests::live_ai_client_envelope_smoke -- --ignored --nocapture`
+    /// 只断言结果形态与长度，**绝不打印 token**。若账号库没有国际版信封账号则跳过。
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn live_ai_client_envelope_smoke() {
+        let accounts = crate::modules::account::load_accounts();
+        let Some(account) = accounts
+            .iter()
+            .find(|a| variant_of(a) == WbVariant::Ai && account_has_client_envelope(a))
+        else {
+            eprintln!("[信封凭据] live AI smoke skipped: 账号库里没有国际版客户端信封账号");
+            return;
+        };
+
+        let resolved = client_backed_account(account)
+            .await
+            .expect("本机应能把国际版客户端信封账号解析成请求副本");
+        assert!(
+            !crate::modules::account::is_envelope(&resolved, "access_token"),
+            "副本 access_token 必须是明文而非信封"
+        );
+        assert!(
+            crate::modules::account::envelope_token_error(&resolved).is_none(),
+            "请求副本不得再被信封 / 托管拦截"
+        );
+        let at = resolved["access_token"].as_str().unwrap_or("");
+        assert!(!at.is_empty(), "副本 access_token 不得为空");
+        assert!(
+            parse_jwt_exp(at).is_some_and(|secs| secs.saturating_mul(1000) > now_ms()),
+            "解出的国际版明文 AT 应为未过期 JWT（长度 {}）",
+            at.len()
+        );
+        eprintln!("[信封凭据] live AI smoke ok, at_len={}", at.len());
     }
 }

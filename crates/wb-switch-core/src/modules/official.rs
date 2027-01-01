@@ -41,7 +41,7 @@ fn brand_main_name(variant: WbVariant) -> &'static str {
 }
 
 /// 版本化运行体文件名：`<Brand>-app.exe`（5.13+ 布局）。
-fn brand_app_exe_name(variant: WbVariant) -> String {
+pub(crate) fn brand_app_exe_name(variant: WbVariant) -> String {
     format!("{}-app.exe", brand_main_name(variant))
 }
 

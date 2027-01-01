@@ -27,9 +27,9 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use serde_json::Value;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::modules::official;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::modules::variant::WbVariant;
 
 /// 官方产品配置里的 `config.turingSdk.channelId`（WorkBuddy 国内版）。
@@ -42,9 +42,6 @@ const CACHE_TTL: Duration = Duration::from_secs(240);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 /// 失败后的熔断时间，避免每个请求都重新拉起子进程。
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
-/// 5.13+ 版本化运行体文件名（`ELECTRON_RUN_AS_NODE` 模式的 Node 宿主）。
-#[cfg(any(windows, test))]
-const WORKBUDDY_APP_EXE: &str = "WorkBuddy-app.exe";
 
 #[derive(Default)]
 struct Cache {
@@ -225,32 +222,37 @@ async fn fetch() -> Result<String, String> {
     Err("仅 Windows 桌面端提供 Turing SDK".to_string())
 }
 
-/// 解析可用于 `ELECTRON_RUN_AS_NODE` 的 WorkBuddy 运行体（`WorkBuddy-app.exe`）。
+/// 解析指定档位可用于 `ELECTRON_RUN_AS_NODE` 的 WorkBuddy 运行体（`<Brand>-app.exe`）。
 ///
-/// 先取本机 WorkBuddy 路径：若本身就是存在的 `WorkBuddy-app.exe` 直接使用；否则在
-/// 其安装根的 `versions/*/WorkBuddy-app.exe` 中取最高版本；再退 `<安装根>/WorkBuddy-app.exe`。
-/// **不能只依赖缓存里的 `WorkBuddy.exe` 启动器路径**（`~/.wb-switch/workbuddy_exe.json`
-/// 记的通常正是启动器，它不是可用的 Node 宿主）。
+/// 先取本机该档位 WorkBuddy 路径：若本身就是存在的 `<Brand>-app.exe` 直接使用；否则在
+/// 其安装根的 `versions/*/<Brand>-app.exe` 中取最高版本；再退 `<安装根>/<Brand>-app.exe`。
+/// 该档位未安装时返回 `None`（不 panic）。
 ///
 /// `pub(crate)`：`at_rest` 模块要复用同一份 exe 定位来取 at-rest 密钥，不要各写一份。
 #[cfg(windows)]
-pub(crate) fn workbuddy_node_exe() -> Option<PathBuf> {
-    let exe = crate::modules::process::windows_workbuddy_exe_path(WbVariant::Cn)?;
+pub(crate) fn workbuddy_node_exe_for(variant: WbVariant) -> Option<PathBuf> {
+    let exe = crate::modules::process::windows_workbuddy_exe_path(variant)?;
     let file_name = exe.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    if is_workbuddy_app_exe_name(file_name) && exe.is_file() {
+    if is_workbuddy_app_exe_name(file_name, variant) && exe.is_file() {
         return Some(exe);
     }
     let root = official::install_root_for_exe(&exe)?;
-    if let Some(versioned) = official::highest_versioned_app_exe(&root, WbVariant::Cn) {
+    if let Some(versioned) = official::highest_versioned_app_exe(&root, variant) {
         return Some(versioned);
     }
-    let adjacent = root.join(WORKBUDDY_APP_EXE);
+    let adjacent = root.join(official::brand_app_exe_name(variant));
     adjacent.is_file().then_some(adjacent)
 }
 
+/// 国内版运行体（保留旧签名/行为，等价于 [`workbuddy_node_exe_for`]`(WbVariant::Cn)`）。
+#[cfg(windows)]
+pub(crate) fn workbuddy_node_exe() -> Option<PathBuf> {
+    workbuddy_node_exe_for(WbVariant::Cn)
+}
+
 #[cfg(any(windows, test))]
-fn is_workbuddy_app_exe_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(WORKBUDDY_APP_EXE)
+fn is_workbuddy_app_exe_name(name: &str, variant: WbVariant) -> bool {
+    name.eq_ignore_ascii_case(&official::brand_app_exe_name(variant))
 }
 
 /// `<exe 父目录>/resources/app.asar.unpacked/native/turing-sdk`（要求 `index.cjs` 存在）。
@@ -339,7 +341,9 @@ fn ensure_helper_script() -> Result<PathBuf, String> {
 /// 版本化运行体的完整候选路径（纯函数，便于单测夹具核对布局）。
 #[cfg(test)]
 fn versioned_node_exe_path(root: &Path, version_dir: &str) -> PathBuf {
-    root.join("versions").join(version_dir).join(WORKBUDDY_APP_EXE)
+    root.join("versions")
+        .join(version_dir)
+        .join(official::brand_app_exe_name(WbVariant::Cn))
 }
 
 #[cfg(test)]
@@ -392,7 +396,10 @@ mod tests {
             Some(root),
             "启动器路径应归一安装根"
         );
-        let runtime = root.join("versions").join("5.13.2").join(WORKBUDDY_APP_EXE);
+        let runtime = root
+            .join("versions")
+            .join("5.13.2")
+            .join(official::brand_app_exe_name(WbVariant::Cn));
         assert_eq!(
             official::install_root_for_exe(&runtime).as_deref(),
             Some(root),
@@ -404,9 +411,26 @@ mod tests {
                 .join("5.13.10")
                 .join("WorkBuddy-app.exe")
         );
-        assert!(is_workbuddy_app_exe_name("workbuddy-app.exe"));
-        assert!(!is_workbuddy_app_exe_name("WorkBuddy.exe"));
-        assert!(!is_workbuddy_app_exe_name("WorkBuddyAI-app.exe"));
+        // 运行体文件名按档位区分：Cn=WorkBuddy-app.exe，Ai=WorkBuddyAI-app.exe。
+        assert!(is_workbuddy_app_exe_name("workbuddy-app.exe", WbVariant::Cn));
+        assert!(!is_workbuddy_app_exe_name("WorkBuddy.exe", WbVariant::Cn));
+        assert!(!is_workbuddy_app_exe_name(
+            "WorkBuddyAI-app.exe",
+            WbVariant::Cn
+        ));
+        assert!(is_workbuddy_app_exe_name(
+            "workbuddyai-app.exe",
+            WbVariant::Ai
+        ));
+        assert!(!is_workbuddy_app_exe_name(
+            "WorkBuddy-app.exe",
+            WbVariant::Ai
+        ));
+        assert_eq!(official::brand_app_exe_name(WbVariant::Cn), "WorkBuddy-app.exe");
+        assert_eq!(
+            official::brand_app_exe_name(WbVariant::Ai),
+            "WorkBuddyAI-app.exe"
+        );
     }
 
     #[test]
