@@ -27,6 +27,9 @@ import type {
   MirrorPlan,
   MirrorPreview,
   MirrorReport,
+  ModelRelayConfigPatch,
+  ModelRelayStatus,
+  ModelRelayTestResult,
   DisplayField,
   TokenStatistics,
   ErrorLogKind,
@@ -53,10 +56,6 @@ import type {
   SessionGroupPairPreview,
   SessionGroupActionReport,
   SwitchResult,
-  TaskAcceptResult,
-  TaskCenterList,
-  TaskClaimResult,
-  GrowthAutoResult,
   TravelConfig,
   TravelStatus,
   UpdateInfo,
@@ -68,8 +67,6 @@ import type {
   VscodeSessionList,
   VscodeSessionRef,
   WbVariant,
-  ClaimLedgerEntries,
-  ClaimLedgerSummary,
   PurgeOutcome,
   RestoreOutcome,
   SessionAssetList,
@@ -103,7 +100,7 @@ const DEMO_READ_COMMANDS = new Set([
   "get_rate_limit_hook_status", "get_rate_limit_config",
   "storage_scan", "storage_sessions", "storage_trash", "storage_revalidate",
   "settings_sync_config", "settings_sync_backups",
-  "claim_ledger_summary", "claim_ledger_entries",
+  "model_relay_get_status",
 ]);
 
 export function isDemoMode(): boolean {
@@ -258,11 +255,6 @@ const ROUTES: Record<string, Route> = {
   settings_sync_apply: { method: "POST", path: "/api/settings-sync/apply" },
   settings_sync_backups: { method: "GET", path: "/api/settings-sync/backups" },
   settings_sync_restore: { method: "POST", path: "/api/settings-sync/restore" },
-  // 领取台账（只读）
-  claim_ledger_summary: { method: "GET", path: "/api/claim-ledger/summary" },
-  claim_ledger_entries: { method: "GET", path: "/api/claim-ledger/entries" },
-  // 成长任务（webui 侧此前缺这条路由映射）
-  list_task_center: { method: "GET", path: "/api/task-center" },
 };
 
 /**
@@ -1040,35 +1032,6 @@ export function getCreditExpiry(accountId: string): Promise<CreditExpiry> {
   return call("get_credit_expiry", { accountId });
 }
 
-// ---------------------------------------------------------------------------
-// 成长中心任务（beta）
-// ---------------------------------------------------------------------------
-
-/** 列出单账号的成长任务（两个口径合并去重）。 */
-export function listTaskCenter(accountId: string): Promise<TaskCenterList> {
-  return call("list_task_center", { accountId });
-}
-
-/** 批量接受尚未接受的任务；接口幂等，重复调用安全。 */
-export function acceptTaskCenter(accountId: string): Promise<TaskAcceptResult> {
-  return call("accept_task_center", { accountId });
-}
-
-/** 逐个领取达标奖励，单条失败不影响其余。 */
-export function claimTaskCenter(accountId: string): Promise<TaskClaimResult> {
-  return call("claim_task_center", { accountId });
-}
-
-/**
- * 一键完成当前账号的成长任务。
- *
- * 每个任务走「接受 → 触发行为 → 回读进度 → 领奖」闭环。会发真实对话、
- * 按真人节奏间隔上报，耗时较长（数分钟），调用方需给出等待提示。
- */
-export function runGrowthAuto(accountId: string): Promise<GrowthAutoResult> {
-  return call("run_growth_auto", { accountId });
-}
-
 export function getCreditStatistics(refresh = false): Promise<CreditStatistics> {
   return call("get_credit_statistics", refresh ? { refresh: true } : undefined);
 }
@@ -1563,17 +1526,62 @@ export function restoreSettingsSyncBackup(
   return call("settings_sync_restore", { uid, ts });
 }
 
-// ---------------------------------------------------------------------------
-// 领取台账（只读；写入只发生在后端）
-// ---------------------------------------------------------------------------
-
-export function getClaimLedgerSummary(uid: string): Promise<ClaimLedgerSummary> {
-  return call("claim_ledger_summary", { uid });
+function requireLocalRelayDesktop(): void {
+  if (demoModeEnabled) throw new Error(DEMO_UNAVAILABLE_MESSAGE);
+  if (!isDesktop()) throw new Error("本地接口仅在桌面版中可用");
 }
 
-export function listClaimLedgerEntries(
-  uid?: string,
-  day?: string,
-): Promise<ClaimLedgerEntries> {
-  return call("claim_ledger_entries", { uid, day });
+/** 本地接口状态：桌面宿主查询本机 Tauri 命令，演示模式返回虚构快照；webui 直接拒绝。 */
+export function getModelRelayStatus(): Promise<ModelRelayStatus> {
+  try {
+    if (!demoModeEnabled) requireLocalRelayDesktop();
+    return call("model_relay_get_status");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function startModelRelay(): Promise<ModelRelayStatus> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_start");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function stopModelRelay(): Promise<ModelRelayStatus> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_stop");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function rotateModelRelayToken(): Promise<ModelRelayStatus> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_rotate_token");
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function updateModelRelayConfig(patch: ModelRelayConfigPatch): Promise<ModelRelayStatus> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_update_config", { patch } as unknown as Record<string, unknown>);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+export function testModelRelayConnection(): Promise<ModelRelayTestResult> {
+  try {
+    requireLocalRelayDesktop();
+    return call("model_relay_test_connection");
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }

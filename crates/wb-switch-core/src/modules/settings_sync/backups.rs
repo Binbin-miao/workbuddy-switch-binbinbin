@@ -44,6 +44,21 @@ pub struct BackupFile {
     pub bytes: Vec<u8>,
 }
 
+/// 选取尚未存在的备份目录名：同秒冲突时追加 `-01`..`-99`（只选路径不建目录）。
+fn allocate_backup_dir(root: &Path, base_ts: &str) -> Result<PathBuf, String> {
+    let base = root.join(base_ts);
+    if !base.exists() {
+        return Ok(base);
+    }
+    for suffix in 1..=99 {
+        let candidate = root.join(format!("{base_ts}-{suffix:02}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("设置备份目录冲突，请稍后重试".to_string())
+}
+
 /// 生成一份备份。全部文件写入成功才返回 `Ok`，任一失败即删除半截目录并返回 `Err`。
 pub fn create_backup_at(
     store_root: &Path,
@@ -51,9 +66,9 @@ pub fn create_backup_at(
     files: &[BackupFile],
     meta: &str,
 ) -> Result<PathBuf, String> {
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let root = backup_root_for_at(store_root, uid);
-    let target = root.join(&ts);
+    let target = allocate_backup_dir(&root, &base_ts)?;
     std::fs::create_dir_all(&target)
         .map_err(|error| format!("创建设置备份目录失败：{error}"))?;
     let written = (|| -> Result<(), String> {
@@ -222,6 +237,51 @@ mod tests {
         assert!(result.is_err(), "第二条写入必然失败");
         let leftovers = list_backups_at(&root, "uid-a");
         assert!(leftovers.is_empty(), "失败后不得残留半截备份：{leftovers:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn create_backup_at_same_second_allocates_distinct_dirs() {
+        let root = temp_root("same-second");
+        let first = create_backup_at(
+            &root,
+            "uid-a",
+            &[BackupFile {
+                rel: "global/preferences.json".to_string(),
+                bytes: br#"{"theme":"first"}"#.to_vec(),
+            }],
+            r#"{"seq":1}"#,
+        )
+        .expect("首次备份");
+        // 连续第二次若跨秒也一样成立；为确定性覆盖同秒分支，再用 allocate_backup_dir 钉死 -01 命名。
+        let second = create_backup_at(
+            &root,
+            "uid-a",
+            &[BackupFile {
+                rel: "global/preferences.json".to_string(),
+                bytes: br#"{"theme":"second"}"#.to_vec(),
+            }],
+            r#"{"seq":2}"#,
+        )
+        .expect("二次备份");
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(first.join("meta.json")).unwrap(),
+            r#"{"seq":1}"#,
+            "前一次备份内容不得被同秒覆盖"
+        );
+        assert!(first.join("meta.json").is_file() && second.join("meta.json").is_file());
+
+        let base = "20990101-000000";
+        let alloc_root = root.join("alloc");
+        std::fs::create_dir_all(&alloc_root).unwrap();
+        let p0 = allocate_backup_dir(&alloc_root, base).unwrap();
+        assert!(p0.ends_with(base));
+        std::fs::create_dir_all(&p0).unwrap();
+        let p1 = allocate_backup_dir(&alloc_root, base).unwrap();
+        assert!(p1.file_name().unwrap().to_string_lossy().ends_with("-01"));
+        assert!(!p1.exists(), "预分配只选路径，不提前建目录");
+
         std::fs::remove_dir_all(&root).ok();
     }
 

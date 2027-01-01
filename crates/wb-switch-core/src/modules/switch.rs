@@ -156,6 +156,28 @@ fn reject_mirror_without_restart(restart: bool, has_mirror: bool) -> Option<Stri
     (!restart && has_mirror).then(|| MIRROR_WITHOUT_RESTART_MESSAGE.to_string())
 }
 
+/// 镜像与记忆/专家团/人格叠加同步互斥（一次切号只能选其中一种）。
+fn reject_mirror_with_extra_sync(
+    mirror_present: bool,
+    memory_sync: bool,
+    merge_experts: bool,
+    sync_persona: bool,
+) -> Option<String> {
+    if !mirror_present {
+        return None;
+    }
+    if memory_sync {
+        return Some("镜像切换与「工作记忆同步」互斥：一次切号只能选其中一种".to_string());
+    }
+    if merge_experts {
+        return Some("镜像切换与「合并专家团」互斥：一次切号只能选其中一种".to_string());
+    }
+    if sync_persona {
+        return Some("镜像切换与「同步人格」互斥：一次切号只能选其中一种".to_string());
+    }
+    None
+}
+
 /// 镜像结果 → 报告 JSON：失败**不阻断切号**，统一投影为 MirrorReport 形状（错误进 errors）。
 fn mirror_report_json(result: Result<mirror::MirrorReport, String>) -> Value {
     let report = result.unwrap_or_else(|error| mirror::MirrorReport {
@@ -166,6 +188,9 @@ fn mirror_report_json(result: Result<mirror::MirrorReport, String>) -> Value {
         needs_recovery: false,
         experts_updated: false,
         experts_restored: false,
+        memory_restored: false,
+        preferences_updated: false,
+        preferences_restored: false,
         warnings: Vec::new(),
         skipped: Vec::new(),
         errors: vec![mirror::MirrorError {
@@ -265,6 +290,16 @@ pub fn switch_account(
     // 这里在任何写入之前直接拒绝，不做静默降级。
     if mirror_plan.is_some() && (!copy_session_ids.is_empty() || !sync_selections.is_empty()) {
         return Err("镜像切换与复制/同步会话互斥：一次切号只能选其中一种".to_string());
+    }
+    // 镜像已含记忆覆盖与专家团整份对齐，叠加记忆/专家团/人格同步会互相覆盖且回滚边界不清：
+    // 在 progress / 账号查询 / 任何备份与写入之前直接拒绝。
+    if let Some(error) = reject_mirror_with_extra_sync(
+        mirror_plan.is_some(),
+        memory_sync.is_some(),
+        merge_experts,
+        sync_persona,
+    ) {
+        return Err(error);
     }
     let progress = |message: &str| {
         eprintln!("[switch] progress: {message}");
@@ -819,6 +854,7 @@ mod tests {
             targets: Vec::new(),
             expected_digest: "digest".to_string(),
             preview_token: "token".to_string(),
+            sync_preferences: false,
         }
     }
 
@@ -905,6 +941,83 @@ mod tests {
     }
 
     #[test]
+    fn mirror_rejects_extra_memory_experts_persona_sync() {
+        for (mem, exp, per) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(reject_mirror_with_extra_sync(false, mem, exp, per).is_none());
+        }
+        assert!(reject_mirror_with_extra_sync(true, false, false, false).is_none());
+        assert!(reject_mirror_with_extra_sync(true, true, false, false)
+            .unwrap()
+            .contains("工作记忆"));
+        assert!(reject_mirror_with_extra_sync(true, false, true, false)
+            .unwrap()
+            .contains("合并专家团"));
+        assert!(reject_mirror_with_extra_sync(true, false, false, true)
+            .unwrap()
+            .contains("同步人格"));
+        assert!(reject_mirror_with_extra_sync(true, true, true, true)
+            .unwrap()
+            .contains("工作记忆"));
+    }
+
+    #[test]
+    fn switch_account_rejects_mirror_memory_overlay_before_write() {
+        let _serial = lock_home_env();
+        let dir = TempDir::new("mutex-overlay");
+        let root = dir.0.clone();
+        let stores = SessionPaths {
+            store_root: root.join(".wb-switch"),
+            data_root: root.join("data"),
+            auth_file: root.join("auth.info"),
+            link_namespace: crate::modules::session::LinkNamespace::WorkBuddy,
+        };
+        let transactions = crate::modules::session_backup::transactions_root(&stores, WbVariant::Cn);
+        let auth_backup_dir = stores.backup_root();
+        let _home = HomeGuard::new(&root);
+
+        for (mem, exp, per, keyword) in [
+            (
+                Some(memory::MemorySyncMode::Overwrite),
+                false,
+                false,
+                "工作记忆",
+            ),
+            (None, true, false, "合并专家团"),
+            (None, false, true, "同步人格"),
+        ] {
+            let error = switch_account(
+                None,
+                "nonexistent-acc",
+                true,
+                false,
+                &[],
+                &[],
+                mem,
+                None,
+                exp,
+                per,
+                memory::PersonaMode::Safe,
+                Some(minimal_mirror_plan()),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("互斥") && error.contains(keyword),
+                "必须在账号检查与写入前以互斥拒绝：{error}"
+            );
+        }
+        assert_eq!(entry_count(&transactions), 0);
+        assert!(!transactions.exists(), "会话备份根不得被创建");
+        assert!(!auth_backup_dir.exists(), "认证备份目录不得被创建");
+        assert!(!stores.store_root.join("backups").exists(), "store_root 下不得生成任何备份目录");
+    }
+
+    #[test]
     fn switch_account_rejects_mirror_with_copy_session_ids() {
         let _serial = lock_home_env();
         let dir = TempDir::new("mutex-copy");
@@ -940,6 +1053,9 @@ mod tests {
             needs_recovery: false,
             experts_updated: false,
             experts_restored: false,
+            memory_restored: false,
+            preferences_updated: false,
+            preferences_restored: false,
             warnings: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),

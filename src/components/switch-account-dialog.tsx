@@ -459,7 +459,13 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       .restoreMirrorBackup({ backup })
       .then((r) => {
         if (r.ok) {
-          toast.success("已还原镜像切换前的备份");
+          toast.success("已还原镜像切换前的备份", {
+            description: [
+              r.report?.memoryRestored ? "已还原工作记忆" : null,
+              r.report?.preferencesRestored ? "已还原界面偏好" : null,
+              r.report?.expertsRestored ? "已还原专家团" : null,
+            ].filter(Boolean).join("；") || undefined,
+          });
           forgetMirrorBackup();
           setMirrorBackup(null);
         } else {

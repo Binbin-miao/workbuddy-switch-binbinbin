@@ -383,6 +383,8 @@ export interface MirrorPlan {
   targets: MirrorTarget[];
   expectedDigest: string;
   previewToken: string;
+  /** 是否同步 20 键纯界面偏好白名单（可选，后端缺省按 true 处理）。 */
+  syncPreferences?: boolean;
 }
 
 /** 镜像执行时自动同步成功的一个关联组（母本领先、目标落后的副本已补齐）。 */
@@ -422,6 +424,12 @@ export interface MirrorReport {
   expertsUpdated: boolean;
   /** 还原时是否把专家团清单写回镜像前原文（老备份缺该步骤时为 false，界面据此提示可重试）。 */
   expertsRestored: boolean;
+  /** 还原时是否把 MEMORY.md 写回/清理到镜像前状态（旧后端无此字段）。 */
+  memoryRestored?: boolean;
+  /** 本次是否同步了纯界面白名单偏好。 */
+  preferencesUpdated?: boolean;
+  /** 还原时是否从镜像备份还原了纯界面偏好。 */
+  preferencesRestored?: boolean;
   /** 已落盘但持久化证明缺失等警告，绝不据此反向写回。 */
   warnings: string[];
   skipped: { sessionId: string; reason: string }[];
@@ -1410,72 +1418,6 @@ export interface VscodeSessionList {
 }
 
 // ---------------------------------------------------------------------------
-// 成长中心任务（beta）
-// ---------------------------------------------------------------------------
-
-/** 一条成长任务。`progressKnown` 为 false 时上游没有下发进度，进度值不可信。 */
-export interface TaskCenterItem {
-  code: string;
-  title: string;
-  /** 达成条件或操作指引，可能为空串。 */
-  hint: string;
-  current: number;
-  target: number;
-  progressKnown: boolean;
-  credit: number;
-  energy: number;
-  acceptStatus: string;
-  claimed: boolean;
-  claimable: boolean;
-}
-
-export interface TaskCenterList {
-  tasks: TaskCenterItem[];
-  /** 非致命错误（例如小程序口径拉取失败），主列表仍然可用。 */
-  errors?: string[];
-  claimable?: number;
-  acceptable?: number;
-  /** 整份列表取不到时的致命错误。 */
-  error?: string;
-}
-
-export interface TaskAcceptResult {
-  accepted: string[];
-  /** 上游逐个任务返回的失败项（例如 task not found），外层成功也要看这里。 */
-  failed?: { code: string; reason: string }[];
-  note?: string;
-  error?: string;
-}
-
-export interface TaskClaimResult {
-  claimed: { code: string; title?: string; credit: number }[];
-  /** 未领取的原因：已领取 / 上游未下发进度 / 需真实行为达标。 */
-  skipped: { code: string; title?: string; reason: string }[];
-  errors: { code: string; title?: string; error: string }[];
-  creditTotal?: number;
-  error?: string;
-}
-
-/** 一键完成里单个任务的执行结果。 */
-export interface GrowthAutoItem {
-  code: string;
-  title: string;
-  /** done=已领到奖励；progressed=行为已触发但进度未落账；skipped=无需动作；failed=失败。 */
-  status: "done" | "progressed" | "skipped" | "failed";
-  message: string;
-  credit: number;
-}
-
-export interface GrowthAutoResult {
-  results: GrowthAutoItem[];
-  /** 本次到账积分合计。 */
-  creditTotal?: number;
-  /** 非致命提示（例如补领阶段的失败项）。 */
-  note?: string;
-  error?: string;
-}
-
-// ---------------------------------------------------------------------------
 // 数据迁移（整包 zip 备份 / 还原）
 // ---------------------------------------------------------------------------
 
@@ -1689,35 +1631,36 @@ export interface SettingsBackupList {
   count?: number;
 }
 
-// ---------------------------------------------------------------------------
-// 领取台账（前端只读）
-// ---------------------------------------------------------------------------
-
-export type ClaimState = "done" | "partial" | "nothing" | "unknown";
-
-/** 当日汇总。`state = "unknown"` 表示官方暂不可查，不是「没得领」。 */
-export interface ClaimLedgerSummary {
-  state: ClaimState;
-  remaining: number;
-  day: string;
+export interface ModelRelayStatus {
+  running: boolean;
+  url: string | null;
+  port: number;
+  token: string;
+  accountId: string | null;
+  autoStart: boolean;
+  concurrency: number;
+  defaultModel: string;
+  modelMap: Record<string, string>;
+  scrub11128: boolean;
+  retry11128: boolean;
+  activeStreams: number;
+  totalRequests: number;
+  lastError: string | null;
 }
 
-export interface ClaimLedgerEntry {
-  day: string;
-  uid: string;
-  variant: string;
-  total: number;
-  claimed: number;
-  claimable: number;
-  checkin_ok?: boolean | null;
-  state: ClaimState;
-  /** `"local"` | `"server"`。 */
-  source: string;
-  updated_at?: number;
+export interface ModelRelayConfigPatch {
+  port?: number;
+  autoStart?: boolean;
+  // 传空字符串 "" 清空绑定；不传/null 表示不修改。
+  accountId?: string | null;
+  concurrency?: number;
+  defaultModel?: string;
+  scrub11128?: boolean;
+  retry11128?: boolean;
+  modelMap?: Record<string, string>;
 }
 
-export interface ClaimLedgerEntries {
-  entries?: ClaimLedgerEntry[];
-  count?: number;
-  day?: string;
+export interface ModelRelayTestResult {
+  ok: boolean;
+  models: number;
 }

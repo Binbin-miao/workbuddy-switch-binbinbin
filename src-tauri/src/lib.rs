@@ -1,6 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod commands;
 mod companion;
+mod relay_server;
 #[cfg(target_os = "macos")]
 mod instance_lock;
 #[cfg(desktop)]
@@ -196,6 +197,7 @@ pub fn run() {
     }
 
     let app = builder
+        .manage(relay_server::RelayServerState::load())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -216,6 +218,7 @@ pub fn run() {
             // README 截图模式只渲染前端虚构数据，禁止读取账号后执行签到、轮换或保活。
             if !is_screenshot_demo() {
                 spawn_background_loops(app.handle().clone());
+                relay_server::auto_start_if_enabled(app.handle());
             }
             Ok(())
         })
@@ -283,10 +286,6 @@ pub fn run() {
             commands::reveal_app_in_finder,
             commands::get_checkin_status,
             commands::get_credit_expiry,
-            commands::list_task_center,
-            commands::accept_task_center,
-            commands::claim_task_center,
-            commands::run_growth_auto,
             commands::get_credit_statistics,
             commands::get_token_statistics,
             commands::get_rate_limits,
@@ -349,11 +348,15 @@ pub fn run() {
             commands::settings_sync_apply,
             commands::settings_sync_backups,
             commands::settings_sync_restore,
-            commands::claim_ledger_summary,
-            commands::claim_ledger_entries,
             companion::get_companion_enabled,
             companion::set_companion_enabled,
             companion::open_companion_settings,
+            relay_server::model_relay_get_status,
+            relay_server::model_relay_start,
+            relay_server::model_relay_stop,
+            relay_server::model_relay_rotate_token,
+            relay_server::model_relay_update_config,
+            relay_server::model_relay_test_connection,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -370,6 +373,9 @@ pub fn run() {
             } = &event
             {
                 tray::show_main_window_on_reopen(_app_handle);
+            }
+            if matches!(&event, tauri::RunEvent::Exit) {
+                relay_server::shutdown_now(_app_handle);
             }
             tray::on_run_event(event);
         }

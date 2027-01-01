@@ -10,12 +10,12 @@ use serde_json::{json, Value};
 
 use tauri::Emitter;
 use wb_switch_core::modules::{
-    account, archive, auth_file, checkin, claim_ledger, codebuddy_cli, codebuddy_cn_ide,
-    codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage,
-    credits, error_log, export_import, growth_tasks, jetbrains, limits, memory, mirror,
-    notifications, oauth, process, rate_limit_events, rate_limit_hook, refresh, rotate, session,
-    session_groups, settings_sync, storage, switch, task_center, token_stats, travel, update,
-    variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync, web_activity,
+    account, archive, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
+    codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage, credits, error_log,
+    export_import, jetbrains, limits, memory, mirror, notifications, oauth, process,
+    rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups, settings_sync,
+    storage, switch, token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session,
+    vscode_session_sync, web_activity,
 };
 
 #[derive(Serialize)]
@@ -1185,49 +1185,6 @@ pub async fn get_credit_statistics(refresh: Option<bool>) -> Value {
     credit_usage::get_statistics(refresh.unwrap_or(false)).await
 }
 
-// ---------------------------------------------------------------------------
-// 成长中心任务（beta）
-// ---------------------------------------------------------------------------
-
-/// GET /api/task-center —— 单账号成长任务列表（beta，两个口径合并去重）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn list_task_center(account_id: String) -> Result<Value, String> {
-    let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    let list = task_center::list_tasks(&acc).await;
-    // D6：台账只由后端写。旁路观测失败不影响任务列表本身。
-    if let Some(uid) = account::get_str(&acc, "uid") {
-        let variant = WbVariant::from_account(&acc);
-        if let Err(error) = claim_ledger::observe_server(&uid, variant, &list) {
-            eprintln!("[claim-ledger] 记录失败：{error}");
-        }
-    }
-    Ok(list)
-}
-
-/// POST /api/task-center/accept —— 批量接受尚未接受的任务（beta，接口幂等）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn accept_task_center(account_id: String) -> Result<Value, String> {
-    let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    Ok(task_center::accept_tasks(&acc).await)
-}
-
-/// POST /api/task-center/claim —— 逐个领取达标奖励（beta，单条失败不影响其余）。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn claim_task_center(account_id: String) -> Result<Value, String> {
-    let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    Ok(task_center::claim_rewards(&acc).await)
-}
-
-/// POST /api/task-center/auto —— 一键完成当前账号的成长任务。
-///
-/// 每个任务走「接受 → 触发行为 → 回读进度 → 领奖」闭环，单条失败不影响其余。
-/// 耗时较长（真实对话 + 小程序节奏间隔），前端应给出进度提示。
-#[tauri::command(rename_all = "camelCase")]
-pub async fn run_growth_auto(account_id: String) -> Result<Value, String> {
-    let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    Ok(growth_tasks::run_all(&acc).await)
-}
-
 #[tauri::command]
 pub async fn get_token_statistics(
     app: tauri::AppHandle,
@@ -1963,39 +1920,4 @@ pub async fn settings_sync_restore(uid: String, ts: String) -> Result<Value, Str
             .await
             .map_err(|error| format!("还原设置备份失败: {error}"))??;
     Ok(json!({ "ok": true, "outcome": outcome }))
-}
-
-// ---------------------------------------------------------------------------
-// 领取台账（只读；写入只发生在后端，见 list_task_center）
-// ---------------------------------------------------------------------------
-
-/// GET /api/claim-ledger/summary —— 当日汇总。
-#[tauri::command(rename_all = "snake_case")]
-pub async fn claim_ledger_summary(uid: String) -> Result<Value, String> {
-    if uid.trim().is_empty() {
-        return Err("缺少 uid".to_string());
-    }
-    let summary = tauri::async_runtime::spawn_blocking(move || claim_ledger::summary(&uid))
-        .await
-        .map_err(|error| format!("读取领取台账失败: {error}"))?;
-    response_json(summary)
-}
-
-/// GET /api/claim-ledger/entries —— 台账明细（`day` 缺省为上海当日）。
-#[tauri::command(rename_all = "snake_case")]
-pub async fn claim_ledger_entries(
-    uid: Option<String>,
-    day: Option<String>,
-) -> Result<Value, String> {
-    let uid = uid.filter(|value| !value.trim().is_empty());
-    let day = day
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| claim_ledger::task_day(config::now_ms()));
-    let day_for_body = day.clone();
-    let entries =
-        tauri::async_runtime::spawn_blocking(move || claim_ledger::entries_for(uid.as_deref(), &day))
-            .await
-            .map_err(|error| format!("读取领取台账明细失败: {error}"))?;
-    let count = entries.len();
-    Ok(json!({ "entries": entries, "count": count, "day": day_for_body }))
 }

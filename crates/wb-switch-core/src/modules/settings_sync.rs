@@ -96,12 +96,21 @@ pub fn locate(uid: &str, variant: WbVariant) -> Option<PreferencesLocation> {
 
 /// [`locate`] 的可测实现。
 pub fn locate_at(home: &Path, uid: &str, variant: WbVariant) -> Option<PreferencesLocation> {
+    locate_in_data_root(&crate::modules::storage::data_root_at(variant, home), uid, variant)
+}
+
+/// 在已解析的 `data_root` 下定位偏好（镜像内部使用，不走全局账号/家目录解析）。
+fn locate_in_data_root(
+    data_root: &Path,
+    uid: &str,
+    variant: WbVariant,
+) -> Option<PreferencesLocation> {
     let uid = uid.trim();
     if uid.is_empty() {
         return None;
     }
     let dir_name = format!("user-{uid}-personal");
-    let data = crate::modules::storage::data_root_at(variant, home);
+    let data = data_root;
     // 实测在 `storage/` 下；不带 `storage/` 的老布局一并兼容。
     let personal = [data.join("storage").join(&dir_name), data.join(&dir_name)]
         .into_iter()
@@ -226,6 +235,40 @@ pub fn restore_backup_at(
 ) -> Result<SyncOutcome, String> {
     let target = resolve_target(account_id)?;
     apply::restore_between(home, store_root, &target, ts)
+}
+
+/// 镜像内部预览界面偏好白名单差异（仅按传入 `data_root`/`uid` 定位，不写盘）。
+pub(crate) fn preview_mirror_preferences_at(
+    data_root: &Path,
+    variant: WbVariant,
+    mother_uid: &str,
+    target_uid: &str,
+    keys: &[String],
+) -> Result<Vec<String>, String> {
+    apply::preview_mirror_between(data_root, variant, mother_uid, target_uid, keys)
+}
+
+/// 镜像内部应用界面偏好白名单（只写 `data_root` 与 `store_root` 下备份，不改同步配置/历史）。
+pub(crate) fn apply_mirror_preferences_at(
+    data_root: &Path,
+    store_root: &Path,
+    variant: WbVariant,
+    mother_uid: &str,
+    target_uid: &str,
+    keys: &[String],
+) -> Result<SyncOutcome, String> {
+    apply::apply_mirror_between(store_root, data_root, variant, mother_uid, target_uid, keys)
+}
+
+/// 镜像内部从备份还原界面偏好（先全量校验与恢复前备份，再统一写回）。
+pub(crate) fn restore_mirror_preferences_at(
+    data_root: &Path,
+    store_root: &Path,
+    variant: WbVariant,
+    target_uid: &str,
+    ts: &str,
+) -> Result<Vec<String>, String> {
+    apply::restore_mirror_prefs(data_root, store_root, variant, target_uid, ts)
 }
 
 /// 追加一条同步状态（最多保留 [`STATE_LIMIT`] 条，按时间淘汰）。

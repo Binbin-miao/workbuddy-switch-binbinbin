@@ -58,7 +58,7 @@ run_checkin_all(手动/网页点击)          run_checkin_cycle(启动 + 每 30 
 | `crates/wb-switch-core/src/modules/checkin.rs:902` | `maybe_daily_chat` 开关与名单过滤，并传出 `chat_after_hour` |
 | `crates/wb-switch-core/src/modules/checkin.rs:892` | 手动 / 网页签到后的接线 |
 | `crates/wb-switch-core/src/modules/checkin.rs:724` | 定时轮次的接线（在窗口判断之前） |
-| `crates/wb-switch-core/src/modules/growth_tasks.rs:410` | `chat_with_prompt` 真正发请求 |
+| `crates/wb-switch-core/src/modules/official_chat.rs:48` | `chat_with_prompt` 真正发请求 |
 | `crates/wb-switch-core/src/modules/config.rs:309` | `chat_on_checkin` 默认 `true` |
 | `crates/wb-switch-core/src/modules/config.rs:314` | `chat_after_hour` 默认 `9`（本地 09:00 前不发，0 = 不限制） |
 | `src/pages/SettingsPage.tsx:711` | 设置页开关行 |

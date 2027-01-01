@@ -195,7 +195,7 @@ fn today_str() -> String {
 fn growth_base(account: &Value) -> String {
     format!(
         "https://{}",
-        crate::modules::growth_auto::report_host(account)
+        crate::modules::official_chat::report_host(account)
     )
 }
 
@@ -243,7 +243,7 @@ async fn read_streak_probe(account: &Value) -> (Option<i64>, bool) {
     }
     let url = format!("{}/activity/growth/streak", growth_base(account));
     let mut headers = crate::modules::account::build_auth_headers(account);
-    // 与同域调用（`growth_tasks` 的 `/v2/chat/completions`）对齐，补两个成长域头。
+    // 与同域调用（`official_chat` 的 `/v2/chat/completions`）对齐，补两个成长域头。
     //
     // 注意：本机实测这个接口只带 `Authorization` + `Accept` + `X-User-Id` 就已返回 200
     // 且数据完整，服务端当前**不强制**这两个头。补它们纯属防御性对齐 —— 万一将来收紧，
@@ -252,7 +252,7 @@ async fn read_streak_probe(account: &Value) -> (Option<i64>, bool) {
     headers.insert("X-Product".to_string(), "SaaS".to_string());
     headers.insert(
         "X-Domain".to_string(),
-        crate::modules::growth_auto::report_host(account).to_string(),
+        crate::modules::official_chat::report_host(account).to_string(),
     );
     let resp = crate::modules::config::http_request(&url, "GET", None, Some(&headers)).await;
     let auth_invalid = crate::modules::account::is_auth_token_invalid(&resp);
@@ -355,7 +355,7 @@ pub async fn ensure_sent_today(accounts: Vec<Value>, after_hour: u32) -> Value {
             let account = crate::modules::refresh::ensure_fresh_token(account, &task_cfg).await;
             // 发前、发后各回读一次连登天数：自证点亮 + 抓「对话发出去 200 但会话被秒吊销」。
             let (days_before, _) = read_streak_probe(&account).await;
-            let chat = crate::modules::growth_tasks::chat_with_prompt(&account, phrase).await;
+            let chat = crate::modules::official_chat::chat_with_prompt(&account, phrase).await;
             let (days_after, after_auth_invalid) = read_streak_probe(&account).await;
             (days_before, days_after, after_auth_invalid, chat)
         })
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(
             parse_streak_days(&json!({"data": {"streak": {"days": 0}}})),
             Ok(0),
-            "上游省略 code 时按成功处理（与 growth_tasks 同口径）"
+            "上游省略 code 时按成功处理（与 official_chat 同口径）"
         );
         for bad in [
             json!({"code": 5, "message": "token 失效"}),

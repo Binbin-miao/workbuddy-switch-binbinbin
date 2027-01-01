@@ -69,15 +69,24 @@ fn disabled_by_env() -> bool {
 /// 取当前可用的设备令牌；不可用时返回 `None`。失败时短路 `FAILURE_BACKOFF`
 /// 避免每个请求都拉起子进程；错误只写 stderr，绝不包含令牌正文。
 pub async fn current() -> Option<String> {
+    current_inner(CACHE_TTL).await
+}
+
+/// 指定缓存有效期的令牌读取（本地接口传 120s 降低上游拒收过期票概率）。
+pub async fn current_with_ttl(ttl: Duration) -> Option<String> {
+    current_inner(ttl).await
+}
+
+async fn current_inner(ttl: Duration) -> Option<String> {
     if disabled_by_env() {
         return None;
     }
-    if let Some(token) = fresh_cached() {
+    if let Some(token) = fresh_cached_with_ttl(ttl) {
         return Some(token);
     }
     let _guard = FETCH_LOCK.lock().await;
     // 等锁期间别的请求可能已经刷新好了。
-    if let Some(token) = fresh_cached() {
+    if let Some(token) = fresh_cached_with_ttl(ttl) {
         return Some(token);
     }
     if in_failure_backoff() {
@@ -103,11 +112,25 @@ pub async fn current() -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn fresh_cached() -> Option<String> {
+    fresh_cached_with_ttl(CACHE_TTL)
+}
+
+fn fresh_cached_with_ttl(ttl: Duration) -> Option<String> {
     let cache = CACHE.lock().unwrap();
-    match (&cache.token, cache.at) {
-        (Some(token), Some(at)) if at.elapsed() < CACHE_TTL => Some(token.clone()),
-        _ => None,
+    let now = Instant::now();
+    if is_token_fresh(cache.token.as_ref(), cache.at, ttl, now) {
+        cache.token.clone()
+    } else {
+        None
+    }
+}
+
+fn is_token_fresh(token: Option<&String>, at: Option<Instant>, ttl: Duration, now: Instant) -> bool {
+    match (token, at) {
+        (Some(_), Some(at)) => now.duration_since(at) < ttl,
+        _ => false,
     }
 }
 
@@ -411,5 +434,16 @@ mod tests {
         );
         assert!(token.len() > 100, "令牌长度异常: {}", token.len());
         eprintln!("[设备令牌] smoke ok, length={}", token.len());
+    }
+
+    #[test]
+    fn device_token_custom_ttl_respects_age() {
+        let now = Instant::now();
+        let token = "v3:x".to_string();
+        let at = Some(now - Duration::from_secs(100));
+        assert!(is_token_fresh(Some(&token), at, Duration::from_secs(120), now));
+        assert!(!is_token_fresh(Some(&token), at, Duration::from_secs(90), now));
+        assert!(!is_token_fresh(None, at, Duration::from_secs(120), now));
+        assert!(!is_token_fresh(Some(&token), None, Duration::from_secs(120), now));
     }
 }

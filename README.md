@@ -148,7 +148,11 @@ workbuddy-switch status       # 终端查看当前账号
 
 - 感谢上游项目 [wsyh4567/workbuddy-switch](https://github.com/wsyh4567/workbuddy-switch) 及原作者社区。
 - 感谢 [Linux.do](https://linux.do) 社区。
+- 本地接口的协议转换、渠道指纹清洗与风控策略参考了 [dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy)、[WorkBuddy-Switch2api](https://github.com/cv-superding/WorkBuddy-Switch2api)、[magpie](https://github.com/yetone/magpie)、[magpie-workbuddy-turing](https://github.com/wscffaa/magpie-workbuddy-turing)，第三方版权声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+- 「本地接口」为 beta 实验功能：仅在本机回环地址提供模型转发以消耗所选账号额度，请妥善保管本地 Token，不要将端口暴露到公网。
 
 ## 许可
 
 [MIT](./LICENSE)
+
+第三方开源组件与参考实现的版权及许可声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

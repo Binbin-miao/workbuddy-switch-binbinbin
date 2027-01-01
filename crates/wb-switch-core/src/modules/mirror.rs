@@ -98,6 +98,9 @@ pub struct MirrorPlan {
     pub targets: Vec<MirrorTarget>,
     pub expected_digest: String,
     pub preview_token: String,
+    /// 是否同步 20 键纯界面偏好白名单（旧前端载荷缺省时默认开启）。
+    #[serde(default = "default_mirror_sync_preferences")]
+    pub sync_preferences: bool,
 }
 
 /// 镜像切换执行报告（批次②③产出）：备份路径明文、中间态可还原、绝不伪装成成功。
@@ -160,6 +163,15 @@ pub struct MirrorReport {
     /// 还原时是否把专家团清单写回镜像前原文；老备份无该步骤时为 false。
     #[serde(default)]
     pub experts_restored: bool,
+    /// 还原时是否把 MEMORY.md 写回/清理到镜像前状态。
+    #[serde(default)]
+    pub memory_restored: bool,
+    /// 本次是否同步了纯界面白名单偏好。
+    #[serde(default)]
+    pub preferences_updated: bool,
+    /// 还原时是否从镜像备份还原了纯界面偏好。
+    #[serde(default)]
+    pub preferences_restored: bool,
     pub warnings: Vec<String>,
     pub skipped: Vec<MirrorSkipped>,
     pub errors: Vec<MirrorError>,
@@ -1017,6 +1029,39 @@ const MIRROR_STATE_PENDING: &str = "pending";
 const MIRROR_STATE_DONE: &str = "done";
 /// 记忆步骤在报告与清单里的标识：它不是会话，不该冒用 `session_id` 语义。
 const MEMORY_STEP_ID: &str = "MEMORY.md";
+/// 界面偏好步骤在报告错误项里的标识。
+const PREF_STEP_ID: &str = "preferences.json";
+/// 镜像允许同步的 20 个纯界面偏好顶层键（权限/沙箱/防休眠/默认模型/更新/窗口几何一律排除）。
+const MIRROR_PREF_KEYS: [&str; 20] = [
+    "appearance.themeSelection",
+    "theme",
+    "appearanceTheme",
+    "language",
+    "fontSize",
+    "fontSizeLevel",
+    "defaultChatMode",
+    "defaultWelcomeMode",
+    "conversationToolDisplayMode",
+    "queueSendMode",
+    "showFileChangesDetails",
+    "tipSoundStyle",
+    "desktopPet.appearanceId",
+    "desktopPet.binding",
+    "desktopPet.bubbles",
+    "desktopPet.contentMode",
+    "desktopPet.enabled",
+    "desktopPet.labEnabled",
+    "desktopPet.resultPush",
+    "desktopPet.width",
+];
+
+fn mirror_pref_key_list() -> Vec<String> {
+    MIRROR_PREF_KEYS.iter().map(|s| s.to_string()).collect()
+}
+
+fn default_mirror_sync_preferences() -> bool {
+    true
+}
 
 /// 单条待软删会话的备份登记：恢复只按 `(sessionId, userId, deletedAtWritten)` 三元组精确置空。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1066,6 +1111,12 @@ struct MirrorBackupManifest {
     /// 本次写入目标账号的专家团名字，供界面明文复核（不参与还原判定）。
     #[serde(default)]
     experts_names: Vec<String>,
+    /// 目标原本没有 `MEMORY.md`、由本次镜像新建（回滚时删除镜像后文件）。
+    #[serde(default)]
+    memory_created: bool,
+    /// 本次镜像写入界面偏好前的设置备份目录名（`backups/settings/<uid>/<ts>` 的 `<ts>`）。
+    #[serde(default)]
+    preferences_backup_ts: Option<String>,
     restore_steps: Vec<String>,
 }
 
@@ -1207,6 +1258,8 @@ fn write_mirror_manifest(
         // 由 `finalize_mirror_manifest` 回填。
         experts_backup: None,
         experts_names: experts_names.to_vec(),
+        memory_created: false,
+        preferences_backup_ts: None,
         restore_steps: vec![
             "按清单逐条把 sessions.deleted_at 置空：WHERE id=? AND user_id=? AND deleted_at=<本清单 deletedAtWritten>".to_string(),
             "只还原本次写入值；严禁按 user_id 批量置空（会误恢复用户此前自删的会话）".to_string(),
@@ -1434,13 +1487,33 @@ pub fn mirror_apply_at(
         Err(block) => Some(expert_step_error(block.message())),
     };
 
-    // 既无待删、也无待复制、也没有落后的副本、记忆与专家团都已一致：无操作、不建备份目录
+    // 纯界面偏好白名单差异同样并入零操作判定（用 paths.data_root，绝不混用 memory_root）。
+    let pref_keys = mirror_pref_key_list();
+    let prefs_preview = if plan.sync_preferences {
+        crate::modules::settings_sync::preview_mirror_preferences_at(
+            &paths.data_root,
+            variant,
+            &mother_uid,
+            target_uid,
+            &pref_keys,
+        )
+    } else {
+        Ok(Vec::new())
+    };
+    let preferences_pending = prefs_preview.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+    let pref_preview_warning: Vec<String> = match &prefs_preview {
+        Ok(_) => Vec::new(),
+        Err(error) => vec![format!("界面偏好预览失败：{error}")],
+    };
+
+    // 既无待删、也无待复制、也没有落后的副本、记忆、专家团与界面偏好都已一致：无操作、不建备份目录
     // （避免空还原项）。
     if live_targets.is_empty()
         && missing.is_empty()
         && behind.is_empty()
         && !memory_pending
         && !experts_pending
+        && !preferences_pending
     {
         return Ok(MirrorReport {
             deleted_sessions: 0,
@@ -1450,7 +1523,10 @@ pub fn mirror_apply_at(
             needs_recovery: false,
             experts_updated: false,
             experts_restored: false,
-            warnings: Vec::new(),
+            memory_restored: false,
+            preferences_updated: false,
+            preferences_restored: false,
+            warnings: pref_preview_warning,
             skipped: Vec::new(),
             errors: experts_plan_error.into_iter().collect(),
             // 零操作：什么都没改，当前缺口就是执行后的缺口。
@@ -1534,10 +1610,10 @@ pub fn mirror_apply_at(
 
     // MEMORY.md 整份覆盖（只写目标账号）：失败不阻断已完成的软删/复制；
     // 记忆备份路径登记进同一清单，作为与 sessions 解耦的独立可还原步骤。
-    let (memory_backup, memory_errors) = if memory_pending {
+    let (memory_backup, memory_created, memory_errors) = if memory_pending {
         overwrite_target_memory(memory_root, &mother_uid, target_uid)
     } else {
-        (None, Vec::new())
+        (None, false, Vec::new())
     };
     // 专家团清单整份覆盖（只写目标账号）：与记忆步骤同形——失败不阻断已完成的软删/复制，
     // 备份路径登记进同一清单，作为第三个独立可还原步骤。
@@ -1546,13 +1622,55 @@ pub fn mirror_apply_at(
     } else {
         (None, false, Vec::new())
     };
+    // 纯界面偏好白名单同步：软失败，绝不阻断切号与清单 finalize。
+    let mut pref_backup_ts: Option<String> = None;
+    let mut preferences_updated = false;
+    let mut pref_warnings: Vec<String> = Vec::new();
+    let mut pref_step_errors: Vec<MirrorError> = Vec::new();
+    if plan.sync_preferences {
+        match prefs_preview {
+            Err(error) => pref_step_errors.push(MirrorError {
+                session_id: PREF_STEP_ID.to_string(),
+                error,
+            }),
+            Ok(_) => match crate::modules::settings_sync::apply_mirror_preferences_at(
+                &paths.data_root,
+                &paths.store_root,
+                variant,
+                &mother_uid,
+                target_uid,
+                &pref_keys,
+            ) {
+                Ok(outcome) => {
+                    preferences_updated = !outcome.keys_written.is_empty();
+                    if preferences_updated {
+                        pref_backup_ts = outcome
+                            .backup_dir
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string());
+                    }
+                    if let Some(note) = outcome.note {
+                        if !preferences_updated && note != "界面偏好已是最新" {
+                            pref_warnings.push(note);
+                        }
+                    }
+                }
+                Err(error) => pref_step_errors.push(MirrorError {
+                    session_id: PREF_STEP_ID.to_string(),
+                    error,
+                }),
+            },
+        }
+    }
     let mut errors = copy_errors;
     errors.extend(experts_plan_error);
     errors.extend(memory_errors);
     errors.extend(experts_errors);
+    errors.extend(pref_step_errors);
 
     // 软删+复制+记忆覆盖+专家团覆盖完成后把清单原子改写为 done；失败仅降级为 warning。
     let mut warnings = Vec::new();
+    warnings.extend(pref_warnings);
     // B6：目标更新的组一律不回退（母本是唯一内容权威），但必须让人知道有这回事。
     if !target_ahead.is_empty() {
         warnings.push(format!(
@@ -1579,6 +1697,8 @@ pub fn mirror_apply_at(
         &copied_entries,
         memory_backup.as_deref(),
         experts_backup.as_deref(),
+        memory_created,
+        pref_backup_ts.as_deref(),
     ) {
         warnings.push(format!(
             "镜像已完成但清单状态标记失败（{error}）；备份仍在 {}，扫描会显示为 pending",
@@ -1606,6 +1726,9 @@ pub fn mirror_apply_at(
         needs_recovery,
         experts_updated,
         experts_restored: false,
+        memory_restored: false,
+        preferences_updated,
+        preferences_restored: false,
         warnings,
         skipped,
         errors,
@@ -1994,15 +2117,22 @@ fn overwrite_target_memory(
     memory_root: &Path,
     mother_uid: &str,
     target_uid: &str,
-) -> (Option<String>, Vec<MirrorError>) {
+) -> (Option<String>, bool, Vec<MirrorError>) {
     let report = memory::copy_and_overwrite_to_at(memory_root, mother_uid, target_uid);
-    let backup = report
+    let first_written = report
         .get("written")
         .and_then(Value::as_array)
-        .and_then(|items| items.first())
+        .and_then(|items| items.first());
+    let wrote_any = first_written.is_some();
+    let had_content = first_written
+        .and_then(|item| item.get("hadContent"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let backup = first_written
         .and_then(|item| item.get("backup"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let memory_created = backup.is_none() && wrote_any && !had_content;
     let errors: Vec<MirrorError> = report
         .get("errors")
         .and_then(Value::as_array)
@@ -2020,7 +2150,7 @@ fn overwrite_target_memory(
                 .collect()
         })
         .unwrap_or_default();
-    (backup, errors)
+    (backup, memory_created, errors)
 }
 
 /// 专家团步骤的错误项：它不是会话，因此用清单文件名作标识，不冒用 `session_id` 语义。
@@ -2103,12 +2233,114 @@ fn restore_target_experts(
     }
 }
 
+/// 还原目标 `MEMORY.md`：有备份写回原文，或镜像新建时删净（均先存 `.bak-<ms>`）。软失败进 warnings/errors。
+fn restore_target_memory(
+    memory_root: &Path,
+    manifest: &MirrorBackupManifest,
+    warnings: &mut Vec<String>,
+    errors: &mut Vec<MirrorError>,
+) -> bool {
+    let target = memory::personal_dir_at(memory_root, &manifest.target_uid).join(MEMORY_STEP_ID);
+    if let Some(backup) = manifest.memory_backup.as_deref() {
+        let content = match std::fs::read_to_string(backup) {
+            Ok(content) => content,
+            Err(error) => {
+                warnings.push(format!("记忆备份已不可读（{error}），跳过记忆还原：{backup}"));
+                return false;
+            }
+        };
+        if let Some(parent) = target.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                errors.push(MirrorError {
+                    session_id: MEMORY_STEP_ID.to_string(),
+                    error: format!("创建记忆目录失败：{error}"),
+                });
+                return false;
+            }
+        }
+        if target.is_file() {
+            let prior = target.with_file_name(format!("{}.bak-{}", MEMORY_STEP_ID, now_ms()));
+            if let Err(error) = std::fs::copy(&target, &prior) {
+                errors.push(MirrorError {
+                    session_id: MEMORY_STEP_ID.to_string(),
+                    error: format!("备份当前记忆失败，已跳过还原：{error}"),
+                });
+                return false;
+            }
+        }
+        return match atomic_write(&target, &content) {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(MirrorError {
+                    session_id: MEMORY_STEP_ID.to_string(),
+                    error: format!("写回记忆失败：{error}"),
+                });
+                false
+            }
+        };
+    }
+    if manifest.memory_created {
+        if !target.is_file() {
+            return true;
+        }
+        let prior = target.with_file_name(format!("{}.bak-{}", MEMORY_STEP_ID, now_ms()));
+        if let Err(error) = std::fs::copy(&target, &prior) {
+            errors.push(MirrorError {
+                session_id: MEMORY_STEP_ID.to_string(),
+                error: format!("备份镜像新建的记忆失败，已跳过删除：{error}"),
+            });
+            return false;
+        }
+        return match std::fs::remove_file(&target) {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(MirrorError {
+                    session_id: MEMORY_STEP_ID.to_string(),
+                    error: format!("删除镜像新建的记忆失败：{error}"),
+                });
+                false
+            }
+        };
+    }
+    false
+}
+
+/// 还原纯界面偏好：统一走 `settings_sync` 安全恢复，失败进 `warnings` 返回 false，绝不中断回滚报告。
+fn restore_target_preferences(
+    paths: &SessionPaths,
+    variant: WbVariant,
+    manifest: &MirrorBackupManifest,
+    warnings: &mut Vec<String>,
+    _errors: &mut Vec<MirrorError>,
+) -> bool {
+    let Some(ts) = manifest.preferences_backup_ts.as_deref() else {
+        return false;
+    };
+    match crate::modules::settings_sync::restore_mirror_preferences_at(
+        &paths.data_root,
+        &paths.store_root,
+        variant,
+        &manifest.target_uid,
+        ts,
+    ) {
+        Ok(written) => !written.is_empty(),
+        Err(error) => {
+            warnings.push(format!(
+                "界面偏好未还原（{error}）；备份目录保留在清单登记的 {ts}"
+            ));
+            false
+        }
+    }
+}
+
 /// 软删+复制可靠完成后，把清单原子改写为 done 并登记 copied（durable_write 不产出半写文件）。
 fn finalize_mirror_manifest(
     backup_dir: &Path,
     copied: &[MirrorCopiedEntry],
     memory_backup: Option<&str>,
     experts_backup: Option<&str>,
+    memory_created: bool,
+    preferences_backup_ts: Option<&str>,
 ) -> Result<(), String> {
     let file = backup_dir.join(MIRROR_MANIFEST_FILE);
     let text =
@@ -2118,6 +2350,8 @@ fn finalize_mirror_manifest(
     manifest.copied = copied.to_vec();
     manifest.memory_backup = memory_backup.map(str::to_string);
     manifest.experts_backup = experts_backup.map(str::to_string);
+    manifest.memory_created = memory_created;
+    manifest.preferences_backup_ts = preferences_backup_ts.map(str::to_string);
     manifest.state = MIRROR_STATE_DONE.to_string();
     let content = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
     session_backup::durable_write_str(&file, &content)
@@ -2142,8 +2376,9 @@ fn load_mirror_manifest(backup_path: &Path) -> Result<MirrorBackupManifest, Stri
 /// **严禁** `WHERE user_id=?` 批量置空（会误恢复用户此前自己删的会话）；**不碰正文文件**。
 /// 返回的 `deleted_sessions` 表示本次还原行数，`skipped` 为未命中清单。
 ///
-/// 专家团清单是文件步骤，无法与 DB 事务共提交：`tx.commit()` 之后单独执行，失败只折进
-/// `errors`（备份目录保留可重试），`experts_restored=false` 由界面明文展示。
+/// 专家团清单、`MEMORY.md` 与界面偏好是文件步骤，无法与 DB 事务共提交：`tx.commit()` 之后
+/// 单独软失败还原，失败只折进 `warnings`/`errors`（备份目录保留可重试），绝不把已提交的 DB
+/// 回滚伪装成 `Err`，各 `*_restored` 标志由界面明文展示。
 pub fn mirror_restore_at(
     paths: &SessionPaths,
     memory_root: &Path,
@@ -2205,10 +2440,14 @@ pub fn mirror_restore_at(
     }
     tx.commit()
         .map_err(|error| format!("会话数据提交失败：{error}"))?;
-    // 文件侧的第三个可还原步骤：专家团清单回滚到镜像前原文（老备份缺字段则跳过）。
+    // 文件侧可还原步骤（DB 已提交，这里全部软失败）：专家团、MEMORY.md 与界面偏好回滚到镜像前。
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let experts_restored = restore_target_experts(memory_root, &manifest, &mut warnings, &mut errors);
+    let memory_restored =
+        restore_target_memory(memory_root, &manifest, &mut warnings, &mut errors);
+    let preferences_restored =
+        restore_target_preferences(paths, variant, &manifest, &mut warnings, &mut errors);
     Ok(MirrorReport {
         deleted_sessions: restored,
         copied_sessions: 0,
@@ -2217,6 +2456,9 @@ pub fn mirror_restore_at(
         needs_recovery: false,
         experts_updated: false,
         experts_restored,
+        memory_restored,
+        preferences_updated: false,
+        preferences_restored,
         warnings,
         skipped,
         errors,
@@ -2501,6 +2743,9 @@ pub fn deleted_sync_apply_at(
             needs_recovery: false,
             experts_updated: false,
             experts_restored: false,
+            memory_restored: false,
+            preferences_updated: false,
+            preferences_restored: false,
             warnings: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
@@ -2521,6 +2766,7 @@ pub fn deleted_sync_apply_at(
         targets: plan.targets.clone(),
         expected_digest: plan.expected_digest.clone(),
         preview_token: String::new(),
+        sync_preferences: false,
     };
     let backup_dir = write_mirror_manifest(
         paths,
@@ -2561,7 +2807,7 @@ pub fn deleted_sync_apply_at(
     }
 
     let mut warnings = Vec::new();
-    if let Err(error) = finalize_mirror_manifest(&backup_dir, &[], None, None) {
+    if let Err(error) = finalize_mirror_manifest(&backup_dir, &[], None, None, false, None) {
         warnings.push(format!(
             "删除同步已完成但清单状态标记失败（{error}）；备份仍在 {}，扫描会显示为 pending",
             backup_dir.display()
@@ -2576,6 +2822,9 @@ pub fn deleted_sync_apply_at(
         needs_recovery: false,
         experts_updated: false,
         experts_restored: false,
+        memory_restored: false,
+        preferences_updated: false,
+        preferences_restored: false,
         warnings,
         skipped,
         errors: Vec::new(),
@@ -3495,6 +3744,7 @@ mod tests {
             targets: preview.targets,
             expected_digest: preview.expected_digest,
             preview_token: preview.preview_token,
+            sync_preferences: true,
         }
     }
 
@@ -4288,6 +4538,278 @@ mod tests {
         assert_eq!(manifest.state, "done", "会话步骤已完成，清单仍应 done");
     }
 
+    fn seed_mirror_prefs(
+        data_root: &Path,
+        uid: &str,
+        global_json: &str,
+        scoped: Option<(&str, &str)>,
+    ) -> PathBuf {
+        let base = data_root.join("storage").join(format!("user-{uid}-personal"));
+        let global = base.join("global").join("preferences.json");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, global_json).unwrap();
+        if let Some((hash, payload)) = scoped {
+            let scoped_path = base.join("scoped").join(hash).join("preferences.json");
+            std::fs::create_dir_all(scoped_path.parent().unwrap()).unwrap();
+            std::fs::write(scoped_path, payload).unwrap();
+        }
+        global
+    }
+
+    fn read_json_file(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn bak_files_in(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with(prefix))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn mirror_memory_restore_writes_back_previous_memory() {
+        let dir = TempDir::new("mem-restore-prev");
+        let paths = paths_for(&dir);
+        seed_auth(&paths, "u-mother");
+        seed_session_db(&paths, &[]);
+        let memory_root = dir.path().join("memory-root");
+        let target_dir = memory::personal_dir_at(&memory_root, "u-target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join(MEMORY_STEP_ID), "目标旧记忆").unwrap();
+        let mother_dir = memory::personal_dir_at(&memory_root, "u-mother");
+        std::fs::create_dir_all(&mother_dir).unwrap();
+        std::fs::write(mother_dir.join(MEMORY_STEP_ID), "母本记忆").unwrap();
+
+        let plan = preview_plan(&paths, "u-target");
+        let report = mirror_apply_at(
+            &paths,
+            WbVariant::Cn,
+            "u-target",
+            &json!({"uid": "u-target"}),
+            &mother_acc(),
+            &memory_root,
+            &plan,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(target_dir.join(MEMORY_STEP_ID)).unwrap(), "母本记忆");
+        let manifest = manifest_of(&report);
+        assert!(manifest.memory_backup.is_some());
+        assert!(!report.memory_restored);
+
+        let backup = PathBuf::from(report.backup.as_deref().unwrap());
+        let restored = mirror_restore_at(&paths, &memory_root, WbVariant::Cn, &backup).unwrap();
+        assert!(restored.memory_restored, "还原必须恢复 MEMORY.md：{:?}", restored.warnings);
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join(MEMORY_STEP_ID)).unwrap(),
+            "目标旧记忆",
+            "逐字节还原为镜像前记忆"
+        );
+        assert!(!bak_files_in(&target_dir, "MEMORY.md.bak-").is_empty());
+    }
+
+    #[test]
+    fn mirror_memory_restore_removes_newly_created_memory_with_bak() {
+        let dir = TempDir::new("mem-restore-new");
+        let paths = paths_for(&dir);
+        seed_auth(&paths, "u-mother");
+        seed_session_db(&paths, &[]);
+        let memory_root = dir.path().join("memory-root");
+        let target_dir = memory::personal_dir_at(&memory_root, "u-target");
+        let mother_dir = memory::personal_dir_at(&memory_root, "u-mother");
+        std::fs::create_dir_all(&mother_dir).unwrap();
+        std::fs::write(mother_dir.join(MEMORY_STEP_ID), "母本新建记忆").unwrap();
+        assert!(!target_dir.join(MEMORY_STEP_ID).exists());
+
+        let plan = preview_plan(&paths, "u-target");
+        let report = mirror_apply_at(
+            &paths,
+            WbVariant::Cn,
+            "u-target",
+            &json!({"uid": "u-target"}),
+            &mother_acc(),
+            &memory_root,
+            &plan,
+        )
+        .unwrap();
+        assert!(target_dir.join(MEMORY_STEP_ID).is_file());
+        let manifest = manifest_of(&report);
+        assert!(manifest.memory_created, "镜像新建记忆必须登记 memory_created");
+        assert!(manifest.memory_backup.is_none());
+
+        let backup = PathBuf::from(report.backup.as_deref().unwrap());
+        let restored = mirror_restore_at(&paths, &memory_root, WbVariant::Cn, &backup).unwrap();
+        assert!(restored.memory_restored, "{:?} / {:?}", restored.warnings, restored.errors);
+        assert!(!target_dir.join(MEMORY_STEP_ID).exists(), "镜像新建的记忆必须删净");
+        let baks = bak_files_in(&target_dir, "MEMORY.md.bak-");
+        assert_eq!(baks.len(), 1);
+        assert_eq!(std::fs::read_to_string(&baks[0]).unwrap(), "母本新建记忆");
+    }
+
+    #[test]
+    fn mirror_preferences_sync_and_restore_roundtrip() {
+        let dir = TempDir::new("pref-roundtrip");
+        let paths = paths_for(&dir);
+        seed_auth(&paths, "u-mother");
+        seed_session_db(&paths, &[]);
+        let memory_root = dir.path().join("memory-root");
+
+        seed_mirror_prefs(
+            &paths.data_root,
+            "u-mother",
+            r#"{"theme":"dark","appearance.themeSelection":{"resourceKey":"dark","uid":"u-mother","revision":10},"language":"zh-CN","fontSize":16,"defaultChatMode":"craft","desktopPet.width":120,"localTaskPermissionMode":"full","sandboxSafetyEnabled":false,"preventSleepEnabled":true,"defaultModelId":"mother-model","startupForceAutoUpdate":false,"window.bounds":{"x":99},"modelChoice":"mother-only"}"#,
+            Some(("hash1", r#"{"language":"zh-CN","fontSize":18}"#)),
+        );
+        let target_global_path = seed_mirror_prefs(
+            &paths.data_root,
+            "u-target",
+            r#"{"theme":"light","fontSize":14,"defaultChatMode":"ask","desktopPet.width":80,"localTaskPermissionMode":"restricted","sandboxSafetyEnabled":true,"defaultModelId":"target-model-keep","window.bounds":{"x":5},"modelChoice":"target-keep","language":"en"}"#,
+            Some(("hash1", r#"{"language":"en","fontSize":13}"#)),
+        );
+        // 源独有的 scoped/hash2：目标未建该 hash，不得被新建。
+        let src_hash2 = paths
+            .data_root
+            .join("storage/user-u-mother-personal/scoped/hash2/preferences.json");
+        std::fs::create_dir_all(src_hash2.parent().unwrap()).unwrap();
+        std::fs::write(&src_hash2, r#"{"language":"fr"}"#).unwrap();
+        let third_global = seed_mirror_prefs(&paths.data_root, "u-third", r#"{"theme":"third"}"#, None);
+
+        let target_scoped_path = paths
+            .data_root
+            .join("storage/user-u-target-personal/scoped/hash1/preferences.json");
+        let before_global: Value = read_json_file(&target_global_path);
+        let before_scoped: Value = read_json_file(&target_scoped_path);
+        let third_before: Value = read_json_file(&third_global);
+
+        let plan = preview_plan(&paths, "u-target");
+        assert!(plan.sync_preferences, "默认开启偏好同步");
+        let report = mirror_apply_at(
+            &paths,
+            WbVariant::Cn,
+            "u-target",
+            &json!({"uid": "u-target"}),
+            &mother_acc(),
+            &memory_root,
+            &plan,
+        )
+        .unwrap();
+        assert!(report.preferences_updated, "偏好应已写入：{:?}", report.errors);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let global: Value = read_json_file(&target_global_path);
+        assert_eq!(global["theme"], json!("dark"));
+        assert_eq!(global["language"], json!("zh-CN"));
+        assert_eq!(global["fontSize"], json!(16));
+        assert_eq!(global["defaultChatMode"], json!("craft"));
+        assert_eq!(global["desktopPet.width"], json!(120));
+        assert_eq!(global["appearance.themeSelection"]["uid"], json!("u-target"));
+        assert!(global["appearance.themeSelection"]["revision"].as_i64().unwrap() >= 11);
+        assert_eq!(global["modelChoice"], json!("target-keep"));
+        assert_eq!(global["localTaskPermissionMode"], json!("restricted"));
+        assert_eq!(global["sandboxSafetyEnabled"], json!(true));
+        assert_eq!(global["defaultModelId"], json!("target-model-keep"));
+        assert_eq!(global["window.bounds"]["x"], json!(5));
+        assert!(global.get("preventSleepEnabled").is_none(), "防休眠键不得被源写入");
+        assert!(global.get("startupForceAutoUpdate").is_none(), "自动更新键不得被源写入");
+
+        let scoped: Value = read_json_file(&target_scoped_path);
+        assert_eq!(scoped["language"], json!("zh-CN"));
+        assert_eq!(scoped["fontSize"], json!(18));
+        assert!(!paths
+            .data_root
+            .join("storage/user-u-target-personal/scoped/hash2/preferences.json")
+            .exists());
+        assert_eq!(read_json_file(&third_global), third_before, "第三账号不受影响");
+        assert!(!paths.store_root.join("settings_sync_config.json").exists());
+
+        let manifest = manifest_of(&report);
+        assert_eq!(manifest.version, 1, "MIRROR_BACKUP_VERSION 恒为 1");
+        assert!(manifest.preferences_backup_ts.is_some());
+
+        let backup = PathBuf::from(report.backup.as_deref().unwrap());
+        let restored = mirror_restore_at(&paths, &memory_root, WbVariant::Cn, &backup).unwrap();
+        assert!(restored.preferences_restored, "偏好应被还原：{:?}", restored.warnings);
+        assert_eq!(read_json_file(&target_global_path), before_global);
+        assert_eq!(read_json_file(&target_scoped_path), before_scoped);
+        assert!(!paths.store_root.join("settings_sync_config.json").exists());
+        assert!(!paths.store_root.join("settings_sync_state.json").exists());
+    }
+
+    #[test]
+    fn mirror_preferences_only_difference_prevents_noop_early_return() {
+        let dir = TempDir::new("pref-only");
+        let paths = paths_for(&dir);
+        seed_auth(&paths, "u-mother");
+        seed_session_db(&paths, &[]);
+        let memory_root = dir.path().join("memory-root");
+        seed_mirror_prefs(&paths.data_root, "u-mother", r#"{"language":"zh-CN"}"#, None);
+        let target_global = seed_mirror_prefs(&paths.data_root, "u-target", "{}", None);
+
+        let plan = preview_plan(&paths, "u-target");
+        let report = mirror_apply_at(
+            &paths,
+            WbVariant::Cn,
+            "u-target",
+            &json!({"uid": "u-target"}),
+            &mother_acc(),
+            &memory_root,
+            &plan,
+        )
+        .unwrap();
+        assert!(report.backup.is_some(), "仅偏好差异不得走零操作早退");
+        assert!(report.preferences_updated);
+        assert_eq!(report.deleted_sessions, 0);
+        assert_eq!(read_json_file(&target_global)["language"], json!("zh-CN"));
+    }
+
+    #[test]
+    fn old_manifest_without_new_fields_deserializes() {
+        let old_manifest = json!({
+            "version": 1,
+            "operationId": "op-1",
+            "variant": serde_json::to_value(WbVariant::Cn).unwrap(),
+            "motherUid": "u-mother",
+            "targetUid": "u-target",
+            "previewToken": "tok",
+            "expectedDigest": "dg",
+            "createdAt": 1,
+            "rows": [],
+            "restoreSteps": []
+        });
+        let manifest: MirrorBackupManifest = serde_json::from_value(old_manifest).unwrap();
+        assert_eq!(manifest.version, 1);
+        assert!(!manifest.memory_created);
+        assert!(manifest.preferences_backup_ts.is_none());
+
+        let mut report_value = serde_json::to_value(sample_report()).unwrap();
+        let obj = report_value.as_object_mut().unwrap();
+        obj.remove("memoryRestored");
+        obj.remove("preferencesUpdated");
+        obj.remove("preferencesRestored");
+        let report: MirrorReport = serde_json::from_value(report_value).unwrap();
+        assert!(!report.memory_restored);
+        assert!(!report.preferences_updated);
+        assert!(!report.preferences_restored);
+
+        // MirrorPlan 缺省 syncPreferences 时默认 true。
+        let plan_value = json!({
+            "targets": [],
+            "expectedDigest": "dg",
+            "previewToken": "tok"
+        });
+        let parsed: MirrorPlan = serde_json::from_value(plan_value).unwrap();
+        assert!(parsed.sync_preferences);
+    }
+
     #[test]
     fn mirror_memory_overwrite_runs_even_when_sessions_match() {
         let dir = TempDir::new("memory-only");
@@ -4895,6 +5417,9 @@ mod tests {
             needs_recovery: false,
             experts_updated: false,
             experts_restored: false,
+            memory_restored: false,
+            preferences_updated: false,
+            preferences_restored: false,
             warnings: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),

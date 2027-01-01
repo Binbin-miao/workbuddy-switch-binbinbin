@@ -1,7 +1,7 @@
 import type {
   AccountMeta, AppStatus, AutoRotateConfig, CheckinConfig, CheckinLog,
   CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CodeBuddyCnIdeStatus, CreditExpiry, CreditOfficialUsageModel, CreditStatistics,
-  DisplayField,
+  DisplayField, ModelRelayStatus,
   GithubConfig, RateLimitHookStatus, RateLimitsPayload, RotateLog, RotateStatus, TokenStatistics, TokenStatsGroup, TokenStatsRequestRow, TokenStatsSource, TokenStatsTotals,
   Session, SessionLinkPreviewGroup, SessionLinksPreview, SessionSyncVerdict, SessionGroupClient, SessionGroupSummary, SessionGroupDetail, SessionGroupList, SessionGroupPairPreview, SessionMemberVersionStatus, TravelConfig, TravelStatus, VscodeExtStatus, VscodeSessionList,
 } from "./types";
@@ -1003,13 +1003,27 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "storage_scan": return demoStorageSnapshot();
     case "storage_sessions": return { assets: demoSessionAssets(), count: demoSessionAssets().length };
     case "storage_trash": return demoTrashList();
+    case "model_relay_get_status":
+      return {
+        running: false,
+        url: null,
+        port: 17891,
+        token: "demo-local-relay-token-not-real",
+        accountId: null,
+        autoStart: false,
+        concurrency: 1,
+        defaultModel: "fast-model",
+        modelMap: {} as Record<string, string>,
+        scrub11128: true,
+        retry11128: false,
+        activeStreams: 0,
+        totalRequests: 0,
+        lastError: null,
+      } satisfies ModelRelayStatus;
     case "storage_revalidate": return { changed: false, signature: "demo-signature" };
     // 设置跨账号同步
     case "settings_sync_config": return { enabled: true, lastRunAt: null };
     case "settings_sync_backups": return { backups: [], count: 0 };
-    // 领取台账（只读）
-    case "claim_ledger_summary": return demoClaimSummary(String(args?.uid ?? ""));
-    case "claim_ledger_entries": return { entries: [], count: 0, day: "2026-03-10" };
     default: throw new Error(`演示模式缺少只读数据: ${command}`);
   }
 }
@@ -1046,12 +1060,4 @@ function demoTrashList() {
     { id: "20260309-181200", created_at: 1_771_887_200_000, bytes: 524_288, items: 4, reason: "storage_clean", manifest_ok: false },
   ];
   return { entries, count: entries.length, bytes: 1_572_864 };
-}
-
-/** 演示：领取台账三态（按 uid 稳定映射，便于截图对照）。 */
-function demoClaimSummary(uid: string) {
-  const cursor = uid.length % 3;
-  if (cursor === 1) return { state: "done", remaining: 0, day: "2026-03-10" };
-  if (cursor === 2) return { state: "partial", remaining: 3, day: "2026-03-10" };
-  return { state: "nothing", remaining: 0, day: "2026-03-10" };
 }

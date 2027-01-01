@@ -23,12 +23,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use wb_switch_core::modules::{
-    account, archive, auth_file, checkin, claim_ledger, codebuddy_cli, codebuddy_cn_ide,
-    codebuddy_ide, codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage, credits,
-    export_import, jetbrains, limits, memory, mirror, notifications, oauth, process,
-    rate_limit_events, rate_limit_hook, refresh, rotate, session, session_groups, settings_sync,
-    storage, switch, task_center, token_stats, travel, update, variant::WbVariant, vscode_ext,
-    vscode_session, vscode_session_sync, web_activity,
+    account, archive, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
+    codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage, credits, export_import,
+    jetbrains, limits, memory, mirror, notifications, oauth, process, rate_limit_events,
+    rate_limit_hook, refresh, rotate, session, session_groups, settings_sync, storage, switch,
+    token_stats, travel, update, variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
+    web_activity,
 };
 
 /// 归档接口的请求体上限。
@@ -357,15 +357,12 @@ pub fn router() -> Router {
         .route("/api/storage/trash/purge", post(api_storage_trash_purge))
         .route("/api/storage/reveal", post(api_storage_reveal))
         .route("/api/storage/revalidate", post(api_storage_revalidate))
-        .route("/api/task-center", get(api_task_center))
         .route("/api/settings-sync/config", get(api_settings_sync_config))
         .route("/api/settings-sync/config", post(api_settings_sync_set_config))
         .route("/api/settings-sync/preview", post(api_settings_sync_preview))
         .route("/api/settings-sync/apply", post(api_settings_sync_apply))
         .route("/api/settings-sync/backups", get(api_settings_sync_backups))
         .route("/api/settings-sync/restore", post(api_settings_sync_restore))
-        .route("/api/claim-ledger/summary", get(api_claim_ledger_summary))
-        .route("/api/claim-ledger/entries", get(api_claim_ledger_entries))
         .fallback(static_handler)
 }
 
@@ -2626,68 +2623,6 @@ async fn api_settings_sync_restore(Json(body): Json<Value>) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     }
-}
-
-/// GET /api/claim-ledger/summary?uid= —— 当日汇总（只读）。
-async fn api_claim_ledger_summary(RawQuery(query): RawQuery) -> Response {
-    let uid = query_param(query.as_deref(), "uid").unwrap_or_default();
-    if uid.trim().is_empty() {
-        return json_err("缺少 uid".to_string(), StatusCode::BAD_REQUEST);
-    }
-    match tokio::task::spawn_blocking(move || claim_ledger::summary(&uid)).await {
-        Ok(summary) => json_ok(summary),
-        Err(error) => json_err(
-            format!("读取领取台账失败: {error}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-    }
-}
-
-/// GET /api/claim-ledger/entries?uid=&day= —— 台账明细（只读；`day` 缺省为上海当日）。
-async fn api_claim_ledger_entries(RawQuery(query): RawQuery) -> Response {
-    let uid = query_param(query.as_deref(), "uid").filter(|uid| !uid.trim().is_empty());
-    let day = query_param(query.as_deref(), "day")
-        .filter(|day| !day.trim().is_empty())
-        .unwrap_or_else(|| claim_ledger::task_day(config::now_ms()));
-    let day_for_body = day.clone();
-    match tokio::task::spawn_blocking(move || {
-        claim_ledger::entries_for(uid.as_deref(), &day)
-    })
-    .await
-    {
-        Ok(entries) => {
-            let count = entries.len();
-            json_ok(json!({ "entries": entries, "count": count, "day": day_for_body }))
-        }
-        Err(error) => json_err(
-            format!("读取领取台账明细失败: {error}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-    }
-}
-
-/// D6：台账只由后端写。台账是旁路观测，写失败不影响任务列表本身。
-fn observe_claim_ledger(account: &Value, list: &Value) {
-    let Some(uid) = account::get_str(account, "uid") else {
-        return;
-    };
-    let variant = WbVariant::from_account(account);
-    if let Err(error) = claim_ledger::observe_server(&uid, variant, list) {
-        eprintln!("[claim-ledger] 记录失败：{error}");
-    }
-}
-
-/// GET /api/task-center?accountId= —— 成长任务列表（与桌面端 `list_task_center` 同源）。
-///
-/// 顺手把官方返回写进领取台账（前端只读，不提供任何写路由）。
-async fn api_task_center(RawQuery(query): RawQuery) -> Response {
-    let account_id = query_param(query.as_deref(), "accountId").unwrap_or_default();
-    let Some(account) = account::find_account(&account_id) else {
-        return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);
-    };
-    let list = task_center::list_tasks(&account).await;
-    observe_claim_ledger(&account, &list);
-    json_ok(list)
 }
 
 #[cfg(test)]

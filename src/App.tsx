@@ -11,7 +11,7 @@ import CreditStatsPage from "@/pages/CreditStatsPage";
 import TokenStatsPage from "@/pages/TokenStatsPage";
 import StoragePage from "@/pages/StoragePage";
 import SettingsPage from "@/pages/SettingsPage";
-import TaskCenterPage from "@/pages/TaskCenterPage";
+import LocalRelayPage from "@/pages/LocalRelayPage";
 import { StatusDot, AppIconMark } from "@/components/product-marks";
 import { CompanionDemoDialog } from "@/components/companion-demo-dialog";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
@@ -362,7 +362,7 @@ function Layout() {
             积分统计
           </NavLink>
           <NavLink
-            to="/task-center"
+            to="/local-relay"
             className={({ isActive }) =>
               cn(
                 "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-ring/50",
@@ -373,7 +373,7 @@ function Layout() {
             }
           >
             <ListChecks className="size-4" />
-            成长任务
+            本地接口
             <span className="ml-auto rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
               beta
             </span>
@@ -420,7 +420,8 @@ export default function App() {
             <Route path="/credit-stats" element={<CreditStatsPage />} />
             <Route path="/token-stats" element={<TokenStatsPage />} />
             <Route path="/storage" element={<StoragePage />} />
-            <Route path="/task-center" element={<TaskCenterPage />} />
+            <Route path="/local-relay" element={<LocalRelayPage />} />
+            <Route path="/task-center" element={<Navigate to="/local-relay" replace />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
