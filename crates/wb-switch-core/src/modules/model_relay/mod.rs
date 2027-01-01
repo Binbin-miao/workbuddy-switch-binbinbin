@@ -75,6 +75,13 @@ pub const LOCAL_BUSY_QUEUE_TIMEOUT_MS: u64 = 60_000;
 
 const BUILTIN_MODELS: &[&str] = &["auto", "fast-model"];
 
+/// 槽位里是否已有可展示的旧数据（用于区分 `stale` 与 `none`）。
+/// 空清单不算可用旧数据：否则官方返回空/全过滤后过期，会永远返回 models=[]、error=null
+/// 的 stale 且后台刷新失败无任何错误提示。
+fn has_cached_catalog(models: &[OfficialModel], _fetched_at: i64) -> bool {
+    !models.is_empty()
+}
+
 struct InFlightGuard(Arc<AtomicUsize>);
 
 impl Drop for InFlightGuard {
@@ -203,6 +210,21 @@ impl RelayService {
         }
     }
 
+    /// 测试专用：写入指定 `fetched_at` 的槽位，用于构造「已过期但有旧数据」的缓存。
+    #[cfg(test)]
+    pub(crate) fn set_official_models_fetched_at_for_test(
+        &self,
+        variant: WbVariant,
+        models: Vec<OfficialModel>,
+        fetched_at: i64,
+    ) {
+        if let Ok(mut cache) = self.catalog.lock() {
+            let slot = cache.slot_mut(variant);
+            slot.models = models;
+            slot.fetched_at = fetched_at;
+        }
+    }
+
     /// 该档位槽位的模型名集合（只读内存，永不联网）。
     pub fn official_names(&self, variant: WbVariant) -> BTreeSet<String> {
         let cache = self
@@ -270,6 +292,13 @@ impl RelayService {
     }
 
     /// UI 命令用：只操作当前绑定账号档位的槽，业务失败不返回 Err。
+    ///
+    /// 缓存策略（stale-while-revalidate）：
+    /// - `refresh=false` 且缓存新鲜 → 立即返回 `cache`；
+    /// - `refresh=false` 且缓存过期但有旧数据 → 立即返回旧数据（`stale`、error=null），
+    ///   同时后台异步刷新（`catalog_fetch_lock` 防重），不阻塞页面；
+    /// - `refresh=false` 且完全无缓存，或 `refresh=true`（手动强制刷新）→ 同步拉取，
+    ///   成功返回 `live`，失败按有无旧数据返回 `stale` / `none` + error。
     pub async fn official_catalog(self: &Arc<Self>, refresh: bool) -> Value {
         let ttl = official_models::OFFICIAL_MODELS_TTL_SECS;
         let cfg = self.config_snapshot().await;
@@ -325,15 +354,29 @@ impl RelayService {
         let now = crate::modules::config::now_ms();
         {
             let (models, fetched_at) = cached_snapshot();
-            if !refresh && official_models::catalog_is_fresh(fetched_at, now, ttl) {
-                return json!({
-                    "variant": variant_str,
-                    "models": models,
-                    "fetchedAt": fetched_at,
-                    "source": "cache",
-                    "error": Value::Null,
-                    "ttlSeconds": ttl,
-                });
+            if !refresh {
+                if official_models::catalog_is_fresh(fetched_at, now, ttl) {
+                    return json!({
+                        "variant": variant_str,
+                        "models": models,
+                        "fetchedAt": fetched_at,
+                        "source": "cache",
+                        "error": Value::Null,
+                        "ttlSeconds": ttl,
+                    });
+                }
+                if has_cached_catalog(&models, fetched_at) {
+                    // 过期但有旧数据：先回旧数据并交给后台刷新，避免卡住页面。
+                    self.spawn_catalog_refresh(variant, account.clone());
+                    return json!({
+                        "variant": variant_str,
+                        "models": models,
+                        "fetchedAt": if fetched_at > 0 { json!(fetched_at) } else { Value::Null },
+                        "source": "stale",
+                        "error": Value::Null,
+                        "ttlSeconds": ttl,
+                    });
+                }
             }
         }
 
@@ -353,61 +396,11 @@ impl RelayService {
             }
         }
 
-        // 凭据解析链与 run_chat 相同（只读副本，不落盘、不进日志）。
-        let fetch_result: Result<Vec<OfficialModel>, String> = async {
-            if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
-                return Err("账号已被标记需重新登录，请先在应用内重新登录该账号".to_string());
-            }
-            let resolved = crate::modules::at_rest::client_backed_account(&account)
-                .await
-                .unwrap_or_else(|| account.clone());
-            if let Some(err_msg) = account::envelope_token_error(&resolved) {
-                let short: String = err_msg.chars().take(120).collect();
-                return Err(short);
-            }
-            if account::get_str(&resolved, "access_token").is_none() {
-                return Err("账号缺少可用凭据，请重新登录该账号".to_string());
-            }
-            #[cfg(test)]
-            {
-                let injected = self
-                    .catalog_urls_for_test
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .clone();
-                if let Some(urls) = injected {
-                    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-                    return official_models::fetch_official_models_with(
-                        &self.client,
-                        &resolved,
-                        variant,
-                        &refs,
-                        None,
-                    )
-                    .await;
-                }
-            }
-            official_models::fetch_official_models(&self.client, &resolved, variant).await
-        }
-        .await;
+        let fetch_result = self.fetch_catalog_for_account(&account, variant).await;
 
         match fetch_result {
             Ok(models) => {
-                let fetched_at = crate::modules::config::now_ms();
-                let snapshot = {
-                    let mut cache = self
-                        .catalog
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    let slot = cache.slot_mut(variant);
-                    slot.models = models.clone();
-                    slot.fetched_at = fetched_at;
-                    cache.clone()
-                };
-                official_models::save_catalog_cache(
-                    &crate::modules::config::store_dir(),
-                    &snapshot,
-                );
+                let fetched_at = self.commit_catalog(variant, &models);
                 json!({
                     "variant": variant_str,
                     "models": models,
@@ -419,7 +412,7 @@ impl RelayService {
             }
             Err(err) => {
                 let (models, fetched_at) = cached_snapshot();
-                let source = if fetched_at > 0 || !models.is_empty() {
+                let source = if has_cached_catalog(&models, fetched_at) {
                     "stale"
                 } else {
                     "none"
@@ -427,6 +420,98 @@ impl RelayService {
                 cache_payload(source, Some(err.as_str()))
             }
         }
+    }
+
+    /// 按凭据解析链（与 run_chat 相同，只读副本，不落盘、不进日志）拉取官方清单。
+    async fn fetch_catalog_for_account(
+        &self,
+        account: &Value,
+        variant: WbVariant,
+    ) -> Result<Vec<OfficialModel>, String> {
+        if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+            return Err("账号已被标记需重新登录，请先在应用内重新登录该账号".to_string());
+        }
+        let resolved = crate::modules::at_rest::client_backed_account(account)
+            .await
+            .unwrap_or_else(|| account.clone());
+        if let Some(err_msg) = account::envelope_token_error(&resolved) {
+            let short: String = err_msg.chars().take(120).collect();
+            return Err(short);
+        }
+        if account::get_str(&resolved, "access_token").is_none() {
+            return Err("账号缺少可用凭据，请重新登录该账号".to_string());
+        }
+        #[cfg(test)]
+        {
+            let injected = self
+                .catalog_urls_for_test
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            if let Some(urls) = injected {
+                let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+                return official_models::fetch_official_models_with(
+                    &self.client,
+                    &resolved,
+                    variant,
+                    &refs,
+                    None,
+                )
+                .await;
+            }
+        }
+        official_models::fetch_official_models(&self.client, &resolved, variant).await
+    }
+
+    /// 把成功拉取的新清单写入当前档位槽并落盘，返回本次 `fetched_at`。
+    fn commit_catalog(&self, variant: WbVariant, models: &[OfficialModel]) -> i64 {
+        let fetched_at = crate::modules::config::now_ms();
+        let snapshot = {
+            let mut cache = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let slot = cache.slot_mut(variant);
+            slot.models = models.to_vec();
+            slot.fetched_at = fetched_at;
+            cache.clone()
+        };
+        official_models::save_catalog_cache(&crate::modules::config::store_dir(), &snapshot);
+        fetched_at
+    }
+
+    /// 后台刷新（stale-while-revalidate）：不阻塞调用方；已有刷新在跑时直接跳过。
+    /// 失败只记日志，旧缓存保持原样。
+    fn spawn_catalog_refresh(self: &Arc<Self>, variant: WbVariant, account: Value) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let Ok(_guard) = service.catalog_fetch_lock.try_lock() else {
+                return;
+            };
+            let fresh = {
+                let cache = service
+                    .catalog
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let slot = cache.slot(variant);
+                official_models::catalog_is_fresh(
+                    slot.fetched_at,
+                    crate::modules::config::now_ms(),
+                    official_models::OFFICIAL_MODELS_TTL_SECS,
+                )
+            };
+            if fresh {
+                return;
+            }
+            match service.fetch_catalog_for_account(&account, variant).await {
+                Ok(models) => {
+                    service.commit_catalog(variant, &models);
+                }
+                Err(err) => {
+                    eprintln!("[relay_catalog] 后台刷新官方清单失败（保留旧缓存）: {err}");
+                }
+            }
+        });
     }
 
     /// 启动预热：异步拉一次（不 await），无绑定账号直接返回。
@@ -833,6 +918,7 @@ struct UsageGuard {
     resolved_model: String,
     stream: bool,
     estimated_input: u64,
+    account_id: Option<String>,
     state: AtomicU8,
 }
 
@@ -844,6 +930,7 @@ impl UsageGuard {
         resolved_model: String,
         stream: bool,
         estimated_input: u64,
+        account_id: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             log,
@@ -853,6 +940,7 @@ impl UsageGuard {
             resolved_model,
             stream,
             estimated_input,
+            account_id,
             state: AtomicU8::new(USAGE_PENDING),
         })
     }
@@ -899,9 +987,16 @@ impl UsageGuard {
         if !self.mark_written() {
             return;
         }
-        let (prompt, completion, cache_read, cache_write, usage_source) = match usage {
-            Some(u) => (u.prompt, u.completion, u.cache_read, u.cache_write, "upstream"),
-            None => (self.estimated_input, 0, 0, 0, "estimated"),
+        let (prompt, completion, cache_read, cache_write, credit, usage_source) = match usage {
+            Some(u) => (
+                u.prompt,
+                u.completion,
+                u.cache_read,
+                u.cache_write,
+                u.credit,
+                "upstream",
+            ),
+            None => (self.estimated_input, 0, 0, 0, None, "estimated"),
         };
         let record = usage_log::RelayUsageRecord {
             v: 1,
@@ -920,6 +1015,8 @@ impl UsageGuard {
             duration_ms: elapsed_ms(self.started),
             status: 200,
             error_code: None,
+            credit,
+            account_id: self.account_id.clone(),
         };
         self.log.record(&record);
     }
@@ -945,6 +1042,8 @@ impl UsageGuard {
             duration_ms: elapsed_ms(self.started),
             status,
             error_code: Some(code.to_string()),
+            credit: None,
+            account_id: self.account_id.clone(),
         };
         self.log.record(&record);
     }
@@ -1045,7 +1144,7 @@ impl BridgeState {
             if payload.contains("\"usage\"") {
                 if let Ok(value) = serde_json::from_str::<Value>(payload) {
                     if let Some(usage) = usage_log::parse_openai_usage(&value) {
-                        self.usage = Some(usage);
+                        self.usage = Some(usage_log::merge_upstream_usage(self.usage, usage));
                     }
                 }
             }
@@ -1072,7 +1171,7 @@ impl BridgeState {
             return;
         }
         if let Some(usage) = usage_log::parse_openai_usage(&val) {
-            self.usage = Some(usage);
+            self.usage = Some(usage_log::merge_upstream_usage(self.usage, usage));
         }
         if let Some(anth) = self.anth.as_mut() {
             let evs = anth.feed(&val);
@@ -1210,6 +1309,7 @@ fn build_sse_response(
 fn record_cooldown_for_class(
     service: &RelayService,
     account_id: &str,
+    model: &str,
     class: UpstreamClass,
     retry_after_hdr: Option<&str>,
 ) -> u64 {
@@ -1220,7 +1320,7 @@ fn record_cooldown_for_class(
                 .cooldowns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .record(account_id, class, now, retry_after_hdr)
+                .record(account_id, model, class, now, retry_after_hdr)
         }
         UpstreamClass::SessionDead => 0,
         _ => 0,
@@ -1259,6 +1359,7 @@ async fn run_chat(service: Arc<RelayService>, raw: Value, protocol: Protocol) ->
         resolved_model.clone(),
         stream,
         estimated_input,
+        cfg0.account_id.clone(),
     );
     let resp = run_chat_inner(&service, raw, protocol, &cfg0, &resolved_model, &guard).await;
     if guard.is_pending() {
@@ -1465,7 +1566,7 @@ async fn run_chat_inner(
                 .cooldowns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .check(&account_id, &token_fp, Instant::now())
+                .check(&account_id, resolved_model, &token_fp, Instant::now())
         };
         if let Some(block) = cooldown {
             if block.code == "session_dead" {
@@ -1478,12 +1579,19 @@ async fn run_chat_inner(
                     None,
                 );
             }
+            let cooldown_message = if block.model_scoped {
+                format!(
+                    "模型 {resolved_model} 处于限流冷却期，请按 Retry-After 稍后重试（其它模型不受影响）"
+                )
+            } else {
+                "账号处于冷却期，请按 Retry-After 稍后重试".to_string()
+            };
             return errors::local_error_response(
                 protocol,
                 429,
                 block.code,
                 "rate_limit_error",
-                "账号处于冷却期，请按 Retry-After 稍后重试",
+                &cooldown_message,
                 Some(block.retry_after_secs),
             );
         }
@@ -1672,7 +1780,13 @@ async fn run_chat_inner(
                 }
             }
             if let Some(cls) = mid_err {
-                record_cooldown_for_class(&service, &account_id, cls, retry_after_hdr.as_deref());
+                record_cooldown_for_class(
+                    &service,
+                    &account_id,
+                    resolved_model,
+                    cls,
+                    retry_after_hdr.as_deref(),
+                );
                 return map_class_to_local(protocol, cls, 200, "", None);
             }
             if stream_broken {
@@ -1757,7 +1871,13 @@ async fn run_chat_inner(
                         .cooldowns
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .record(&account_id, class, Instant::now(), retry_after_hdr.as_deref())
+                        .record(
+                            &account_id,
+                            resolved_model,
+                            class,
+                            Instant::now(),
+                            retry_after_hdr.as_deref(),
+                        )
                 };
                 return map_class_to_local(protocol, class, status, &sample, Some(secs));
             }

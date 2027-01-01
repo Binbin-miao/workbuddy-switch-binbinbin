@@ -1690,6 +1690,8 @@ export interface ModelRelayOfficialModel {
     defaultLength?: number | null;
     supportedLengths?: number[];
   } | null;
+  /** 是否在官方默认 agent（客户端模型选择器）清单中，即「常用模型」；后端已把常用模型排在前面。 */
+  clientListed?: boolean;
 }
 
 /** `model_relay_official_models` 返回：业务失败不抛错，而用 `source`/`error` 表达。 */

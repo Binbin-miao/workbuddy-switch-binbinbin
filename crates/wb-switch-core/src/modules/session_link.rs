@@ -23,10 +23,12 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use crate::modules::config::{atomic_write, now_ms};
 use crate::modules::session::SessionPaths;
@@ -169,17 +171,52 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
     })
 }
 
+/// 文件元数据指纹：大小 + 修改时间（只读缓存按路径 + 指纹校验，避免读到旧内容）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// 读取当前文件指纹；文件不存在或元数据不可读时返回 None。
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 /// 读取正文快照并做完整性校验；读取期间文件被改动时判定为不可验证。
 pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState {
+    read_content_snapshot_stamped(path, own_session_id).0
+}
+
+/// 同 [`read_content_snapshot`]，额外返回与所读字节一致的元数据指纹（供上层缓存校验）。
+/// 仅 `Ready` 时返回指纹：缺失/不可验证状态不缓存。
+pub(crate) fn read_content_snapshot_stamped(
+    path: &Path,
+    own_session_id: &str,
+) -> (ContentState, Option<FileStamp>) {
     let before = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
-        Err(error) => return ContentState::Unavailable(format!("内容无法读取：{error}")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return (ContentState::Missing, None),
+        Err(error) => {
+            return (
+                ContentState::Unavailable(format!("内容无法读取：{error}")),
+                None,
+            )
+        }
     };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return ContentState::Missing,
-        Err(error) => return ContentState::Unavailable(format!("内容读取失败：{error}")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return (ContentState::Missing, None),
+        Err(error) => {
+            return (
+                ContentState::Unavailable(format!("内容读取失败：{error}")),
+                None,
+            )
+        }
     };
     let after = std::fs::metadata(path);
     let changed = match after {
@@ -187,20 +224,37 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
         Err(_) => true,
     };
     if changed {
-        return ContentState::Unavailable("内容在读取过程中发生变化，无法确认完整".to_string());
+        return (
+            ContentState::Unavailable("内容在读取过程中发生变化，无法确认完整".to_string()),
+            None,
+        );
     }
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(_) => return ContentState::Unavailable("内容格式异常，无法读取".to_string()),
+        Err(_) => {
+            return (
+                ContentState::Unavailable("内容格式异常，无法读取".to_string()),
+                None,
+            )
+        }
     };
     let full_digest = full_digest_of(text.as_bytes());
     match normalize_jsonl(&text, own_session_id) {
-        Ok(normalized) => ContentState::Ready(ContentSnapshot {
-            text,
-            full_digest,
-            normalized,
-        }),
-        Err(reason) => ContentState::Unavailable(reason),
+        Ok(normalized) => {
+            let stamp = FileStamp {
+                len: before.len(),
+                modified: before.modified().ok(),
+            };
+            (
+                ContentState::Ready(ContentSnapshot {
+                    text,
+                    full_digest,
+                    normalized,
+                }),
+                Some(stamp),
+            )
+        }
+        Err(reason) => (ContentState::Unavailable(reason), None),
     }
 }
 
@@ -998,12 +1052,61 @@ fn has_unfinished_traces(paths: &SessionPaths) -> bool {
     false
 }
 
+// ---------------------------------------------------------------------------
+// 只读缓存（进程级；按路径 + size + mtime 校验，写路径显式失效）
+// ---------------------------------------------------------------------------
+
+const STORE_CACHE_MAX_ENTRIES: usize = 64;
+
+struct CachedStore {
+    stamp: FileStamp,
+    store: LinkStore,
+    #[cfg(test)]
+    hits: u64,
+}
+
+static STORE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStore>>> = OnceLock::new();
+
+fn store_cache() -> &'static Mutex<HashMap<PathBuf, CachedStore>> {
+    STORE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_store_cache(file: &Path) {
+    if let Some(cache) = STORE_CACHE.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.remove(file);
+        }
+    }
+}
+
+/// 单测观测：该路径当前缓存条目的命中次数（未命中过/未缓存时为 None/0）。
+#[cfg(test)]
+pub(crate) fn store_cache_hits(paths: &SessionPaths) -> Option<u64> {
+    let map = STORE_CACHE.get()?.lock().ok()?;
+    map.get(&paths.session_links_file()).map(|entry| entry.hits)
+}
+
 /// 读取关联主表；区分首次缺失与不可用。
 pub fn load_store(paths: &SessionPaths) -> StoreState {
     let file = paths.session_links_file();
+    let before = file_stamp(&file);
+    if let Some(stamp) = &before {
+        if let Ok(mut map) = store_cache().lock() {
+            if let Some(entry) = map.get_mut(&file) {
+                if &entry.stamp == stamp {
+                    #[cfg(test)]
+                    {
+                        entry.hits += 1;
+                    }
+                    return StoreState::Ready(entry.store.clone());
+                }
+            }
+        }
+    }
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            invalidate_store_cache(&file);
             if has_unfinished_traces(paths) {
                 return StoreState::Unavailable(
                     "同步记录主文件缺失但存在未完成的痕迹（操作记录或上次同步的文件），已保留现场"
@@ -1030,6 +1133,27 @@ pub fn load_store(paths: &SessionPaths) -> StoreState {
     backfill_member_variants(&mut store);
     if let Err(reason) = validate_store(&store) {
         return StoreState::Unavailable(format!("同步记录内容不一致：{reason}"));
+    }
+    // 解析期间文件未被改动才入缓存，避免把旧正文记在新指纹下。
+    if let Some(before) = before {
+        if file_stamp(&file).is_some_and(|after| after == before) {
+            if let Ok(mut map) = store_cache().lock() {
+                if map.len() >= STORE_CACHE_MAX_ENTRIES && !map.contains_key(&file) {
+                    if let Some(evict) = map.keys().next().cloned() {
+                        map.remove(&evict);
+                    }
+                }
+                map.insert(
+                    file,
+                    CachedStore {
+                        stamp: before,
+                        store: store.clone(),
+                        #[cfg(test)]
+                        hits: 0,
+                    },
+                );
+            }
+        }
     }
     StoreState::Ready(store)
 }
@@ -1116,17 +1240,22 @@ pub fn with_link_store_write<T>(
     store.version = LINK_STORE_VERSION;
     store.revision = store.revision.saturating_add(1);
     let content = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    if let Some(parent) = paths.session_links_file().parent() {
+    let file = paths.session_links_file();
+    if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
+    // 写前与写后都失效：写前清旧条目，写后清掉写入窗口内并发读取可能回填的旧内容。
+    invalidate_store_cache(&file);
     // 共享关联表属于业务完成门禁：走会话专用持久化写（design §4）。
-    session_backup::durable_write_str(&paths.session_links_file(), &content).map_err(|error| {
+    let write_result = session_backup::durable_write_str(&file, &content).map_err(|error| {
         if !existed {
             format!("同步记录首次保存失败：{error}")
         } else {
             format!("同步记录保存失败：{error}")
         }
-    })?;
+    });
+    invalidate_store_cache(&file);
+    write_result?;
     Ok(outcome)
 }
 
@@ -1238,6 +1367,36 @@ fn baseline_file(paths: &SessionPaths, baseline_ref: &str) -> PathBuf {
     paths.baselines_dir().join(format!("{baseline_ref}.json"))
 }
 
+const BASELINE_CACHE_MAX_ENTRIES: usize = 4096;
+
+struct CachedBaseline {
+    stamp: FileStamp,
+    record: Option<BaselineRecord>,
+    #[cfg(test)]
+    hits: u64,
+}
+
+static BASELINE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBaseline>>> = OnceLock::new();
+
+fn baseline_cache() -> &'static Mutex<HashMap<PathBuf, CachedBaseline>> {
+    BASELINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_baseline_cache(file: &Path) {
+    if let Some(cache) = BASELINE_CACHE.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.remove(file);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn baseline_cache_hits(paths: &SessionPaths, baseline_ref: &str) -> Option<u64> {
+    let file = baseline_file(paths, baseline_ref);
+    let map = BASELINE_CACHE.get()?.lock().ok()?;
+    map.get(&file).map(|entry| entry.hits)
+}
+
 /// 写入配对基线文件（内容自洽；同一 ref 覆盖写等价）。
 pub fn save_baseline(
     paths: &SessionPaths,
@@ -1258,20 +1417,61 @@ pub fn save_baseline(
     }
     std::fs::create_dir_all(paths.baselines_dir()).map_err(|error| error.to_string())?;
     let content = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
+    let file = baseline_file(paths, baseline_ref);
+    // 写前与写后都失效：覆盖写同一 ref 时不能残留旧摘要。
+    invalidate_baseline_cache(&file);
     // 基线属于业务完成门禁：必须走会话专用持久化写（design §4）。
-    session_backup::durable_write_str(&baseline_file(paths, baseline_ref), &content)
-        .map_err(|error| error.to_string())?;
+    let write_result = session_backup::durable_write_str(&file, &content);
+    invalidate_baseline_cache(&file);
+    write_result.map_err(|error| error.to_string())?;
     Ok(record)
 }
 
 /// 读取配对基线；缺失/损坏/版本不符/归一化版本不符一律视为不可验证（None）。
 pub fn load_baseline(paths: &SessionPaths, baseline_ref: &str) -> Option<BaselineRecord> {
-    let text = std::fs::read_to_string(baseline_file(paths, baseline_ref)).ok()?;
-    let record: BaselineRecord = serde_json::from_str(&text).ok()?;
-    if !record.is_self_consistent() || record.normalization_version != NORMALIZATION_VERSION {
+    let file = baseline_file(paths, baseline_ref);
+    let Some(stamp) = file_stamp(&file) else {
+        invalidate_baseline_cache(&file);
         return None;
+    };
+    if let Ok(mut map) = baseline_cache().lock() {
+        if let Some(entry) = map.get_mut(&file) {
+            if entry.stamp == stamp {
+                #[cfg(test)]
+                {
+                    entry.hits += 1;
+                }
+                return entry.record.clone();
+            }
+        }
     }
-    Some(record)
+    let parsed = std::fs::read_to_string(&file).ok().and_then(|text| {
+        let record: BaselineRecord = serde_json::from_str(&text).ok()?;
+        if !record.is_self_consistent() || record.normalization_version != NORMALIZATION_VERSION {
+            return None;
+        }
+        Some(record)
+    });
+    // 读取前后元数据一致才入缓存，避免把旧正文记在新指纹下。
+    if file_stamp(&file).is_some_and(|after| after == stamp) {
+        if let Ok(mut map) = baseline_cache().lock() {
+            if map.len() >= BASELINE_CACHE_MAX_ENTRIES && !map.contains_key(&file) {
+                if let Some(evict) = map.keys().next().cloned() {
+                    map.remove(&evict);
+                }
+            }
+            map.insert(
+                file,
+                CachedBaseline {
+                    stamp,
+                    record: parsed.clone(),
+                    #[cfg(test)]
+                    hits: 0,
+                },
+            );
+        }
+    }
+    parsed
 }
 
 /// 由来源内容向新成员继承配对基线：要求来源内容有序前缀包含该基线，否则不推断。
@@ -3368,5 +3568,94 @@ mod tests {
             load_pair_baseline(&paths, &group, "m-uid-a-sess-1", "m-uid-b-sess-b"),
             BaselineState::Unverifiable(_)
         ));
+    }
+
+    #[test]
+    fn store_read_cache_hits_and_invalidates_on_file_or_write_change() {
+        let dir = TempDir::new("store-cache");
+        let paths = temp_paths(&dir);
+        std::fs::create_dir_all(&paths.store_root).unwrap();
+        std::fs::write(
+            paths.session_links_file(),
+            json_store(vec![group_with_members(
+                "g-1",
+                vec![member("uid-a", "sess-1", MemberState::Active)],
+            )]),
+        )
+        .unwrap();
+
+        match load_store(&paths) {
+            StoreState::Ready(store) => assert_eq!(store.groups.len(), 1),
+            other => panic!("期望 Ready，实际 {other:?}"),
+        }
+        match load_store(&paths) {
+            StoreState::Ready(store) => assert_eq!(store.groups[0].id, "g-1"),
+            other => panic!("期望 Ready，实际 {other:?}"),
+        }
+        assert_eq!(
+            store_cache_hits(&paths),
+            Some(1),
+            "第二次读取应命中进程级缓存，不重新解析主表"
+        );
+
+        // 外部直接改写主表（size/mtime 变化）→ 缓存失效并读到新内容。
+        std::fs::write(
+            paths.session_links_file(),
+            json_store(vec![
+                group_with_members("g-2", vec![member("uid-b", "sess-2", MemberState::Active)]),
+                group_with_members("g-3", vec![member("uid-c", "sess-3", MemberState::Active)]),
+            ]),
+        )
+        .unwrap();
+        match load_store(&paths) {
+            StoreState::Ready(store) => assert_eq!(store.groups.len(), 2),
+            other => panic!("期望 Ready，实际 {other:?}"),
+        }
+
+        // 经写路径修改后立刻可读（写前写后显式失效，不依赖 mtime 精度）。
+        with_link_store_write(&paths, |store| {
+            store.groups.push(group_with_members(
+                "g-4",
+                vec![member("uid-d", "sess-4", MemberState::Active)],
+            ));
+            Ok(())
+        })
+        .unwrap();
+        match load_store(&paths) {
+            StoreState::Ready(store) => {
+                assert_eq!(store.groups.len(), 3);
+                assert!(store.groups.iter().any(|group| group.id == "g-4"));
+            }
+            other => panic!("期望 Ready，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn baseline_read_cache_hits_and_refreshes_after_save_or_file_change() {
+        let dir = TempDir::new("baseline-cache");
+        let paths = temp_paths(&dir);
+        let normalized = normalize_jsonl(&sample_body("cid-a"), "cid-a").unwrap();
+        let saved = save_baseline(&paths, "base-cache", &normalized).unwrap();
+
+        let first = load_baseline(&paths, "base-cache").unwrap();
+        assert_eq!(first.total_digest, saved.total_digest);
+        let second = load_baseline(&paths, "base-cache").unwrap();
+        assert_eq!(second.total_digest, saved.total_digest);
+        assert_eq!(
+            baseline_cache_hits(&paths, "base-cache"),
+            Some(1),
+            "第二次读取应命中基线缓存"
+        );
+
+        // 同 ref 覆盖写：写路径显式失效，不能返回旧摘要。
+        let other = normalize_jsonl(&records(3, 0), "cid-a").unwrap();
+        let resaved = save_baseline(&paths, "base-cache", &other).unwrap();
+        let refreshed = load_baseline(&paths, "base-cache").unwrap();
+        assert_eq!(refreshed.total_digest, resaved.total_digest);
+        assert_ne!(refreshed.total_digest, saved.total_digest);
+
+        // 外部把基线改坏（size 变化）→ 元数据失效，不再返回缓存。
+        std::fs::write(paths.baselines_dir().join("base-cache.json"), "not-json").unwrap();
+        assert!(load_baseline(&paths, "base-cache").is_none());
     }
 }

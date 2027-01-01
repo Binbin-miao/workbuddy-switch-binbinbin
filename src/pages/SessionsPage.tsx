@@ -172,8 +172,11 @@ export default function SessionsPage() {
   const listContextKey = `${client}:${scope ?? "all"}`;
   const detailContextKey = `${listContextKey}:${selectedGroupId ?? "none"}`;
 
+  // 依赖只取「选中组 / 客户端 / 弹窗开关」：详情对象每次回填都是新引用，
+  // 放进依赖会在选中组后把同一批状态查询重复发两遍。关闭时保留当前值给退场动画。
   useEffect(() => {
     if (!selectedGroupId) { setCurrentAccounts([]); return; }
+    if (!detailOpen) return;
     let live = true;
     setCurrentAccounts([]);
     const reads = client === "workbuddy"
@@ -187,7 +190,7 @@ export default function SessionsPage() {
       if (live) setCurrentAccounts(results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
     });
     return () => { live = false; };
-  }, [client, selectedGroupId, detail]);
+  }, [client, selectedGroupId, detailOpen]);
 
   useEffect(() => {
     if (accounts.length === 0) void fetchAll();

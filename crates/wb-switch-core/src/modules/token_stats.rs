@@ -26,7 +26,9 @@ const REQUEST_WINDOW: usize = 500;
 /// 使峰值内存恒定，不随历史总量增长。
 const REQUEST_COLLECT_LIMIT: usize = 4_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 struct Usage {
     input: u64,
     output: u64,
@@ -34,7 +36,7 @@ struct Usage {
     write: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Totals {
     usage: Usage,
     records: u64,
@@ -97,7 +99,7 @@ impl Totals {
 
 /// 一次模型调用的明细行。只携带脱敏标识与 token 数字：不含消息正文、
 /// 工具参数、绝对路径或认证信息。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct RequestRow {
     timestamp: i64,
     model: String,
@@ -350,7 +352,61 @@ struct ScannedFile {
 }
 
 fn files(root: &Path, output: &mut Vec<ScannedFile>) {
-    walk_jsonl(root, None, output);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut collected: Vec<ScannedFile> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("jsonl") {
+            collected.push(ScannedFile {
+                path,
+                session_id: None,
+            });
+        }
+    }
+    // Windows 上几千个工程目录逐个 read_dir 是统计预枚举的大头：顶层子目录按线程并行遍历。
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(subdirs.len());
+    if workers <= 1 {
+        for dir in &subdirs {
+            walk_jsonl(dir, None, &mut collected);
+        }
+    } else {
+        let results: std::sync::Mutex<Vec<Vec<ScannedFile>>> = std::sync::Mutex::new(Vec::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let position = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(dir) = subdirs.get(position) else {
+                        break;
+                    };
+                    let mut local = Vec::new();
+                    walk_jsonl(dir, None, &mut local);
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(local);
+                });
+            }
+        });
+        for local in results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            collected.extend(local);
+        }
+    }
+    // 稳定顺序：mtime 并列时按路径决出先后（旧实现依赖 readdir 顺序，无法复现）。
+    collected.sort_by(|left, right| left.path.cmp(&right.path));
+    output.extend(collected);
 }
 
 fn walk_jsonl(dir: &Path, session_id: Option<&str>, output: &mut Vec<ScannedFile>) {
@@ -676,6 +732,8 @@ fn source_with_relay_ids(
 /// 「存在的根」探测；一个都不存在时返回空集且不报错（前端显示空状态）。
 /// `root_exists` 是「产品数据根是否存在」的现场快照：它区分「没装」（不存在的根
 /// 被上游过滤，这里没有信息）与「装了但还没写过日志」。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn source_from_roots(
     roots: &[PathBuf],
     name: &str,
@@ -685,161 +743,923 @@ fn source_from_roots(
     root_exists: bool,
     relay_ids: &HashSet<String>,
 ) -> Value {
-    let mut paths: Vec<(PathBuf, ScannedFile)> = Vec::new();
+    source_from_roots_with_cache(
+        roots,
+        name,
+        cutoff,
+        detail,
+        scan,
+        root_exists,
+        relay_ids,
+        None,
+    )
+}
+
+/// 与 `source_from_roots` 相同，额外接受可选的持久化文件级缓存。
+///
+/// 缓存只在全量扫描（`cutoff == None`，桌面端 Token 统计页的默认请求）启用：
+/// 未变化的文件直接复用上次的聚合结果，只为新增/变化的文件重读磁盘；
+/// 有界范围扫描（days=7/30/90）仍走逐行流式路径，语义保持完全一致。
+#[allow(clippy::too_many_arguments)]
+fn source_from_roots_with_cache(
+    roots: &[PathBuf],
+    name: &str,
+    cutoff: Option<i64>,
+    detail: bool,
+    scan: Option<&ScanProgress<'_>>,
+    root_exists: bool,
+    relay_ids: &HashSet<String>,
+    cache: Option<&mut StatsCache>,
+) -> Value {
+    // 一次枚举顺手拿到 size/mtime：旧实现每个文件再各查一次 metadata。
+    struct ListedFile {
+        root: PathBuf,
+        scanned: ScannedFile,
+        size: u64,
+        mtime_ms: i64,
+        sort_key: u64,
+    }
+    let mut listed: Vec<ListedFile> = Vec::new();
     for root in roots {
         let mut found = Vec::new();
         files(root, &mut found);
-        paths.extend(found.into_iter().map(|file| (root.clone(), file)));
+        for scanned in found {
+            let metadata = std::fs::metadata(&scanned.path).ok();
+            let modified = metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis());
+            let sort_key = modified.map(|ms| ms as u64).unwrap_or(u64::MAX);
+            let mtime_ms = modified.map(|ms| ms as i64).unwrap_or(-1);
+            let size = metadata.map(|metadata| metadata.len()).unwrap_or(0);
+            listed.push(ListedFile {
+                root: root.clone(),
+                scanned,
+                size,
+                mtime_ms,
+                sort_key,
+            });
+        }
     }
-    let mut collector = SourceCollector {
-        collect_requests: detail,
-        ..SourceCollector::default()
-    };
-
     // Copied/forked sessions replay the parent history (including usage
     // records with their original timestamps) into their own JSONL, so the
     // same request would otherwise be counted once per copy. Process files
     // oldest first and skip fingerprints already seen in an earlier file so
     // usage stays attributed to the original session.
-    paths.sort_by_key(|(_, scanned)| {
-        std::fs::metadata(&scanned.path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(u64::MAX)
-    });
-    let mut seen: HashSet<(i64, u64, u64, u64, u64, String)> = HashSet::new();
+    listed.sort_by_key(|file| file.sort_key);
+    let file_count = listed.len();
 
-    for (root, scanned) in &paths {
-        if let Some(scan) = scan {
-            scan.advance();
+    let mut collector = SourceCollector {
+        collect_requests: detail,
+        ..SourceCollector::default()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+
+    let Some(cache) = cache.filter(|_| cutoff.is_none()) else {
+        for file in &listed {
+            if let Some(scan) = scan {
+                scan.advance();
+            }
+            collect_file_streaming(
+                &mut collector,
+                &file.root,
+                &file.scanned,
+                cutoff,
+                relay_ids,
+                &mut seen,
+            );
         }
-        let path = &scanned.path;
-        let session_id = match &scanned.session_id {
-            // 子 agent 日志没有独立会话身份：文件的 stem 是 `agent-<uuid>`，
-            // 归属会话由目录结构决定（父会话 id）。
-            Some(parent) => parent.clone(),
-            None => path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or("未知会话")
-                .to_string(),
+        return finish_source(collector, name, file_count, root_exists);
+    };
+
+    // 缓存路径：先取缓存命中的文件，未命中的按批次多线程解析，再按 mtime 顺序合并。
+    // 命中文件的逐条记录也随缓存带出：跨文件重复（切号副本）时逐条判重并入，
+    // 不再重读文件——历史重复副本多时也能保持秒级。
+    const PARSE_BATCH: usize = 64;
+    let mut cursor = 0usize;
+    while cursor < listed.len() {
+        let batch_end = (cursor + PARSE_BATCH).min(listed.len());
+        let mut analyses: Vec<Option<FileAnalysis>> = Vec::with_capacity(batch_end - cursor);
+        for file in &listed[cursor..batch_end] {
+            let key = file.scanned.path.to_string_lossy().to_string();
+            analyses.push(cache.lookup(&key, file.size, file.mtime_ms, detail));
+        }
+        let pending: Vec<usize> = (0..analyses.len())
+            .filter(|index| analyses[*index].is_none())
+            .collect();
+        if !pending.is_empty() {
+            let results: std::sync::Mutex<Vec<(usize, FileAnalysis)>> =
+                std::sync::Mutex::new(Vec::new());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(pending.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let position = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&slot) = pending.get(position) else {
+                            break;
+                        };
+                        let file = &listed[cursor + slot];
+                        let analysis = analyze_file(
+                            &file.scanned.path,
+                            &file.root,
+                            &file.scanned,
+                            detail,
+                            relay_ids,
+                        );
+                        results
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push((slot, analysis));
+                    });
+                }
+            });
+            for (slot, analysis) in results
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                let file = &listed[cursor + slot];
+                // 读失败/中断的残缺分析不写缓存，下次扫描重试。
+                if !analysis.unreadable {
+                    let key = file.scanned.path.to_string_lossy().to_string();
+                    cache.store(key, file.size, file.mtime_ms, detail, &analysis);
+                }
+                analyses[slot] = Some(analysis);
+            }
+        }
+        for analysis in analyses {
+            if let Some(scan) = scan {
+                scan.advance();
+            }
+            let Some(analysis) = analysis else {
+                continue;
+            };
+            let overlaps = analysis.records.iter().any(|record| {
+                record
+                    .0
+                    .is_some_and(|fingerprint| seen.contains(&fingerprint))
+            });
+            if overlaps {
+                // 切号副本等跨文件重复：逐条记录判重并入，归属保持给最旧的原始文件。
+                collector.merge_analysis_overlapping(analysis, &mut seen);
+            } else {
+                for record in &analysis.records {
+                    if let Some(fingerprint) = record.0 {
+                        seen.insert(fingerprint);
+                    }
+                }
+                collector.merge_analysis(analysis);
+            }
+        }
+        cursor = batch_end;
+    }
+    finish_source(collector, name, file_count, root_exists)
+}
+
+fn finish_source(
+    mut collector: SourceCollector,
+    name: &str,
+    files_scanned: usize,
+    root_exists: bool,
+) -> Value {
+    collector.attach_sidecar_totals();
+    let availability = availability_label(root_exists, files_scanned, collector.total.records);
+    collector.into_value(name, files_scanned, availability)
+}
+
+/// 稳定 64 位指纹（FNV-1a）：等价于旧实现的 `(timestamp, input, output, read, write, model)` 元组键。
+fn fingerprint_hash(ts: i64, usage: Usage, model_name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    {
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         };
-        let fallback_project = project_name(root, path);
-        let Ok(file) = std::fs::File::open(path) else {
+        mix(&ts.to_le_bytes());
+        mix(&usage.input.to_le_bytes());
+        mix(&usage.output.to_le_bytes());
+        mix(&usage.read.to_le_bytes());
+        mix(&usage.write.to_le_bytes());
+        mix(model_name.as_bytes());
+    }
+    hash
+}
+
+/// 接口转换模型 id 集的稳定指纹：集合变化时缓存自动失效重解析（剔除规则变了）。
+fn relay_ids_key(relay_ids: &HashSet<String>) -> u64 {
+    let mut ids: Vec<&str> = relay_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for byte in id.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 本地时区下的 `(YYYY-MM-DD, 周几-小时)`，与旧 `date()` / `hour()` 口径一致。
+fn day_and_hour(ts: i64) -> Option<(String, String)> {
+    chrono::DateTime::from_timestamp_millis(ts).map(|date| {
+        let local = date.with_timezone(&Local);
+        (
+            local.format("%Y-%m-%d").to_string(),
+            format!(
+                "{}-{}",
+                local.weekday().num_days_from_monday(),
+                local.hour()
+            ),
+        )
+    })
+}
+
+/// 缓存用的紧凑记录：`(指纹, 时间戳, input, output, read, write, model_idx, project_idx, thinking)`。
+/// 无时间戳的记录指纹为 `None`（不计入去重），时间戳也为 `None`。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedRecord(
+    Option<u64>,
+    Option<i64>,
+    u64,
+    u64,
+    u64,
+    u64,
+    u32,
+    u32,
+    u64,
+);
+
+fn intern_name(pool: &mut HashMap<String, u32>, names: &mut Vec<String>, value: &str) -> u32 {
+    if let Some(&index) = pool.get(value) {
+        return index;
+    }
+    let index = names.len() as u32;
+    names.push(value.to_string());
+    pool.insert(value.to_string(), index);
+    index
+}
+
+/// 单个 jsonl 文件的完整分析结果（不依赖全局已见集合，文件内自行去重），可整体序列化缓存。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileAnalysis {
+    total: Totals,
+    models: HashMap<String, Totals>,
+    projects: HashMap<String, Totals>,
+    daily: HashMap<String, Totals>,
+    daily_by_model: HashMap<String, HashMap<String, Totals>>,
+    hours: HashMap<String, Totals>,
+    parse_errors: u64,
+    relay_excluded_requests: u64,
+    relay_excluded_tokens: u64,
+    coverage_start_at: Option<i64>,
+    coverage_end_at: Option<i64>,
+    /// 模型名 / 项目名池：记录只存索引，控制缓存体积。
+    model_names: Vec<String>,
+    project_names: Vec<String>,
+    /// 文件内去重后的逐条记录（合并时用于跨文件去重判定与重叠文件的逐条并入）。
+    records: Vec<CachedRecord>,
+    session_id: String,
+    title: Option<String>,
+    /// 首条记录所在项目（无记录时为回退项目名）：用于会话行与子 agent 归属。
+    session_project: String,
+    sidecar: bool,
+    requests: Vec<RequestRow>,
+    /// 读取失败/中断的残缺分析：不写入缓存，下次扫描重试。
+    #[serde(skip)]
+    unreadable: bool,
+}
+
+impl FileAnalysis {
+    fn add_record(&mut self, usage: Usage, model_name: &str, ts: Option<i64>, project: &str) {
+        self.total.add(usage);
+        self.models
+            .entry(model_name.to_string())
+            .or_default()
+            .add(usage);
+        self.projects
+            .entry(project.to_string())
+            .or_default()
+            .add(usage);
+        if let Some(ts) = ts {
+            if let Some((day, hour)) = day_and_hour(ts) {
+                self.daily.entry(day.clone()).or_default().add(usage);
+                self.daily_by_model
+                    .entry(model_name.to_string())
+                    .or_default()
+                    .entry(day)
+                    .or_default()
+                    .add(usage);
+                self.hours.entry(hour).or_default().add(usage);
+            }
+            self.coverage_start_at = Some(
+                self.coverage_start_at
+                    .map_or(ts, |current| current.min(ts)),
+            );
+            self.coverage_end_at = Some(self.coverage_end_at.map_or(ts, |current| current.max(ts)));
+        }
+    }
+}
+
+/// 独立解析一个 jsonl 文件（全量扫描口径，不应用 cutoff）：
+/// 只对含 `"usage"` / 标题键的行做 JSON 解析，坏行仍按旧口径计入 parseErrors。
+fn analyze_file(
+    path: &Path,
+    root: &Path,
+    scanned: &ScannedFile,
+    detail: bool,
+    relay_ids: &HashSet<String>,
+) -> FileAnalysis {
+    let session_id = match &scanned.session_id {
+        // 子 agent 日志没有独立会话身份：归属会话由目录结构决定（父会话 id）。
+        Some(parent) => parent.clone(),
+        None => path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("未知会话")
+            .to_string(),
+    };
+    let fallback_project = project_name(root, path);
+    let mut analysis = FileAnalysis {
+        session_id,
+        session_project: fallback_project.clone(),
+        sidecar: scanned.session_id.is_some(),
+        ..FileAnalysis::default()
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        analysis.parse_errors = 1;
+        analysis.unreadable = true;
+        return analysis;
+    };
+    let mut reader = BufReader::new(file);
+    let mut raw_line: Vec<u8> = Vec::new();
+    let mut local_seen: HashSet<u64> = HashSet::new();
+    let mut session_project: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut file_requests: Vec<RequestRow> = Vec::new();
+    let mut model_pool: HashMap<String, u32> = HashMap::new();
+    let mut project_pool: HashMap<String, u32> = HashMap::new();
+    let mut model_names: Vec<String> = Vec::new();
+    let mut project_names: Vec<String> = Vec::new();
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                // IO 读错误：记一次解析错误并停止（与旧流式路径的逐行语义尽量一致）。
+                analysis.parse_errors = analysis.parse_errors.saturating_add(1);
+                analysis.unreadable = true;
+                break;
+            }
+        }
+        // 非法 UTF-8 行与旧 `lines()` 路径一致：记一次 parseError 并跳过该行，继续解析后续行；
+        // 含非法 UTF-8 的文件不写缓存（下次重试）。
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            analysis.parse_errors = analysis.parse_errors.saturating_add(1);
+            analysis.unreadable = true;
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            // 旧实现把空行也交给 serde_json，会记一次解析错误。
+            analysis.parse_errors = analysis.parse_errors.saturating_add(1);
+            continue;
+        }
+        let maybe_usage = trimmed.contains("\"usage\"");
+        let maybe_title = trimmed.contains("aiTitle") || trimmed.contains("summary");
+        if !maybe_usage && !maybe_title {
+            // 完整合法 JSON 容器直接跳过（JSONL 里绝大多数是无用量的消息正文）；
+            // 只有不像完整合法 JSON 的行才校验语法以保留 parseErrors 口径。
+            let container = ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && !trimmed.ends_with(",}")
+                && !trimmed.ends_with(",]");
+            if !container && serde_json::from_str::<Value>(trimmed).is_err() {
+                analysis.parse_errors = analysis.parse_errors.saturating_add(1);
+            }
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            analysis.parse_errors = analysis.parse_errors.saturating_add(1);
+            continue;
+        };
+        // Title metadata belongs to the whole JSONL session file. Read it
+        // before applying the usage cutoff so an older title can still
+        // label usage that falls inside the selected range. aiTitle has
+        // precedence over summary regardless of event order.
+        if let Some(title) = non_empty_text(value.get("aiTitle")) {
+            ai_title = Some(title);
+        }
+        if let Some(value) = non_empty_text(value.get("summary")) {
+            summary = Some(value);
+        }
+        let Some(usage) = usage(&value) else {
+            continue;
+        };
+        // 经本机「接口转换」的自定义模型请求：`local-relay` 来源已经单独统计，
+        // 这里剔除并记数，避免同一请求在会话来源与接口转换来源各算一次。
+        if let Some(relay_id) = relay_loopback_model_id(&value) {
+            if relay_ids.contains(relay_id) {
+                analysis.relay_excluded_requests =
+                    analysis.relay_excluded_requests.saturating_add(1);
+                analysis.relay_excluded_tokens = analysis
+                    .relay_excluded_tokens
+                    .saturating_add(usage_total(usage));
+                continue;
+            }
+        }
+        let ts = timestamp(&value);
+        let model_name = model(&value);
+        let fingerprint = match ts {
+            Some(ts) => {
+                let fingerprint = fingerprint_hash(ts, usage, &model_name);
+                if !local_seen.insert(fingerprint) {
+                    continue;
+                }
+                Some(fingerprint)
+            }
+            None => None,
+        };
+        let project = record_project(&value, &fallback_project);
+        if session_project.is_none() {
+            session_project = Some(project.clone());
+        }
+        analysis.add_record(usage, &model_name, ts, &project);
+        let thinking_tokens = if detail { thinking(&value) } else { 0 };
+        let model_idx = intern_name(&mut model_pool, &mut model_names, &model_name);
+        let project_idx = intern_name(&mut project_pool, &mut project_names, &project);
+        analysis.records.push(CachedRecord(
+            fingerprint,
+            ts,
+            usage.input,
+            usage.output,
+            usage.read,
+            usage.write,
+            model_idx,
+            project_idx,
+            thinking_tokens,
+        ));
+        if detail {
+            if let Some(ts) = ts {
+                file_requests.push(RequestRow {
+                    timestamp: ts,
+                    model: model_name,
+                    project,
+                    session_id: analysis.session_id.clone(),
+                    title: None,
+                    usage,
+                    thinking: thinking_tokens,
+                });
+            }
+        }
+    }
+    // `aiTitle` can appear anywhere in the file (including after the usage
+    // records), so the file title is only final once the file is read.
+    let title = ai_title.or(summary);
+    for row in &mut file_requests {
+        row.title = title.clone();
+    }
+    analysis.title = title;
+    if let Some(project) = session_project {
+        analysis.session_project = project;
+    }
+    analysis.requests = file_requests;
+    analysis.model_names = model_names;
+    analysis.project_names = project_names;
+    analysis
+}
+
+/// 逐行流式合并一个文件（旧路径，也是缓存路径遇到跨文件重复时的回退）：
+/// 用全局 `seen` 跳过已出现过的请求指纹，按 `cutoff` 过滤，结果直接进 `collector`。
+fn collect_file_streaming(
+    collector: &mut SourceCollector,
+    root: &Path,
+    scanned: &ScannedFile,
+    cutoff: Option<i64>,
+    relay_ids: &HashSet<String>,
+    seen: &mut HashSet<u64>,
+) {
+    let path = &scanned.path;
+    let session_id = match &scanned.session_id {
+        // 子 agent 日志没有独立会话身份：文件的 stem 是 `agent-<uuid>`，
+        // 归属会话由目录结构决定（父会话 id）。
+        Some(parent) => parent.clone(),
+        None => path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("未知会话")
+            .to_string(),
+    };
+    let fallback_project = project_name(root, path);
+    let Ok(file) = std::fs::File::open(path) else {
+        collector.note_parse_error();
+        return;
+    };
+
+    let mut session_totals = Totals::default();
+    // Detail rows are buffered per file so the file-scoped title can be
+    // backfilled once the whole file has been read.
+    let mut file_requests: Vec<RequestRow> = Vec::new();
+    let mut session_project: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary: Option<String> = None;
+
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
             collector.note_parse_error();
             continue;
         };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            collector.note_parse_error();
+            continue;
+        };
+        // Title metadata belongs to the whole JSONL session file. Read it
+        // before applying the usage cutoff so an older title can still
+        // label usage that falls inside the selected range. aiTitle has
+        // precedence over summary regardless of event order.
+        if let Some(title) = non_empty_text(value.get("aiTitle")) {
+            ai_title = Some(title);
+        }
+        if let Some(value) = non_empty_text(value.get("summary")) {
+            summary = Some(value);
+        }
+        // Records with a missing timestamp are excluded from a bounded
+        // range rather than guessed from file mtime or browser time.
+        if cutoff.is_some_and(|minimum| timestamp(&value).is_none_or(|ts| ts < minimum)) {
+            continue;
+        }
+        let Some(usage) = usage(&value) else {
+            continue;
+        };
+        // 经本机「接口转换」的自定义模型请求：`local-relay` 来源已经单独统计，
+        // 这里剔除并记数，避免同一请求在会话来源与接口转换来源各算一次。
+        if let Some(relay_id) = relay_loopback_model_id(&value) {
+            if relay_ids.contains(relay_id) {
+                collector.note_relay_excluded(usage_total(usage));
+                continue;
+            }
+        }
+        // Fingerprint = (timestamp, full usage, model). Records without a
+        // timestamp cannot be fingerprinted and are counted as before; they
+        // are also unsortable and therefore never appear in the detail
+        // window. Reuse the parsed model name for the fingerprint and the
+        // detail row instead of decoding it twice.
+        let ts = timestamp(&value);
+        let model_name = model(&value);
+        let duplicate = ts.is_some_and(|ts| !seen.insert(fingerprint_hash(ts, usage, &model_name)));
+        if duplicate {
+            continue;
+        }
+        let project = record_project(&value, &fallback_project);
+        if session_project.is_none() {
+            session_project = Some(project.clone());
+        }
+        session_totals.add(usage);
+        collector.add(usage, &value, &project);
+        if collector.collect_requests {
+            if let Some(ts) = ts {
+                file_requests.push(RequestRow {
+                    timestamp: ts,
+                    model: model_name,
+                    project,
+                    session_id: session_id.clone(),
+                    title: None,
+                    usage,
+                    thinking: thinking(&value),
+                });
+            }
+        }
+    }
 
+    // `aiTitle` can appear anywhere in the file (including after the usage
+    // records), so the file title is only final once the file is read.
+    let title = ai_title.or(summary);
+    if !file_requests.is_empty() {
+        for row in &mut file_requests {
+            row.title = title.clone();
+        }
+        for row in file_requests {
+            collector.push_request(row);
+        }
+    }
+    let project = session_project.unwrap_or(fallback_project);
+    if scanned.session_id.is_some() {
+        // 子 agent：用量并进父会话那一行，不单独成行。
+        collector.add_sidecar_totals(&project, &session_id, session_totals);
+    } else {
+        collector.push_session(session_id, title, project, session_totals);
+    }
+}
+
+/// 把单文件完整分析结果并入总收集器（调用方已确认它的指纹与已见集合无交集）。
+fn merge_totals_map(target: &mut HashMap<String, Totals>, source: HashMap<String, Totals>) {
+    for (key, totals) in source {
+        target.entry(key).or_default().merge(&totals);
+    }
+}
+
+impl SourceCollector {
+    /// 按已解析字段累加一条记录，口径与 `add(usage, &value, project)` 相同。
+    fn add_parsed(&mut self, usage: Usage, model_name: &str, project: &str, ts: Option<i64>) {
+        self.total.add(usage);
+        self.models
+            .entry(model_name.to_string())
+            .or_default()
+            .add(usage);
+        self.projects
+            .entry(project.to_string())
+            .or_default()
+            .add(usage);
+        if let Some(ts) = ts {
+            if let Some((day, hour)) = day_and_hour(ts) {
+                self.daily.entry(day.clone()).or_default().add(usage);
+                self.daily_by_model
+                    .entry(model_name.to_string())
+                    .or_default()
+                    .entry(day)
+                    .or_default()
+                    .add(usage);
+                self.hours.entry(hour).or_default().add(usage);
+            }
+            self.coverage_start_at = Some(
+                self.coverage_start_at
+                    .map_or(ts, |current| current.min(ts)),
+            );
+            self.coverage_end_at = Some(self.coverage_end_at.map_or(ts, |current| current.max(ts)));
+        }
+    }
+
+    fn merge_analysis(&mut self, analysis: FileAnalysis) {
+        let FileAnalysis {
+            total,
+            models,
+            projects,
+            daily,
+            daily_by_model,
+            hours,
+            parse_errors,
+            relay_excluded_requests,
+            relay_excluded_tokens,
+            coverage_start_at,
+            coverage_end_at,
+            model_names: _,
+            project_names: _,
+            records: _,
+            session_id,
+            title,
+            session_project,
+            sidecar,
+            requests,
+            unreadable: _,
+        } = analysis;
+        self.total.merge(&total);
+        merge_totals_map(&mut self.models, models);
+        merge_totals_map(&mut self.projects, projects);
+        merge_totals_map(&mut self.daily, daily);
+        for (model_name, points) in daily_by_model {
+            merge_totals_map(self.daily_by_model.entry(model_name).or_default(), points);
+        }
+        merge_totals_map(&mut self.hours, hours);
+        self.parse_errors = self.parse_errors.saturating_add(parse_errors);
+        self.relay_excluded_requests = self
+            .relay_excluded_requests
+            .saturating_add(relay_excluded_requests);
+        self.relay_excluded_tokens = self
+            .relay_excluded_tokens
+            .saturating_add(relay_excluded_tokens);
+        if let Some(ts) = coverage_start_at {
+            self.coverage_start_at = Some(
+                self.coverage_start_at
+                    .map_or(ts, |current| current.min(ts)),
+            );
+        }
+        if let Some(ts) = coverage_end_at {
+            self.coverage_end_at = Some(self.coverage_end_at.map_or(ts, |current| current.max(ts)));
+        }
+        if sidecar {
+            self.add_sidecar_totals(&session_project, &session_id, total);
+        } else {
+            self.push_session(session_id, title, session_project, total);
+        }
+        for row in requests {
+            self.push_request(row);
+        }
+    }
+
+    /// 跨文件存在重复指纹（切号副本等）时的合并：逐条记录判定，已见指纹跳过，
+    /// 新记录按旧逐行路径口径累加，保证归属最旧的原始文件、又不丢副本追加的新记录。
+    fn merge_analysis_overlapping(&mut self, analysis: FileAnalysis, seen: &mut HashSet<u64>) {
+        let FileAnalysis {
+            parse_errors,
+            relay_excluded_requests,
+            relay_excluded_tokens,
+            model_names,
+            project_names,
+            records,
+            session_id,
+            title,
+            sidecar,
+            ..
+        } = analysis;
+        self.parse_errors = self.parse_errors.saturating_add(parse_errors);
+        self.relay_excluded_requests = self
+            .relay_excluded_requests
+            .saturating_add(relay_excluded_requests);
+        self.relay_excluded_tokens = self
+            .relay_excluded_tokens
+            .saturating_add(relay_excluded_tokens);
         let mut session_totals = Totals::default();
-        // Detail rows are buffered per file so the file-scoped title can be
-        // backfilled once the whole file has been read.
-        let mut file_requests: Vec<RequestRow> = Vec::new();
         let mut session_project: Option<String> = None;
-        let mut ai_title: Option<String> = None;
-        let mut summary: Option<String> = None;
-
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                collector.note_parse_error();
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                collector.note_parse_error();
-                continue;
-            };
-            // Title metadata belongs to the whole JSONL session file. Read it
-            // before applying the usage cutoff so an older title can still
-            // label usage that falls inside the selected range. aiTitle has
-            // precedence over summary regardless of event order.
-            if let Some(title) = non_empty_text(value.get("aiTitle")) {
-                ai_title = Some(title);
-            }
-            if let Some(value) = non_empty_text(value.get("summary")) {
-                summary = Some(value);
-            }
-            // Records with a missing timestamp are excluded from a bounded
-            // range rather than guessed from file mtime or browser time.
-            if cutoff.is_some_and(|minimum| timestamp(&value).is_none_or(|ts| ts < minimum)) {
-                continue;
-            }
-            let Some(usage) = usage(&value) else {
-                continue;
-            };
-            // 经本机「接口转换」的自定义模型请求：`local-relay` 来源已经单独统计，
-            // 这里剔除并记数，避免同一请求在会话来源与接口转换来源各算一次。
-            if let Some(relay_id) = relay_loopback_model_id(&value) {
-                if relay_ids.contains(relay_id) {
-                    collector.note_relay_excluded(usage_total(usage));
+        let mut pending_requests: Vec<RequestRow> = Vec::new();
+        for CachedRecord(
+            fingerprint,
+            ts,
+            input,
+            output,
+            read,
+            write,
+            model_idx,
+            project_idx,
+            thinking_tokens,
+        ) in records
+        {
+            if let Some(fingerprint) = fingerprint {
+                if !seen.insert(fingerprint) {
                     continue;
                 }
             }
-            // Fingerprint = (timestamp, full usage, model). Records without a
-            // timestamp cannot be fingerprinted and are counted as before; they
-            // are also unsortable and therefore never appear in the detail
-            // window. Reuse the parsed model name for the fingerprint and the
-            // detail row instead of decoding it twice.
-            let ts = timestamp(&value);
-            let model_name = model(&value);
-            let duplicate = ts.is_some_and(|ts| {
-                !seen.insert((
-                    ts,
-                    usage.input,
-                    usage.output,
-                    usage.read,
-                    usage.write,
-                    model_name.clone(),
-                ))
-            });
-            if duplicate {
-                continue;
-            }
-            let project = record_project(&value, &fallback_project);
-            if session_project.is_none() {
-                session_project = Some(project.clone());
-            }
+            let usage = Usage {
+                input,
+                output,
+                read,
+                write,
+            };
+            let model_name = model_names
+                .get(model_idx as usize)
+                .map(String::as_str)
+                .unwrap_or("未知模型");
+            let project = project_names
+                .get(project_idx as usize)
+                .map(String::as_str)
+                .unwrap_or("未知项目");
             session_totals.add(usage);
-            collector.add(usage, &value, &project);
-            if collector.collect_requests {
+            if session_project.is_none() {
+                session_project = Some(project.to_string());
+            }
+            self.add_parsed(usage, model_name, project, ts);
+            if self.collect_requests {
                 if let Some(ts) = ts {
-                    file_requests.push(RequestRow {
+                    pending_requests.push(RequestRow {
                         timestamp: ts,
-                        model: model_name,
-                        project,
+                        model: model_name.to_string(),
+                        project: project.to_string(),
                         session_id: session_id.clone(),
                         title: None,
                         usage,
-                        thinking: thinking(&value),
+                        thinking: thinking_tokens,
                     });
                 }
             }
         }
-
-        // `aiTitle` can appear anywhere in the file (including after the usage
-        // records), so the file title is only final once the file is read.
-        let title = ai_title.or(summary);
-        if !file_requests.is_empty() {
-            for row in &mut file_requests {
+        if !pending_requests.is_empty() {
+            for row in &mut pending_requests {
                 row.title = title.clone();
             }
-            for row in file_requests {
-                collector.push_request(row);
+            for row in pending_requests {
+                self.push_request(row);
             }
         }
-        let project = session_project.unwrap_or(fallback_project);
-        if scanned.session_id.is_some() {
-            // 子 agent：用量并进父会话那一行，不单独成行。
-            collector.add_sidecar_totals(&project, &session_id, session_totals);
+        let project = session_project
+            .or_else(|| project_names.first().cloned())
+            .unwrap_or_else(|| "未知项目".to_string());
+        if sidecar {
+            self.add_sidecar_totals(&project, &session_id, session_totals);
         } else {
-            collector.push_session(session_id, title, project, session_totals);
+            self.push_session(session_id, title, project, session_totals);
+        }
+    }
+}
+
+const STATS_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsCacheEntry {
+    size: u64,
+    mtime_ms: i64,
+    detail: bool,
+    relay_key: u64,
+    analysis: FileAnalysis,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsCacheFile {
+    version: u32,
+    entries: HashMap<String, StatsCacheEntry>,
+}
+
+/// Token 统计的文件级持久化缓存（`store_dir/token_stats_cache.json`）。
+///
+/// 命中条件：路径相同且 `size` / `mtime` / 是否含请求明细 / 接口转换模型 id 集指纹全一致。
+/// 任何读/写/解析失败都静默降级为无缓存扫描，绝不影响统计结果。
+struct StatsCache {
+    path: PathBuf,
+    entries: HashMap<String, StatsCacheEntry>,
+    used: HashSet<String>,
+    dirty: bool,
+    relay_key: u64,
+}
+
+impl StatsCache {
+    fn load(path: PathBuf, relay_ids: &HashSet<String>) -> Self {
+        let entries = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<StatsCacheFile>(&text).ok())
+            .filter(|file| file.version == STATS_CACHE_VERSION)
+            .map(|file| file.entries)
+            .unwrap_or_default();
+        Self {
+            path,
+            entries,
+            used: HashSet::new(),
+            dirty: false,
+            relay_key: relay_ids_key(relay_ids),
         }
     }
 
-    collector.attach_sidecar_totals();
-    let availability = availability_label(root_exists, paths.len(), collector.total.records);
-    collector.into_value(name, paths.len(), availability)
+    fn lookup(&mut self, key: &str, size: u64, mtime_ms: i64, detail: bool) -> Option<FileAnalysis> {
+        self.used.insert(key.to_string());
+        let entry = self.entries.get(key)?;
+        if entry.size == size
+            && entry.mtime_ms == mtime_ms
+            && entry.detail == detail
+            && entry.relay_key == self.relay_key
+        {
+            Some(entry.analysis.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store(&mut self, key: String, size: u64, mtime_ms: i64, detail: bool, analysis: &FileAnalysis) {
+        self.dirty = true;
+        self.entries.insert(
+            key.clone(),
+            StatsCacheEntry {
+                size,
+                mtime_ms,
+                detail,
+                relay_key: self.relay_key,
+                analysis: analysis.clone(),
+            },
+        );
+        self.used.insert(key);
+    }
+
+    fn save(mut self) {
+        let stale = self.entries.keys().any(|key| !self.used.contains(key));
+        if !self.dirty && !stale {
+            return;
+        }
+        if stale {
+            self.entries.retain(|key, _| self.used.contains(key));
+        }
+        let file = StatsCacheFile {
+            version: STATS_CACHE_VERSION,
+            entries: self.entries,
+        };
+        let Ok(text) = serde_json::to_string(&file) else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // 临时名带进程号与时间戳：桌面端/webui/CLI 并发写同一缓存时不会互相截断对方的 tmp。
+        let tmp = self.path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            crate::modules::config::now_ms()
+        ));
+        if std::fs::write(&tmp, text).is_ok() {
+            if std::fs::rename(&tmp, &self.path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 /// 数据源可用性三态：没装 / 装了没数据 / 有数据。
@@ -1446,11 +2266,20 @@ pub fn get_statistics_with_progress(
     // 指向本机接口转换的 models.json 自定义模型 id 集：统计会话来源时取一次；
     // 文件缺失/坏 JSON 时为空集（读失败绝不影响统计）。
     let relay_ids = loopback_model_ids(&crate::modules::model_relay::models_json_path());
+    // 全量扫描启用文件级缓存：只重读新增/变化的日志文件。有界范围查询不读写缓存。
+    // 单测禁止读写真实 HOME 下的缓存（避免测试互相踩缓存/污染本机文件）。
+    // 缓存路径本身由下方 stats_cache_* 单测直接驱动覆盖。
+    let mut stats_cache = (cutoff.is_none() && !cfg!(test)).then(|| {
+        StatsCache::load(
+            crate::modules::config::store_dir().join("token_stats_cache.json"),
+            &relay_ids,
+        )
+    });
     let value = json!({
         "generatedAt": generated_at,
         "rangeDays": range_days,
         "sources": [
-            source_from_roots(
+            source_from_roots_with_cache(
                 &cn_roots,
                 "workbuddy",
                 cutoff,
@@ -1458,9 +2287,10 @@ pub fn get_statistics_with_progress(
                 scan_ref,
                 WbVariant::Cn.data_root().is_dir(),
                 &relay_ids,
+                stats_cache.as_mut(),
             ),
             // 国际版独立 source：不与国内版混算（不同账号体系）。
-            source_from_roots(
+            source_from_roots_with_cache(
                 &ai_roots,
                 "workbuddy-ai",
                 cutoff,
@@ -1468,9 +2298,10 @@ pub fn get_statistics_with_progress(
                 scan_ref,
                 WbVariant::Ai.data_root().is_dir(),
                 &relay_ids,
+                stats_cache.as_mut(),
             ),
             // 请求明细目前对 CodeBuddy CLI 与 local-relay 开放（见 spec 的 requests 契约）。
-            source_from_roots(
+            source_from_roots_with_cache(
                 &cli_roots,
                 "codebuddy-cli",
                 cutoff,
@@ -1478,6 +2309,7 @@ pub fn get_statistics_with_progress(
                 scan_ref,
                 cli_root.is_dir(),
                 &relay_ids,
+                stats_cache.as_mut(),
             ),
             ide_source(
                 std::slice::from_ref(&ide_root),
@@ -1508,6 +2340,9 @@ pub fn get_statistics_with_progress(
     // 存在 TOCTOU 窗口，日志变少时末帧会停在 99%，见 [`ScanProgress::finish`]。
     if let Some(scan) = &scan {
         scan.finish();
+    }
+    if let Some(cache) = stats_cache {
+        cache.save();
     }
     value
 }
@@ -2598,6 +3433,8 @@ mod tests {
             duration_ms: 5,
             status: if ok { 200 } else { 400 },
             error_code: if ok { None } else { Some("channel_reject".into()) },
+            credit: None,
+            account_id: None,
         };
         let mut raw = String::new();
         for rec in [
@@ -3176,4 +4013,386 @@ mod tests {
             "分子不得越过分母：{frames:?}"
         );
     }
+    // ---------- Token 统计文件级缓存 ----------
+
+    fn cached_source_for_test(
+        roots: &[PathBuf],
+        name: &str,
+        detail: bool,
+        relay_ids: &HashSet<String>,
+        cache_path: &Path,
+    ) -> Value {
+        let mut cache = StatsCache::load(cache_path.to_path_buf(), relay_ids);
+        let root_exists = roots.iter().any(|root| root.is_dir());
+        let value = source_from_roots_with_cache(
+            roots,
+            name,
+            None,
+            detail,
+            None,
+            root_exists,
+            relay_ids,
+            Some(&mut cache),
+        );
+        cache.save();
+        value
+    }
+
+    fn cache_base_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "wb-switch-token-cache-{tag}-{}-{}",
+            std::process::id(),
+            crate::modules::config::now_ms()
+        ))
+    }
+
+    /// 缓存扫描结果必须与无缓存逐行扫描逐字段一致（含子 agent、标题、坏行、切号副本去重）。
+    #[test]
+    fn stats_cache_matches_uncached_scan_and_reuses_unchanged_files() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("parity");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(project.join("session").join("subagents")).expect("create dirs");
+        let record = |ts: i64, input: u64, output: u64, model: &str| {
+            json!({
+                "timestamp": ts,
+                "cwd": "/fixture/example-project",
+                "providerData": { "model": model, "usage": { "inputTokens": input, "outputTokens": output } },
+                "message": { "usage": { "input_tokens": input, "output_tokens": output } }
+            })
+        };
+        let replayed = record(now - 5_000, 10, 2, "m-a");
+        fs::write(
+            project.join("session.jsonl"),
+            format!(
+                "{}\n{}\nnot-json\n{{\"a\":1,}}\n\n{}\n",
+                record(now - 3_000, 10, 2, "m-a"),
+                json!({"aiTitle": "标题"}),
+                record(now - 2_000, 20, 4, "m-b")
+            ),
+        )
+        .expect("write session");
+        fs::write(
+            project
+                .join("session")
+                .join("subagents")
+                .join("agent-a.jsonl"),
+            format!("{}\n", record(now - 1_000, 30, 6, "m-a")),
+        )
+        .expect("write sidecar");
+        // 切号副本：重放旧记录 + 自己新增一条；mtime 最新，所以重放记录归原始会话。
+        fs::write(
+            project.join("copy.jsonl"),
+            format!(
+                "{}\n{}\n",
+                replayed,
+                record(now - 500, 50, 5, "m-c")
+            ),
+        )
+        .expect("write copy");
+        pin_mtime(
+            project.join("session.jsonl"),
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        );
+        pin_mtime(
+            project
+                .join("session")
+                .join("subagents")
+                .join("agent-a.jsonl"),
+            std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+        );
+
+        let ids = HashSet::new();
+        let baseline = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        let cache_path = base.join("token_stats_cache.json");
+        let roots = [root.clone()];
+
+        let cold = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        assert_eq!(cold, baseline, "冷缓存首次扫描应与无缓存一致");
+        assert!(cache_path.exists(), "扫描后应写出缓存文件");
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(persisted["version"], json!(STATS_CACHE_VERSION));
+        assert_eq!(
+            persisted["entries"].as_object().map(|entries| entries.len()),
+            Some(3)
+        );
+
+        // 第二次从磁盘加载缓存：结果仍与无缓存一致。
+        let warm = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        assert_eq!(warm, baseline, "命中缓存的重扫应与无缓存一致");
+
+        // 缓存确实生效：保持 size/mtime 不变改写文件内容，结果应仍是缓存值。
+        let session_path = project.join("session.jsonl");
+        let original_mtime = fs::metadata(&session_path).unwrap().modified().unwrap();
+        let original_len = fs::metadata(&session_path).unwrap().len();
+        let tampered = fs::read_to_string(&session_path)
+            .unwrap()
+            .replace("\"input_tokens\":10", "\"input_tokens\":99");
+        assert_eq!(tampered.len() as u64, original_len, "等长改写");
+        fs::write(&session_path, tampered).unwrap();
+        pin_mtime(session_path.clone(), original_mtime);
+        let cached_hit = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        assert_eq!(cached_hit, baseline, "size/mtime 未变应直接复用缓存");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 内容变更（size 或 mtime 变化）会触发重解析；明细模式与无缓存一致。
+    #[test]
+    fn stats_cache_reparses_on_size_or_mtime_change() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("invalidate");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create dirs");
+        let session_path = project.join("session.jsonl");
+        let ts = now - 5_000;
+        let make = |input: u64| {
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": ts,
+                    "message": { "usage": { "input_tokens": input, "output_tokens": 2 } }
+                })
+            )
+        };
+        fs::write(&session_path, make(10)).expect("write session");
+        let ids = HashSet::new();
+        let cache_path = base.join("token_stats_cache.json");
+        let roots = [root.clone()];
+
+        let baseline_before = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        let cold = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        assert_eq!(cold, baseline_before);
+        let original_mtime = fs::metadata(&session_path).unwrap().modified().unwrap();
+        let original_len = fs::metadata(&session_path).unwrap().len();
+
+        // 等长改写 + 还原 mtime → 命中缓存（仍返回旧值 10）。
+        fs::write(&session_path, make(99)).expect("rewrite same length");
+        assert_eq!(fs::metadata(&session_path).unwrap().len(), original_len);
+        pin_mtime(session_path.clone(), original_mtime);
+        let stale = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        assert_eq!(stale["summary"]["input"], json!(10), "size/mtime 不变应复用缓存");
+
+        // mtime 变化 → 重解析，与无缓存一致（新值 99）。
+        pin_mtime(
+            session_path.clone(),
+            original_mtime + std::time::Duration::from_secs(2),
+        );
+        let fresh = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        let uncached_fresh = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        assert_eq!(fresh, uncached_fresh);
+        assert_eq!(fresh["summary"]["input"], json!(99));
+
+        // 追加一条（size 变化）→ 重解析并计入两条。
+        let mut content = make(99);
+        content.push_str(&format!(
+            "{}\n",
+            json!({
+                "timestamp": ts + 1_000,
+                "message": { "usage": { "input_tokens": 5, "output_tokens": 1 } }
+            })
+        ));
+        fs::write(&session_path, content).expect("append record");
+        let appended = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+        let uncached_appended = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        assert_eq!(appended, uncached_appended);
+        assert_eq!(appended["summary"]["input"], json!(104));
+
+        // 明细模式（detail=true）不能复用 detail=false 的缓存，必须补出请求行。
+        let detail_baseline = source_with_relay_ids(root.clone(), "codebuddy-cli", None, true, &ids);
+        let detail_cached =
+            cached_source_for_test(&roots, "codebuddy-cli", true, &ids, &cache_path);
+        assert_eq!(detail_cached, detail_baseline);
+        assert_eq!(
+            detail_cached["requests"].as_array().map(Vec::len),
+            Some(2)
+        );
+        let detail_again = cached_source_for_test(&roots, "codebuddy-cli", true, &ids, &cache_path);
+        assert_eq!(detail_again, detail_baseline);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 接口转换模型 id 集变化（用户增删了回环模型）会让剔除规则失效 → 缓存自动重解析。
+    #[test]
+    fn stats_cache_invalidates_when_relay_ids_change() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("relay");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create dirs");
+        fs::write(
+            project.join("session.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "timestamp": now - 2_000,
+                    "providerData": {
+                        "model": "relay-model",
+                        "requestModelId": "custom-local:relay-loop",
+                        "usage": { "inputTokens": 10, "outputTokens": 1 }
+                    }
+                }),
+                json!({
+                    "timestamp": now - 1_000,
+                    "providerData": { "model": "normal-model", "usage": { "inputTokens": 7, "outputTokens": 2 } }
+                })
+            ),
+        )
+        .expect("write fixture");
+        let with_relay: HashSet<String> = ["relay-loop".to_string()].into_iter().collect();
+        let without_relay = HashSet::new();
+        let cache_path = base.join("token_stats_cache.json");
+        let roots = [root.clone()];
+
+        let expect_with = source_with_relay_ids(root.clone(), "workbuddy", None, false, &with_relay);
+        let expect_without =
+            source_with_relay_ids(root.clone(), "workbuddy", None, false, &without_relay);
+        assert_eq!(expect_with["summary"]["records"], json!(1));
+        assert_eq!(expect_with["relayExcluded"]["requests"], json!(1));
+        assert_eq!(expect_without["summary"]["records"], json!(2));
+        assert_eq!(expect_without["relayExcluded"]["requests"], json!(0));
+
+        assert_eq!(
+            cached_source_for_test(&roots, "workbuddy", false, &with_relay, &cache_path),
+            expect_with
+        );
+        assert_eq!(
+            cached_source_for_test(&roots, "workbuddy", false, &without_relay, &cache_path),
+            expect_without
+        );
+        assert_eq!(
+            cached_source_for_test(&roots, "workbuddy", false, &with_relay, &cache_path),
+            expect_with
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 损坏/未知版本的缓存文件必须被静默丢弃并重新解析，结果与无缓存一致。
+    #[test]
+    fn stats_cache_discards_corrupt_or_unknown_version_cache() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("corrupt");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create dirs");
+        fs::write(
+            project.join("session.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": now - 1_000,
+                    "message": { "usage": { "input_tokens": 12, "output_tokens": 3 } }
+                })
+            ),
+        )
+        .expect("write fixture");
+        let ids = HashSet::new();
+        let baseline = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        let cache_path = base.join("token_stats_cache.json");
+        let roots = [root.clone()];
+
+        for garbage in [
+            "not-json".to_string(),
+            "{}".to_string(),
+            json!({"version": 999, "entries": {}}).to_string(),
+            json!({"version": STATS_CACHE_VERSION, "entries": {"bad": 1}}).to_string(),
+        ] {
+            fs::write(&cache_path, garbage).expect("write garbage cache");
+            let result = cached_source_for_test(&roots, "workbuddy", false, &ids, &cache_path);
+            assert_eq!(result, baseline);
+            let repaired: Value =
+                serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+            assert_eq!(repaired["version"], json!(STATS_CACHE_VERSION));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 缓存路径也必须按文件逐个推进扫描进度（首帧 0/total，末帧 total/total，不回退）。
+    #[test]
+    fn stats_cache_progress_advances_once_per_file() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("progress");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create dirs");
+        let record = json!({
+            "timestamp": now - 1_000,
+            "message": { "usage": { "input_tokens": 1, "output_tokens": 1 } }
+        });
+        fs::write(project.join("a.jsonl"), format!("{record}\n")).expect("write a");
+        fs::write(project.join("b.jsonl"), format!("{record}\n")).expect("write b");
+        let ids = HashSet::new();
+        let cache_path = base.join("token_stats_cache.json");
+
+        for _round in 0..2 {
+            let seen: std::cell::RefCell<Vec<(usize, usize)>> =
+                std::cell::RefCell::new(Vec::new());
+            let callback = |done: usize, total: usize| seen.borrow_mut().push((done, total));
+            let scan = ScanProgress::new(&callback, 2);
+            let mut cache = StatsCache::load(cache_path.clone(), &ids);
+            let _ = source_from_roots_with_cache(
+                std::slice::from_ref(&root),
+                "workbuddy",
+                None,
+                false,
+                Some(&scan),
+                true,
+                &ids,
+                Some(&mut cache),
+            );
+            cache.save();
+            let frames = seen.borrow();
+            assert_eq!(frames.first(), Some(&(0, 2)));
+            assert_eq!(frames.last(), Some(&(2, 2)));
+            assert_eq!(frames.len(), 3);
+            assert!(frames.windows(2).all(|pair| pair[1].0 >= pair[0].0));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 含非法 UTF-8 行：缓存路径与无缓存路径口径一致（跳过坏行计 1 次 parseError 并继续后续行），
+    /// 且读异常的文件不落缓存（下次扫描重试）。
+    #[test]
+    fn stats_cache_matches_uncached_on_invalid_utf8_lines() {
+        let now = crate::modules::config::now_ms();
+        let base = cache_base_dir("utf8");
+        let root = base.join("root");
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create dirs");
+        let rec = |ts: i64, input: u64| {
+            json!({
+                "timestamp": ts,
+                "message": { "usage": { "input_tokens": input, "output_tokens": 1 } }
+            })
+            .to_string()
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(rec(now - 2_000, 10).as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        bytes.extend_from_slice(rec(now - 1_000, 20).as_bytes());
+        bytes.push(b'\n');
+        fs::write(project.join("session.jsonl"), bytes).expect("write invalid utf8 fixture");
+
+        let ids = HashSet::new();
+        let baseline = source_with_relay_ids(root.clone(), "workbuddy", None, false, &ids);
+        assert_eq!(baseline["summary"]["records"], json!(2));
+        assert_eq!(baseline["parseErrors"], json!(1));
+        let cache_path = base.join("token_stats_cache.json");
+        let cached = cached_source_for_test(&[root.clone()], "workbuddy", false, &ids, &cache_path);
+        assert_eq!(cached, baseline);
+        assert!(
+            !cache_path.exists(),
+            "含读错误的文件不应写入缓存，下次扫描需要重试"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }

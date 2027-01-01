@@ -120,14 +120,15 @@ export default function StoragePage() {
     setLoading(true);
     setError("");
     try {
-      const scan = await api.scanStorage();
-      setSnapshot(scan);
-      setUnsupported(false);
-      // 明细是附加信息：取不到不影响体积总览，不许因为它整页报错。
-      const [sessionList, trashList] = await Promise.all([
+      // 总览与两份明细互不依赖：并行发出，不必等扫描完才取明细。
+      // 明细仍是附加信息：取不到各自降级为空列表，不连累体积总览。
+      const [scan, sessionList, trashList] = await Promise.all([
+        api.scanStorage(),
         api.listStorageSessions(200).catch(() => ({ assets: [] as SessionAsset[] })),
         api.listStorageTrash().catch(() => ({ entries: [] as TrashEntry[] })),
       ]);
+      setSnapshot(scan);
+      setUnsupported(false);
       setSessions(sessionList.assets ?? []);
       setTrash(trashList.entries ?? []);
     } catch (e) {

@@ -1515,7 +1515,7 @@ fn group_payload(
                 .or_else(|| member.account_id.clone())
                 .unwrap_or_else(|| member.uid.clone());
             let (title, project_label, updated_at, content) =
-                member_snapshot(client, &root, spec, group, member, cache);
+                member_snapshot(client, &root, spec, group, member, cache, include_detail);
             let mut member = member.clone();
             // Correct legacy plugin labels from the account library; region never selects its data root.
             if client == SessionClient::VscodeExt {
@@ -1846,6 +1846,7 @@ fn member_snapshot(
     group: &LinkGroup,
     member: &LinkMember,
     cache: &mut HashMap<(String, String), Vec<Value>>,
+    include_detail: bool,
 ) -> (String, String, i64, ContentState) {
     match client {
         SessionClient::Workbuddy => {
@@ -1878,8 +1879,12 @@ fn member_snapshot(
             let member_paths = SessionPaths::for_variant(variant);
             let content = if row.is_none() {
                 ContentState::Missing
-            } else {
+            } else if include_detail {
+                // 详情要输出 contentPreview，必须保留正文文本。
                 session::member_content_state(&member_paths, &member.session_id)
+            } else {
+                // 列表只需要摘要/记录数：走进程级缓存，命中时不再整文件读取+sha256+解析。
+                session::member_content_digest_state(&member_paths, &member.session_id)
             };
             (
                 title,

@@ -2,10 +2,11 @@
 //!
 //! `copilot.tencent.com` 域名只允许出现在本文件；聊天上游仍走 `official_chat::chat_base`。
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use serde_json::Value;
 
 use crate::modules::variant::WbVariant;
@@ -31,8 +32,13 @@ const AI_CLIENT_PRODUCT: &str = "workbuddy-ai";
 pub const OFFICIAL_MODELS_CACHE_FILE: &str = "relay_official_models.json";
 pub const OFFICIAL_MODELS_TTL_SECS: i64 = 300;
 /// 缓存格式版本：v2 起带倍率（x0.11 字符串形态）与思考档位/能力字段；v3 起带 `contextWindow`
-/// （可选上下文长度）。旧版缓存缺这些字段，读到即丢弃并重新拉取。
-pub const OFFICIAL_MODELS_CACHE_VERSION: u32 = 3;
+/// （可选上下文长度）；v4 起保留官方目录顺序并把客户端默认 agent 的常用模型置前（v3 及更早
+/// 按 id 字母序落盘）。旧版缓存读到即丢弃并重新拉取。
+pub const OFFICIAL_MODELS_CACHE_VERSION: u32 = 4;
+
+/// 单 URL 拉取超时（发送 + 读取响应体各自独立计时）。多个目录 URL 并发拉取后，
+/// 同步等待的最坏耗时从「串行 3×10s」收敛到「一次 6s」；6s 足够覆盖冷连接 + TLS 握手。
+const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 官方 `reasoning` 块（归一化后）：支持的思考档位、默认档位、是否允许关闭思考。
 /// 仅有单值 `effort`（无 `supportedEfforts`）的模型在解析时折成「只支持这一档、默认也是这一档」。
@@ -77,6 +83,9 @@ pub struct OfficialModel {
     /// 官方 `contextWindow`（默认长度 + 可选长度列表）；缺省 = 官方未声明（如 fast-model）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<OfficialContextWindow>,
+    /// 是否在官方 `agents[default].models` 列表中（客户端模型选择器可见的常用模型，排序时置前）。
+    #[serde(default)]
+    pub client_listed: bool,
 }
 
 /// 官方 `contextWindow` 块：默认上下文长度与可选长度（升序去重，单位 token）。
@@ -270,28 +279,39 @@ pub(crate) async fn fetch_official_models_with(
     urls: &[&str],
     device_token: Option<&str>,
 ) -> Result<Vec<OfficialModel>, String> {
+    // 所有候选 URL 并发拉取（每次尝试独立请求头 / 独立超时），用 FuturesOrdered 按 URL
+    // 优先级逐个收割：主 URL 成功即刻返回、不再等慢兜底 URL；主 URL 失败/为空时取后续
+    // 第一个非空成功；全部失败时错误仍保留主 URL 的原因，回退语义不变。
+    let mut requests: FuturesOrdered<_> = urls
+        .iter()
+        .copied()
+        .map(|url| {
+            let req_headers = to_header_map(catalog_request_headers(
+                account,
+                account,
+                variant,
+                device_token,
+            ));
+            async move { fetch_catalog_once(client, url, &req_headers).await }
+        })
+        .collect();
+    let mut index = 0usize;
     let mut primary_error: Option<String> = None;
-    for (idx, url) in urls.iter().copied().enumerate() {
-        let req_headers = to_header_map(catalog_request_headers(
-            account,
-            account,
-            variant,
-            device_token,
-        ));
-        let outcome = fetch_catalog_once(client, url, &req_headers).await;
+    while let Some(outcome) = requests.next().await {
         match outcome {
             Ok(models) if !models.is_empty() => return Ok(models),
             Ok(_) => {
-                if idx == 0 {
+                if index == 0 {
                     primary_error = Some("官方清单为空".to_string());
                 }
             }
             Err(err) => {
-                if idx == 0 {
+                if index == 0 {
                     primary_error = Some(err);
                 }
             }
         }
+        index += 1;
     }
     Err(primary_error.unwrap_or_else(|| "官方清单拉取失败".to_string()))
 }
@@ -302,7 +322,7 @@ async fn fetch_catalog_once(
     headers: &reqwest::header::HeaderMap,
 ) -> Result<Vec<OfficialModel>, String> {
     let resp = match tokio::time::timeout(
-        Duration::from_secs(10),
+        CATALOG_FETCH_TIMEOUT,
         client.get(url).headers(headers.clone()).send(),
     )
     .await
@@ -315,7 +335,7 @@ async fn fetch_catalog_once(
     if status != 200 {
         return Err(format!("官方清单接口返回 HTTP {status}"));
     }
-    let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
+    let text = match tokio::time::timeout(CATALOG_FETCH_TIMEOUT, resp.text()).await {
         Ok(Ok(text)) => text,
         Ok(Err(_)) => return Err("官方清单接口响应读取失败".to_string()),
         Err(_) => return Err("官方清单接口读取超时".to_string()),
@@ -441,6 +461,80 @@ fn parse_context_window(value: Option<&Value>) -> Option<OfficialContextWindow> 
 }
 
 /// 纯函数：把官方响应体清洗成模型清单（两档位同构）。
+/// 客户端「常用模型」顺序：取 `data.agents` 中带 `default` 标签的 agent 的 `models` 列表
+/// （没有带 default 标签的 agent 时退回第一个带非空 models 的 agent）。顺序即客户端模型选择器顺序。
+fn client_model_order(data: &Value) -> Vec<String> {
+    let Some(agents) = data.get("agents").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let has_default_tag = |agent: &Value| {
+        agent
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|tags| tags.iter().any(|t| t.as_str() == Some("default")))
+            .unwrap_or(false)
+    };
+    let mut selected: Vec<&Value> = agents.iter().filter(|a| has_default_tag(a)).collect();
+    if selected.is_empty() {
+        if let Some(first) = agents.iter().find(|a| {
+            a.get("models")
+                .and_then(Value::as_array)
+                .map(|m| !m.is_empty())
+                .unwrap_or(false)
+        }) {
+            selected.push(first);
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for agent in selected {
+        let Some(models) = agent.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in models {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let id = raw.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                order.push(id.to_string());
+            }
+        }
+    }
+    order
+}
+
+/// 常用模型优先：默认 agent 模型列表里的按客户端顺序置前，其余保持官方目录原顺序排在后面，
+/// 使客户端可见模型在上、旧模型/实验模型/非对话模型落到列表下方。
+fn prioritize_client_models(
+    mut models: Vec<OfficialModel>,
+    client_order: &[String],
+) -> Vec<OfficialModel> {
+    if client_order.is_empty() {
+        return models;
+    }
+    let rank: HashMap<&str, usize> = client_order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    for model in &mut models {
+        model.client_listed = rank.contains_key(model.id.as_str());
+    }
+    let mut listed: Vec<(usize, OfficialModel)> = Vec::new();
+    let mut rest: Vec<OfficialModel> = Vec::new();
+    for model in models {
+        match rank.get(model.id.as_str()) {
+            Some(&idx) => listed.push((idx, model)),
+            None => rest.push(model),
+        }
+    }
+    listed.sort_by_key(|(idx, _)| *idx);
+    let mut ordered: Vec<OfficialModel> = listed.into_iter().map(|(_, m)| m).collect();
+    ordered.extend(rest);
+    ordered
+}
+
 pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>, String> {
     match body.get("code") {
         None => return Err("官方接口返回业务错误 code=缺失".to_string()),
@@ -452,13 +546,17 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
             ));
         }
     }
-    let models = body
+    let data = body
         .get("data")
-        .and_then(|data| data.get("models"))
+        .filter(|d| d.is_object())
+        .ok_or_else(|| "官方清单结构异常".to_string())?;
+    let models = data
+        .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| "官方清单结构异常".to_string())?;
 
-    let mut deduped: BTreeMap<String, OfficialModel> = BTreeMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parsed: Vec<OfficialModel> = Vec::new();
     for item in models {
         if item.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
@@ -482,6 +580,7 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
                     supports_tool_call: None,
                     reasoning: None,
                     context_window: None,
+                    client_listed: false,
                 }
             }
             Value::Object(obj) => {
@@ -507,6 +606,7 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
                     supports_tool_call: obj.get("supportsToolCall").and_then(Value::as_bool),
                     reasoning,
                     context_window: parse_context_window(obj.get("contextWindow")),
+                    client_listed: false,
                 }
             }
             _ => continue,
@@ -518,9 +618,13 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
         ) {
             continue;
         }
-        deduped.entry(model.id.clone()).or_insert(model);
+        // 去重保留首次出现（顺序即官方目录顺序，不再按 id 字母序）。
+        if !seen.insert(model.id.clone()) {
+            continue;
+        }
+        parsed.push(model);
     }
-    Ok(deduped.into_values().collect())
+    Ok(prioritize_client_models(parsed, &client_model_order(data)))
 }
 
 pub(crate) fn catalog_is_fresh(fetched_at_ms: i64, now_ms: i64, ttl_secs: i64) -> bool {
@@ -577,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_official_catalog_filters_and_sorts() {
+    fn parse_official_catalog_filters_and_preserves_order() {
         let body = json!({
             "code": 0,
             "data": {
@@ -598,23 +702,23 @@ mod tests {
                     {"id": 123, "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": "fast-model", "name": "后到", "credits": 9, "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": "bad-credits", "credits": "abc", "maxInputTokens": 1000, "maxOutputTokens": 100}
-                ],
-                "agents": [{"name": "cli", "models": ["fast-model"]}]
+                ]
             }
         });
         let models = parse_official_catalog(&body).unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // 保持官方目录原顺序（不再按 id 字母序重排），重复 id 保留首次出现。
         assert_eq!(
             ids,
             vec![
-                "bad-credits",
-                "claude-sonnet-4-5",
-                "enabled-model",
                 "fast-model",
-                "no-max-in",
+                "claude-sonnet-4-5",
                 "no-max-out",
+                "no-max-in",
+                "zero-max-in",
                 "str-max-in",
-                "zero-max-in"
+                "enabled-model",
+                "bad-credits"
             ]
         );
         let claude = &models[1];
@@ -622,29 +726,83 @@ mod tests {
         assert_eq!(claude.credits, Some(1.5));
         assert_eq!(claude.max_input_tokens, Some(200000));
         assert_eq!(claude.max_output_tokens, Some(16000));
-        let fast = &models[3];
+        let fast = &models[0];
         assert_eq!(fast.name.as_deref(), Some("快速模型"));
         assert_eq!(fast.credits, Some(1.0));
         assert_eq!(fast.max_input_tokens, Some(128000));
         assert_eq!(fast.max_output_tokens, Some(8192));
         // 缺上限不再丢条目：按 None 保留。
-        let no_max_in = &models[4];
+        let no_max_in = &models[3];
         assert_eq!(no_max_in.max_input_tokens, None);
         assert_eq!(no_max_in.max_output_tokens, Some(10));
-        let no_max_out = &models[5];
+        let no_max_out = &models[2];
         assert_eq!(no_max_out.max_input_tokens, Some(100));
         assert_eq!(no_max_out.max_output_tokens, None);
         // 非数值上限等同缺失（宽松解析不报错）。
-        assert_eq!(models[6].max_input_tokens, None);
-        assert_eq!(models[6].max_output_tokens, Some(10));
-        assert_eq!(models[0].credits, None);
-        assert_eq!(models[0].name, None);
-        // 缺 agents 字段不影响结果。
+        assert_eq!(models[5].max_input_tokens, None);
+        assert_eq!(models[5].max_output_tokens, Some(10));
+        assert_eq!(models[7].credits, None);
+        assert_eq!(models[7].name, None);
+        // 缺 agents 字段不影响结果，且不标记常用。
         let without_agents = json!({
             "code": 0,
             "data": {"models": [{"id": "m1", "maxInputTokens": 10, "maxOutputTokens": 2}]}
         });
-        assert_eq!(parse_official_catalog(&without_agents).unwrap().len(), 1);
+        let parsed_without_agents = parse_official_catalog(&without_agents).unwrap();
+        assert_eq!(parsed_without_agents.len(), 1);
+        assert!(!parsed_without_agents[0].client_listed);
+    }
+
+    #[test]
+    fn parse_official_catalog_prioritizes_default_agent_models_in_client_order() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "models": [
+                    {"id": "old-a", "name": "旧 A"},
+                    {"id": "client-b", "name": "常用 B"},
+                    {"id": "old-c", "name": "旧 C"},
+                    {"id": "client-a", "name": "常用 A"},
+                    {"id": "client-d", "name": "常用 D"}
+                ],
+                "agents": [
+                    {"name": "other", "tags": ["cli"], "models": ["old-c", "old-a"]},
+                    {"name": "cli", "tags": ["cli", "default"], "models": ["client-d", " client-a ", "missing", "client-a", 42]},
+                    {"name": "extra", "tags": ["default"], "models": ["client-b"]}
+                ]
+            }
+        });
+        let models = parse_official_catalog(&body).unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // 默认 agent 列出的模型按客户端顺序置前（多 default agent 依次拼接、去重、忽略未知 id），
+        // 其余保持官方目录原顺序排在下面。
+        assert_eq!(ids, vec!["client-d", "client-a", "client-b", "old-a", "old-c"]);
+        let flags: Vec<bool> = models.iter().map(|m| m.client_listed).collect();
+        assert_eq!(flags, vec![true, true, true, false, false]);
+    }
+
+    #[test]
+    fn parse_official_catalog_client_order_falls_back_to_first_agent_with_models() {
+        let body = json!({
+            "code": 0,
+            "data": {
+                "models": [
+                    {"id": "a"},
+                    {"id": "b"},
+                    {"id": "c"}
+                ],
+                "agents": [
+                    {"name": "empty", "tags": ["cli"], "models": []},
+                    {"name": "cli", "tags": ["cli"], "models": ["c"]},
+                    {"name": "second", "tags": ["cli"], "models": ["a"]}
+                ]
+            }
+        });
+        let models = parse_official_catalog(&body).unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "a", "b"]);
+        let flags: Vec<bool> = models.iter().map(|m| m.client_listed).collect();
+        assert_eq!(flags, vec![true, false, false]);
     }
 
     #[test]
@@ -656,7 +814,7 @@ mod tests {
         let models = parse_official_catalog(&body).unwrap();
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["m1", "m2"]
+            vec!["m2", "m1"]
         );
         for m in &models {
             assert_eq!(m.name, None);
@@ -1054,7 +1212,7 @@ mod tests {
         let dir = temp_dir("cache");
         let mut cache = OfficialCatalogCache::empty();
         assert_eq!(cache.version, OFFICIAL_MODELS_CACHE_VERSION);
-        assert_eq!(OFFICIAL_MODELS_CACHE_VERSION, 3);
+        assert_eq!(OFFICIAL_MODELS_CACHE_VERSION, 4);
         cache.cn.fetched_at = 111;
         cache.cn.models.push(OfficialModel {
             id: "cn-m1".into(),
@@ -1075,6 +1233,7 @@ mod tests {
                 default_length: Some(300000),
                 supported_lengths: vec![300000, 1000000],
             }),
+            client_listed: false,
         });
         save_catalog_cache(&dir, &cache);
         let mut with_ai = load_catalog_cache(&dir);
@@ -1097,6 +1256,7 @@ mod tests {
             supports_tool_call: None,
             reasoning: None,
             context_window: None,
+            client_listed: false,
         });
         save_catalog_cache(&dir, &with_ai);
         let loaded = load_catalog_cache(&dir);
@@ -1104,11 +1264,11 @@ mod tests {
         assert_eq!(loaded.cn.models[0].id, "cn-m1");
         assert_eq!(loaded.ai.fetched_at, 222);
         assert_eq!(loaded.ai.models[0].id, "ai-m1");
-        assert_eq!(loaded.version, 3);
-        // 旧 v2 缓存（缺 contextWindow）整份丢弃，触发重新拉取。
+        assert_eq!(loaded.version, 4);
+        // 旧 v3 缓存（按 id 字母序、缺常用模型置前）整份丢弃，触发重新拉取。
         std::fs::write(
             cache_file_path(&dir),
-            r#"{"version":2,"cn":{"fetchedAt":1,"models":[{"id":"x","credits":0.11}]}}"#,
+            r#"{"version":3,"cn":{"fetchedAt":1,"models":[{"id":"x","credits":0.11}]}}"#,
         )
         .unwrap();
         let old_version = load_catalog_cache(&dir);
@@ -1125,4 +1285,148 @@ mod tests {
         assert!(none.cn.models.is_empty());
         std::fs::remove_dir_all(&missing).unwrap();
     }
+
+    #[test]
+    fn catalog_fetch_timeout_is_tightened_to_at_most_6s() {
+        assert!(CATALOG_FETCH_TIMEOUT <= Duration::from_secs(6));
+        assert!(CATALOG_FETCH_TIMEOUT >= Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn fetch_official_models_with_requests_urls_concurrently_and_keeps_priority() {
+        struct Gate {
+            barrier: std::sync::Arc<tokio::sync::Barrier>,
+        }
+        async fn handler(
+            axum::extract::State(st): axum::extract::State<std::sync::Arc<Gate>>,
+            uri: axum::http::Uri,
+        ) -> axum::response::Response {
+            // 两个 URL 的请求必须同时在途才能过闸；串行实现会各自等到超时后失败。
+            if tokio::time::timeout(Duration::from_millis(800), st.barrier.wait())
+                .await
+                .is_err()
+            {
+                return axum::response::Response::builder()
+                    .status(500)
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap();
+            }
+            // 后一个 URL 先返回、主 URL 晚返回：结果仍须按 URL 优先级取主 URL。
+            let primary = uri.path() == "/slow-primary";
+            if primary {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            let id = if primary {
+                "from-primary"
+            } else {
+                "from-fallback"
+            };
+            let body = json!({"code": 0, "data": {"models": [{"id": id}]}}).to_string();
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+
+        let gate = std::sync::Arc::new(Gate {
+            barrier: std::sync::Arc::new(tokio::sync::Barrier::new(2)),
+        });
+        let app = axum::Router::new()
+            .route("/slow-primary", axum::routing::get(handler))
+            .route("/fallback", axum::routing::get(handler))
+            .with_state(gate);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let urls = [
+            format!("{base}/slow-primary"),
+            format!("{base}/fallback"),
+        ];
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let account = json!({
+            "uid": "u1",
+            "access_token": "tok",
+            "variant": "cn",
+            "domain": "www.workbuddy.cn"
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = std::time::Instant::now();
+        let models = fetch_official_models_with(&client, &account, WbVariant::Cn, &refs, None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "from-primary");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "多 URL 未并发拉取: {elapsed:?}"
+        );
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+    #[tokio::test]
+    async fn fetch_official_models_with_returns_early_when_primary_fast_and_fallback_hangs() {
+        async fn fast_primary() -> axum::response::Response {
+            let body = json!({"code": 0, "data": {"models": [{"id": "from-primary"}]}}).to_string();
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        async fn slow_fallback() -> axum::response::Response {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            axum::response::Response::builder()
+                .status(500)
+                .body(axum::body::Body::from("{}"))
+                .unwrap()
+        }
+        let app = axum::Router::new()
+            .route("/primary", axum::routing::get(fast_primary))
+            .route("/fallback", axum::routing::get(slow_fallback));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let urls = [format!("{base}/primary"), format!("{base}/fallback")];
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let account = json!({
+            "uid": "u1",
+            "access_token": "tok",
+            "variant": "cn",
+            "domain": "www.workbuddy.cn"
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = std::time::Instant::now();
+        let models = fetch_official_models_with(&client, &account, WbVariant::Cn, &refs, None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "from-primary");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "主 URL 快速成功时不应等待慢兜底 URL: {elapsed:?}"
+        );
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
 }

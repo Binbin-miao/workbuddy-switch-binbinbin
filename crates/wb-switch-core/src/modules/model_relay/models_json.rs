@@ -1512,6 +1512,8 @@ mod tests {
             supports_tool_call: None,
             reasoning: None,
             context_window: None,
+        
+            client_listed: false,
         };
         let with_meta = build_relay_entry(&draft("x", None, true), 17891, "SENTINEL-KEY", Some(&meta));
         assert_eq!(with_meta["id"], "x");
@@ -1556,6 +1558,8 @@ mod tests {
                 can_disable_thinking: None,
             }),
             context_window: None,
+        
+            client_listed: false,
         };
         let entry = build_relay_entry(&draft("deepseek-v4.1-flash-sg", Some("DeepSeek-V4.1-Flash"), true), 17891, "SENTINEL-KEY", Some(&sg));
         assert_eq!(entry["supportsToolCall"], true);
@@ -1606,6 +1610,8 @@ mod tests {
             supports_tool_call: Some(true),
             reasoning: None,
             context_window: None,
+        
+            client_listed: false,
         };
         let entry = build_relay_entry(&draft("default-1.1", None, false), 17891, "SENTINEL-KEY", Some(&bare));
         assert_eq!(entry["supportsReasoning"], true);
@@ -2041,6 +2047,8 @@ mod tests {
                 can_disable_thinking: None,
             }),
             context_window: None,
+        
+            client_listed: false,
         };
         // 旧版（0.2.7）写出的条目：没有思考/图片/仅思考字段。
         let old = json!({
@@ -2127,6 +2135,8 @@ mod tests {
                 can_disable_thinking: None,
             }),
             context_window: None,
+        
+            client_listed: false,
         };
         // 首次写入显式选择 300K 上下文：覆盖官方 1M，输出上限仍取官方 128K。
         let chosen = RelayModelDraft {

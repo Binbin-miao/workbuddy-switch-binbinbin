@@ -69,13 +69,18 @@ fn build_app_status(variant: WbVariant) -> AppStatus {
 /// GET /api/accounts —— 账号列表（account_meta，不含 token）。
 ///
 /// 返回全部档位的账号；每行 meta 自带 `variant`，由前端按当前档位过滤。
+/// async + spawn_blocking：读取账号库文件是同步 IO，避免阻塞主线程。
 #[tauri::command]
-pub fn get_accounts() -> Value {
-    let metas: Vec<Value> = account::load_accounts()
-        .iter()
-        .map(account::account_meta)
-        .collect();
-    json!({ "accounts": metas })
+pub async fn get_accounts() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let metas: Vec<Value> = account::load_accounts()
+            .iter()
+            .map(account::account_meta)
+            .collect();
+        json!({ "accounts": metas })
+    })
+    .await
+    .map_err(|error| format!("读取账号列表失败: {error}"))
 }
 
 /// GET /api/codebuddy-cli/status —— CodeBuddy CLI helper 轮换状态（不含 token）。
@@ -708,42 +713,56 @@ pub async fn switch_account(
 }
 
 /// GET /api/sessions —— 当前账号的会话列表（`variant` 缺省国内版）。
+///
+/// async + spawn_blocking：扫描会话目录与数据库是同步 IO，避免阻塞主线程。
 #[tauri::command]
-pub fn list_sessions(variant: Option<String>) -> Value {
-    let variant = WbVariant::parse(variant.as_deref());
-    match session::current_user_uid(variant) {
-        Some(uid) => json!({
-            "sessions": session::list_sessions_for_user(variant, &uid),
-            "current": uid,
-        }),
-        None => json!({"sessions": [], "current": Value::Null}),
-    }
+pub async fn list_sessions(variant: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let variant = WbVariant::parse(variant.as_deref());
+        match session::current_user_uid(variant) {
+            Some(uid) => json!({
+                "sessions": session::list_sessions_for_user(variant, &uid),
+                "current": uid,
+            }),
+            None => json!({"sessions": [], "current": Value::Null}),
+        }
+    })
+    .await
+    .map_err(|error| format!("读取会话列表失败: {error}"))
 }
 
 /// GET /api/sessions/account —— 指定账号名下的会话列表（会话管理页源账号视角）。
 ///
 /// `client` 缺省 workbuddy（读 WorkBuddy 数据库）；`vscodeExt` 改读插件数据仓。
+/// async + spawn_blocking：读取账号库与扫描会话目录是同步 IO，避免阻塞主线程。
 #[tauri::command(rename_all = "camelCase")]
-pub fn list_account_sessions(account_id: String, client: Option<String>) -> Result<Value, String> {
+pub async fn list_account_sessions(
+    account_id: String,
+    client: Option<String>,
+) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
     }
-    let account = account::find_account(&account_id).ok_or("账号不存在")?;
-    match session_groups::SessionClient::parse(client.as_deref().unwrap_or("workbuddy"))? {
-        session_groups::SessionClient::VscodeExt => {
-            let uid = account::get_str(&account, "uid")
-                .map(|uid| uid.trim().to_string())
-                .filter(|uid| !uid.is_empty())
-                .ok_or("账号缺少 uid")?;
-            Ok(vscode_session::list_vscode_sessions(&uid))
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = account::find_account(&account_id).ok_or("账号不存在")?;
+        match session_groups::SessionClient::parse(client.as_deref().unwrap_or("workbuddy"))? {
+            session_groups::SessionClient::VscodeExt => {
+                let uid = account::get_str(&account, "uid")
+                    .map(|uid| uid.trim().to_string())
+                    .filter(|uid| !uid.is_empty())
+                    .ok_or("账号缺少 uid")?;
+                Ok(vscode_session::list_vscode_sessions(&uid))
+            }
+            session_groups::SessionClient::Workbuddy => {
+                Ok(session::list_sessions_for_account(&account))
+            }
+            session_groups::SessionClient::CodebuddyIde => {
+                Err("当前客户端暂不支持列出账号会话".to_string())
+            }
         }
-        session_groups::SessionClient::Workbuddy => {
-            Ok(session::list_sessions_for_account(&account))
-        }
-        session_groups::SessionClient::CodebuddyIde => {
-            Err("当前客户端暂不支持列出账号会话".to_string())
-        }
-    }
+    })
+    .await
+    .map_err(|error| format!("列出账号会话失败: {error}"))?
 }
 
 /// POST /api/sessions/copy —— 把勾选会话复制到指定账号（路径 B）。

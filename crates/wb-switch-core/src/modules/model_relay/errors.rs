@@ -176,6 +176,9 @@ struct CooldownEntry {
 #[derive(Default)]
 pub struct CooldownTracker {
     cooldowns: HashMap<String, CooldownEntry>,
+    /// 限流（SoftRate）冷却按「账号 + 实际请求模型」隔离：免费档位触发 429
+    /// 不应连坐付费档位等其它模型（例如 deepseek-v4.1-flash 限流不能拦 paid）。
+    model_cooldowns: HashMap<(String, String), CooldownEntry>,
     restrict_steps: HashMap<String, u8>,
     latches: HashMap<String, String>,
 }
@@ -184,6 +187,8 @@ pub struct CooldownTracker {
 pub struct CooldownBlock {
     pub retry_after_secs: u64,
     pub code: &'static str,
+    /// true 表示仅当前模型被限流冷却，其它模型不受影响。
+    pub model_scoped: bool,
 }
 
 impl CooldownTracker {
@@ -191,24 +196,43 @@ impl CooldownTracker {
         Self::default()
     }
 
-    pub fn check(&self, account_id: &str, token_fp: &str, now: Instant) -> Option<CooldownBlock> {
+    pub fn check(
+        &self,
+        account_id: &str,
+        model: &str,
+        token_fp: &str,
+        now: Instant,
+    ) -> Option<CooldownBlock> {
         if !token_fp.is_empty() && self.latches.get(account_id).map(String::as_str) == Some(token_fp) {
             return Some(CooldownBlock {
                 retry_after_secs: 0,
                 code: "session_dead",
+                model_scoped: false,
             });
         }
-        let entry = self.cooldowns.get(account_id)?;
+        if let Some(entry) = self.cooldowns.get(account_id) {
+            if now < entry.until {
+                let secs = (entry.until.duration_since(now).as_secs_f64().ceil() as u64).max(1);
+                let code = match entry.kind {
+                    CooldownKind::SoftRate => "rate_limit_error",
+                    CooldownKind::AccountRestricted => "account_restricted",
+                    CooldownKind::AuthEdge => "upstream_auth_cooldown",
+                };
+                return Some(CooldownBlock {
+                    retry_after_secs: secs,
+                    code,
+                    model_scoped: false,
+                });
+            }
+        }
+        let key = (account_id.to_string(), model.to_string());
+        let entry = self.model_cooldowns.get(&key)?;
         if now < entry.until {
             let secs = (entry.until.duration_since(now).as_secs_f64().ceil() as u64).max(1);
-            let code = match entry.kind {
-                CooldownKind::SoftRate => "rate_limit_error",
-                CooldownKind::AccountRestricted => "account_restricted",
-                CooldownKind::AuthEdge => "upstream_auth_cooldown",
-            };
             return Some(CooldownBlock {
                 retry_after_secs: secs,
-                code,
+                code: "rate_limit_error",
+                model_scoped: true,
             });
         }
         None
@@ -217,6 +241,7 @@ impl CooldownTracker {
     pub fn record(
         &mut self,
         account_id: &str,
+        model: &str,
         class: UpstreamClass,
         now: Instant,
         retry_after: Option<&str>,
@@ -247,8 +272,8 @@ impl CooldownTracker {
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(600)
                     .clamp(1, 21600);
-                self.cooldowns.insert(
-                    account_id.to_string(),
+                self.model_cooldowns.insert(
+                    (account_id.to_string(), model.to_string()),
                     CooldownEntry {
                         until: now + Duration::from_secs(secs),
                         kind: CooldownKind::SoftRate,
@@ -274,8 +299,13 @@ impl CooldownTracker {
     pub fn record_session_dead(&mut self, account_id: &str, token_fp: &str) {
         self.latches.insert(account_id.to_string(), token_fp.to_string());
         self.cooldowns.remove(account_id);
+        self.model_cooldowns
+            .retain(|(account, _), _| account != account_id);
     }
 
+    /// 一次成功响应只解除账号级冷却（异常行为 / 鉴权边缘）。
+    /// 模型级限流冷却不因并发的成功请求提前解除：否则同批请求里一条 200
+    /// 会把另一条 429 记下的冷却立刻清掉，后续请求再次打到上游继续触发 429。
     pub fn record_success(&mut self, account_id: &str) {
         self.restrict_steps.remove(account_id);
         self.cooldowns.remove(account_id);

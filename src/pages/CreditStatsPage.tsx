@@ -665,7 +665,7 @@ function TrendChart({
               {officialAvailable
                 ? `来自 WorkBuddy 官方请求用量 · ${official?.rangeStart} 至 ${official?.rangeEnd}`
                 : "只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。"}
-              {" "}积分按账号计，经接口转换的消耗只记在绑定账号，不会重复计入其它账号。
+              {" "}积分按账号计；接口转换请求的积分取自上游响应（usage.credit），并入绑定账号，不会重复计入其它账号。
             </CardDescription>
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               <AccountFilterMenu
@@ -1710,8 +1710,45 @@ let statisticsInflight: Promise<CreditStatistics> | null = null;
 /** 进入统计页时距上次采集超过此时长（ms）则自动重新采集一次 */
 const STATISTICS_AUTO_REFRESH_MS = 30 * 60 * 1000;
 
+/**
+ * 官方用量采集时刻的跨会话镜像。
+ *
+ * 采集时刻本来只在后端缓存里，前端冷启动时必须先读回整包统计才知道是否过期，
+ * 于是出现「先读旧缓存、发现过期再强制刷新」的重复 fetchAll 与整包重解析。
+ * 记住上次落盘的采集时刻后，冷启动首开可直接判断：过期就一次性走刷新路径。
+ * 后端缓存若被外部清空，`refresh=false` 本来就会重新采集，镜像不会让界面停在旧数据。
+ */
+const STATISTICS_COLLECTED_AT_KEY = "wb-switch.credit-stats.collected-at";
+
+export function persistedCollectedAt(): number {
+  try {
+    if (typeof window === "undefined") return 0;
+    const raw = window.localStorage.getItem(STATISTICS_COLLECTED_AT_KEY);
+    const value = raw ? Number(raw) : 0;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function rememberCollectedAt(collectedAt: number): void {
+  if (!(collectedAt > 0)) return;
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(STATISTICS_COLLECTED_AT_KEY, String(collectedAt));
+  } catch {
+    // 受限 webview / 测试环境没有 localStorage：只失去跨会话预判，不影响主流程。
+  }
+}
+
+/** 官方用量采集时刻是否已过期；没有记录（0）按过期处理。 */
+export function isStatisticsStale(collectedAt: number, now = Date.now()): boolean {
+  return collectedAt <= 0 || now - collectedAt >= STATISTICS_AUTO_REFRESH_MS;
+}
+
 function rememberStatistics(next: CreditStatistics): CreditStatistics {
   cachedStatistics = next;
+  rememberCollectedAt(next.officialUsage?.collectedAt ?? 0);
   return next;
 }
 
@@ -1739,8 +1776,8 @@ export default function CreditStatsPage() {
   const [viewVariant, setViewVariant] = useState<StatsVariantView>("all");
 
   const load = useCallback(
-    async (refresh = false) => {
-      if (!refresh && cachedStatistics) {
+    async (refresh: boolean | "auto" = false) => {
+      if (refresh === false && cachedStatistics) {
         setStats(cachedStatistics);
         setLoading(false);
         setError(null);
@@ -1756,12 +1793,25 @@ export default function CreditStatsPage() {
         }
         const currentAccounts = accountState.accounts;
         const ids = currentAccounts.map((account) => account.id);
-        if (refresh && ids.length > 0) {
+        // "auto"：冷启动首开时把「缓存是否过期」并入本次加载。过期才强制刷新，
+        // 未过期仍只读后端缓存；无账号时不刷新（保持既有语义）。
+        const forceRefresh =
+          refresh === true ||
+          (refresh === "auto" && ids.length > 0 && isStatisticsStale(persistedCollectedAt()));
+        if (forceRefresh && ids.length > 0) {
           await refreshCredits(ids);
         }
-        setStats(await loadCachedStatistics(refresh));
+        setStats(await loadCachedStatistics(forceRefresh));
       } catch (cause) {
         setError(api.asError(cause));
+        if (refresh === "auto" && !cachedStatistics) {
+          // 自动刷新失败时退回本地缓存：至少让用户看到上一次成功的统计。
+          try {
+            setStats(await loadCachedStatistics(false));
+          } catch {
+            // 缓存也读不到时保留上面的错误提示，不额外覆盖。
+          }
+        }
       } finally {
         setLoading(false);
       }
@@ -1771,13 +1821,26 @@ export default function CreditStatsPage() {
 
   useEffect(() => {
     void (async () => {
+      if (api.isDemoMode()) {
+        await load(false);
+        return;
+      }
+      // 冷启动首开（会话内还没有统计）：跨会话镜像记录了上次采集时刻且已过期时，
+      // 直接把过期判定并进唯一一次自动刷新，不再先 load(false) 渲染旧缓存、再立刻
+      // load(true) 重复 fetchAll 并重解析整包统计。
+      if (!cachedStatistics) {
+        const mirrored = persistedCollectedAt();
+        if (mirrored > 0 && isStatisticsStale(mirrored)) {
+          await load("auto");
+          return;
+        }
+      }
       // 先渲染本地缓存（后端只读磁盘，不用等网络）
       await load(false);
-      if (api.isDemoMode()) return;
       // 过期只看后端记录的采集时刻：会话内变量每次启动都归零，判断不出
       // 「缓存其实是几小时前采的」，所以刚打开应用时不会自动刷新。
       const collectedAt = cachedStatistics?.officialUsage?.collectedAt ?? 0;
-      if (collectedAt > 0 && Date.now() - collectedAt < STATISTICS_AUTO_REFRESH_MS) return;
+      if (!isStatisticsStale(collectedAt)) return;
       if (useAccountsStore.getState().accounts.length === 0) return;
       await load(true);
     })();

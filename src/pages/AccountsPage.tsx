@@ -291,8 +291,25 @@ export default function AccountsPage() {
     });
   }
 
+  /**
+   * 首次账号拉取是否已结束（成功或失败）。各端本地探测等它就绪后再跑一轮，
+   * 避免 `accounts.length` 从 0 变 N 时整轮重复触发。
+   */
+  const [accountsReady, setAccountsReady] = useState(false);
+  /** 账号 id 集合指纹：账号增删（含 1↔2 这类非 0↔N 变化）时重新探测/刷新本机各端当前账号状态，改昵称等非 id 变化不触发。 */
+  const accountIdsKey = accounts
+    .map((account) => account.id)
+    .sort()
+    .join("\u0000");
+
   useEffect(() => {
-    void fetchAll();
+    let cancelled = false;
+    void fetchAll().finally(() => {
+      if (!cancelled) setAccountsReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [fetchAll]);
 
   // 自动签到配置（只读）：读取失败静默回落为空名单（照常查询状态），不打扰用户。
@@ -350,65 +367,78 @@ export default function AccountsPage() {
     }
   }
 
+  // 各端本地登录探测与状态刷新：等首次账号拉取结束（accountsReady）后再跑一轮；
+  // 仅按「是否已有账号」布尔值（hasAccounts）而非 accounts.length 触发，避免 0 → N 时整轮重复探测。
   useEffect(() => {
+    if (!accountsReady) return;
     let cancelled = false;
     // 支持工具关闭的端：既不探测也不轮询（与入口隐藏保持一致，省掉无谓请求）。
     if (enabledTools.codebuddyCli) void refreshCodebuddyCliStatus();
 
+    type ClientTargets = { codebuddyIde: boolean; vscodeExt: boolean; jetbrains: boolean };
+
     /**
      * 读各端状态（安装 / 运行 / 当前账号）：只读本地状态文件与进程，不碰钥匙串，
-     * 因此不必等下面的本机登录探测。
+     * 因此不必等下面的本机登录探测。各端并行读取，`targets` 指定本次要刷新的端。
      */
-    async function refreshClientStatuses() {
-      if (cancelled) return;
-      if (enabledTools.codebuddyIde) await refreshCodebuddyCnIdeStatus();
-      if (cancelled) return;
-      if (enabledTools.vscodeExt) await refreshVscodeExtStatus();
-      if (cancelled) return;
-      if (enabledTools.jetbrains) await refreshJetbrainsStatus();
+    function refreshClientStatuses(targets: ClientTargets) {
+      if (cancelled) return Promise.resolve();
+      return Promise.all([
+        targets.codebuddyIde && enabledTools.codebuddyIde
+          ? refreshCodebuddyCnIdeStatus()
+          : Promise.resolve(),
+        targets.vscodeExt && enabledTools.vscodeExt ? refreshVscodeExtStatus() : Promise.resolve(),
+        targets.jetbrains && enabledTools.jetbrains
+          ? refreshJetbrainsStatus()
+          : Promise.resolve(),
+      ]);
+    }
+
+    /** 并行探测本机各端登录并匹配账号库；返回命中的端，未登录 / 钥匙串拒绝时静默按未命中。 */
+    function detectAccountMatches(): Promise<ClientTargets> {
+      const matchedOrFalse = (p: Promise<{ matched?: boolean }>) =>
+        p.then(
+          (r) => r.matched === true,
+          () => false,
+        );
+      return Promise.all([
+        enabledTools.codebuddyIde
+          ? matchedOrFalse(
+              // 国际版探测 CodeBuddy.app 钥匙串；国内版探测 CodeBuddy CN。不要交叉读。
+              variantUsesIntlCodebuddyIde(variant)
+                ? api.detectCodebuddyIdeAccount()
+                : api.detectCodebuddyCnIdeAccount(),
+            )
+          : Promise.resolve(false),
+        enabledTools.vscodeExt
+          ? matchedOrFalse(api.detectVscodeExtAccount())
+          : Promise.resolve(false),
+        enabledTools.jetbrains
+          ? matchedOrFalse(api.detectJetbrainsAccount())
+          : Promise.resolve(false),
+      ] as const).then(([codebuddyIde, vscodeExt, jetbrains]) => ({
+        codebuddyIde,
+        vscodeExt,
+        jetbrains,
+      }));
     }
 
     void (async () => {
       // 状态刷新与登录探测并行起跑：探测要读钥匙串 / Safe Storage / 注册表 / 进程
       // （macOS 可能等待系统授权、Windows 走 PowerShell，耗时可达数秒），排在状态
       // 前面会让「已接入」迟迟不显示（issue #84）。
-      const statuses = refreshClientStatuses();
-      if (!api.isDemoMode()) {
-        if (enabledTools.codebuddyIde) {
-          try {
-            // 国际版探测 CodeBuddy.app 钥匙串；国内版探测 CodeBuddy CN。不要交叉读。
-            if (variantUsesIntlCodebuddyIde(variant)) {
-              await api.detectCodebuddyIdeAccount();
-            } else {
-              await api.detectCodebuddyCnIdeAccount();
-            }
-          } catch {
-            /* 未登录或钥匙串拒绝时静默，下面仍拉安装/运行状态 */
-          }
-        }
-        if (enabledTools.vscodeExt) {
-          try {
-            await api.detectVscodeExtAccount();
-          } catch {
-            /* VS Code 未登录或 Safe Storage 不可用时静默 */
-          }
-        }
-        if (enabledTools.jetbrains) {
-          try {
-            await api.detectJetbrainsAccount();
-          } catch {
-            /* JetBrains 插件未登录时静默 */
-          }
-        }
-      }
+      const statuses = refreshClientStatuses({ codebuddyIde: true, vscodeExt: true, jetbrains: true });
+      const hits: ClientTargets = api.isDemoMode()
+        ? { codebuddyIde: false, vscodeExt: false, jetbrains: false }
+        : await detectAccountMatches();
       await statuses;
-      // 探测命中账号时后端会把「当前账号」写回本地状态，再读一次让高亮跟上。
-      if (!cancelled) await refreshClientStatuses();
+      // 探测命中账号时后端会把「当前账号」写回本地状态：只重查命中端，让高亮跟上。
+      if (!cancelled) await refreshClientStatuses(hits);
     })();
     return () => {
       cancelled = true;
     };
-  }, [accounts.length, variant, enabledTools]);
+  }, [accountsReady, accountIdsKey, variant, enabledTools]);
 
   // 国际版每日活跃：读后端状态文件（uid -> 最后成功日期），映射到账号 id。
   useEffect(() => {
@@ -796,8 +826,10 @@ export default function AccountsPage() {
           summary = api.asError(e);
         }
       }
-      await refreshCredits(ids);
-      if (autoTravelEnabled) await loadTravelMap(ids);
+      await Promise.all([
+        refreshCredits(ids),
+        autoTravelEnabled ? loadTravelMap(ids) : Promise.resolve(),
+      ]);
       notify(title, { description: summary || undefined });
     } finally {
       setCheckinAllRunning(false);

@@ -10,6 +10,8 @@
 //! 推进到本轮最新一条的时间戳」反复扫描，直到某一轮取不满为止。
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
+#[cfg(test)]
+use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,12 @@ pub const OFFICIAL_USAGE_DETAIL_LIMIT: usize = 1_000;
 /// 连续扫描的轮数上限：每轮最多 [`OFFICIAL_USAGE_PAGE_SIZE`] 条，100 轮足够覆盖
 /// 单账号单窗口的任何真实量级，同时兜住「服务端异常回同样一页」的死循环。
 const OFFICIAL_USAGE_MAX_ROUNDS: usize = 100;
+/// 单次采集同时在途的账号数上限。
+///
+/// 账号之间彼此独立（各自请求、各自的分页起点与去重集合），串行等待会把每个账号的
+/// 多轮翻页耗时线性叠加；限制并发上限既缩短首屏等待，又避免几十个账号一起打官方接口。
+/// 结果仍严格按 `accounts` 原顺序消费，输出与串行完全一致。
+const OFFICIAL_USAGE_ACCOUNT_CONCURRENCY: usize = 4;
 static OFFICIAL_USAGE_MEMORY: Mutex<Option<Value>> = Mutex::new(None);
 
 fn official_usage_fetch_lock() -> &'static tokio::sync::Mutex<()> {
@@ -219,7 +227,14 @@ fn remember_official_usage(payload: &Value) {
 }
 
 /// 统计页默认读缓存；`refresh = true` 时才重新请求官方用量接口。
+/// 返回前把本机接口转换的积分消耗（上游 `usage.credit`）并入投影，缓存本身保持官方原始数据。
 pub async fn official_usage_for_statistics(accounts: &[Value], at_ms: i64, refresh: bool) -> Value {
+    let mut usage = official_usage_base(accounts, at_ms, refresh).await;
+    merge_relay_credits_into_official_usage(&mut usage, accounts, at_ms);
+    usage
+}
+
+async fn official_usage_base(accounts: &[Value], at_ms: i64, refresh: bool) -> Value {
     if !refresh {
         if let Some(cached) = remembered_official_usage() {
             return cached;
@@ -234,6 +249,313 @@ pub async fn official_usage_for_statistics(accounts: &[Value], at_ms: i64, refre
     let usage = collect_official_usage(accounts, at_ms).await;
     remember_official_usage(&usage);
     usage
+}
+
+/// 把接口转换（`relay_usage.jsonl`）的积分消耗并入官方用量投影。
+///
+/// 官方 `get-user-request-usage` 不返回经本机接口转换发出的请求；上游响应 `usage.credit`
+/// 才是实际扣除的积分。这里把带 `credit` 的成功记录并入（记录自带 `accountId` 优先，
+/// 缺省归到当前绑定扣费账号），让积分统计的今日/近 7 天/本月、账号构成、模型与明细都含接口转换。
+pub(crate) fn merge_relay_credits_into_official_usage(
+    payload: &mut Value,
+    accounts: &[Value],
+    at_ms: i64,
+) {
+    let store = store_dir();
+    let bound = crate::modules::model_relay::RelayConfig::load_from(&store).account_id;
+    let log = crate::modules::model_relay::usage_log::log_path(&store);
+    merge_relay_credits_with(payload, accounts, at_ms, &log, bound.as_deref());
+}
+
+fn merge_relay_credits_with(
+    payload: &mut Value,
+    accounts: &[Value],
+    at_ms: i64,
+    log_path: &Path,
+    bound_account_id: Option<&str>,
+) {
+    let today = local_date_at(at_ms);
+    let range_start = today - Duration::days(30);
+    let Some(cutoff_ms) = range_start
+        .and_hms_opt(0, 0, 0)
+        .and_then(|naive| Local.from_local_datetime(&naive).single())
+        .map(|dt| dt.timestamp_millis())
+    else {
+        return;
+    };
+    let Some(root) = payload.as_object_mut() else {
+        return;
+    };
+    let (records, _) =
+        crate::modules::model_relay::usage_log::read_ok_records(log_path, Some(cutoff_ms));
+    if records.is_empty() {
+        return;
+    }
+    for key in ["accounts", "requests", "models", "daily"] {
+        if !matches!(root.get(key), Some(Value::Array(_))) {
+            root.insert(key.to_string(), json!([]));
+        }
+    }
+
+    let mut merged_any = false;
+    for (index, record) in records.iter().enumerate() {
+        let Some(credit) = record.credit.filter(|c| c.is_finite() && *c >= 0.0) else {
+            continue;
+        };
+        let Some(dt) = Local.timestamp_millis_opt(record.ts).single() else {
+            continue;
+        };
+        let date = dt.date_naive();
+        if date < range_start || date > today {
+            continue;
+        }
+        let Some(account_id) = record
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| bound_account_id.map(str::to_string))
+        else {
+            continue;
+        };
+        let account_meta = accounts
+            .iter()
+            .find(|account| get_str(account, "id").as_deref() == Some(account_id.as_str()));
+        let account_name = account_meta
+            .map(account_display_name)
+            .unwrap_or_else(|| account_id.clone());
+        let variant = account_meta.map(variant_of).unwrap_or(WbVariant::Cn);
+        let model = if record.model.trim().is_empty() {
+            "未知模型".to_string()
+        } else {
+            record.model.clone()
+        };
+        let date_key = date.format("%Y-%m-%d").to_string();
+        let distance = (today - date).num_days();
+        let today_hit = distance == 0;
+        let week_hit = (0..7).contains(&distance);
+        let month_hit = date.year() == today.year() && date.month() == today.month();
+        let request_time = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let accounts_array = root
+            .get_mut("accounts")
+            .and_then(Value::as_array_mut)
+            .expect("accounts array ensured");
+        let account_position = accounts_array.iter().position(|item| {
+            item.get("accountId").and_then(Value::as_str) == Some(account_id.as_str())
+        });
+        let account_row = match account_position {
+            Some(position) => {
+                // 官方拉取失败的账号：保持官方字段为 null（前端显示“—”），
+                // 不把接口转换积分冒充官方数值，也不计入总览。
+                if accounts_array[position].get("ok").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                &mut accounts_array[position]
+            }
+            None => {
+                accounts_array.push(json!({
+                    "accountId": account_id,
+                    "accountName": account_name,
+                    "variant": variant.as_str(),
+                    "ok": true,
+                    "requestCount": 0,
+                    "detailTruncated": false,
+                    "usageToday": 0.0,
+                    "usage7Days": 0.0,
+                    "usageThisMonth": 0.0,
+                    "error": Value::Null,
+                    "reportedTotal": 0,
+                    "fetchedCount": 0,
+                    "models": [],
+                    "daily": [],
+                }));
+                accounts_array.last_mut().expect("just pushed")
+            }
+        };
+        if let Some(object) = account_row.as_object_mut() {
+            let count = object.get("requestCount").and_then(Value::as_u64).unwrap_or(0) + 1;
+            object.insert("requestCount".into(), json!(count));
+            if object.get("reportedTotal").is_some_and(Value::is_number) {
+                let reported = object
+                    .get("reportedTotal")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                object.insert("reportedTotal".into(), json!(reported));
+                object.insert(
+                    "detailTruncated".into(),
+                    json!(reported > OFFICIAL_USAGE_DETAIL_LIMIT as u64),
+                );
+            }
+            add_number_field(object, "usageToday", if today_hit { credit } else { 0.0 });
+            add_number_field(object, "usage7Days", if week_hit { credit } else { 0.0 });
+            add_number_field(
+                object,
+                "usageThisMonth",
+                if month_hit { credit } else { 0.0 },
+            );
+            ensure_array_field(object, "models");
+            ensure_array_field(object, "daily");
+            if let Some(models) = object.get_mut("models").and_then(Value::as_array_mut) {
+                bump_model_list(models, &model, credit);
+            }
+            if let Some(daily) = object.get_mut("daily").and_then(Value::as_array_mut) {
+                bump_daily_list(daily, &date_key, &model, credit);
+            }
+        }
+
+        merged_any = true;
+        if let Some(summary) = root.get_mut("summary").and_then(Value::as_object_mut) {
+            add_number_field(summary, "usageToday", if today_hit { credit } else { 0.0 });
+            add_number_field(summary, "usage7Days", if week_hit { credit } else { 0.0 });
+            add_number_field(
+                summary,
+                "usageThisMonth",
+                if month_hit { credit } else { 0.0 },
+            );
+        }
+        if let Some(daily) = root.get_mut("daily").and_then(Value::as_array_mut) {
+            bump_daily_list(daily, &date_key, &model, credit);
+        }
+        if let Some(models) = root.get_mut("models").and_then(Value::as_array_mut) {
+            bump_model_list(models, &model, credit);
+        }
+        if let Some(requests) = root.get_mut("requests").and_then(Value::as_array_mut) {
+            requests.push(json!({
+                "accountId": account_id,
+                "accountName": account_name,
+                "requestId": format!("relay-{}-{index}", record.ts),
+                "credit": credit,
+                "model": model,
+                "client": "接口转换",
+                "requestTime": request_time,
+            }));
+        }
+    }
+    if !merged_any {
+        return;
+    }
+    if let Some(requests) = root.get_mut("requests").and_then(Value::as_array_mut) {
+        requests.sort_by(|left, right| {
+            let lt = left.get("requestTime").and_then(Value::as_str).unwrap_or("");
+            let rt = right.get("requestTime").and_then(Value::as_str).unwrap_or("");
+            rt.cmp(lt)
+        });
+    }
+    if let Some(models) = root.get_mut("models").and_then(Value::as_array_mut) {
+        sort_model_list(models);
+    }
+    if let Some(accounts) = root.get_mut("accounts").and_then(Value::as_array_mut) {
+        for account in accounts.iter_mut() {
+            if let Some(models) = account.get_mut("models").and_then(Value::as_array_mut) {
+                sort_model_list(models);
+            }
+            if let Some(daily) = account.get_mut("daily").and_then(Value::as_array_mut) {
+                for point in daily.iter_mut() {
+                    if let Some(models) = point.get_mut("models").and_then(Value::as_array_mut) {
+                        sort_model_list(models);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(daily) = root.get_mut("daily").and_then(Value::as_array_mut) {
+        for point in daily.iter_mut() {
+            if let Some(models) = point.get_mut("models").and_then(Value::as_array_mut) {
+                sort_model_list(models);
+            }
+        }
+    }
+    // 与前端 officialStatusFromAccounts 同口径：有接口转换数据后状态不会停在 unavailable。
+    let accounts_slice = root
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let ok_count = accounts_slice
+        .iter()
+        .filter(|item| item.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    let status = if accounts_slice.is_empty() {
+        "unavailable"
+    } else if ok_count == accounts_slice.len() {
+        "complete"
+    } else if ok_count > 0 {
+        "partial"
+    } else {
+        "unavailable"
+    };
+    root.insert("status".into(), json!(status));
+}
+
+fn add_number_field(object: &mut Map<String, Value>, key: &str, delta: f64) {
+    if delta == 0.0 {
+        if !object.get(key).is_some_and(Value::is_number) {
+            object.insert(key.to_string(), json!(0.0));
+        }
+        return;
+    }
+    let current = object.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    object.insert(key.to_string(), json!(current + delta));
+}
+
+fn ensure_array_field(object: &mut Map<String, Value>, key: &str) {
+    if !matches!(object.get(key), Some(Value::Array(_))) {
+        object.insert(key.to_string(), json!([]));
+    }
+}
+
+fn bump_model_list(list: &mut Vec<Value>, model: &str, credit: f64) {
+    for item in list.iter_mut() {
+        if item.get("model").and_then(Value::as_str) == Some(model) {
+            if let Some(object) = item.as_object_mut() {
+                let count = object.get("requestCount").and_then(Value::as_u64).unwrap_or(0) + 1;
+                let total = object.get("credit").and_then(Value::as_f64).unwrap_or(0.0) + credit;
+                object.insert("requestCount".into(), json!(count));
+                object.insert("credit".into(), json!(total));
+            }
+            return;
+        }
+    }
+    list.push(json!({"model": model, "requestCount": 1, "credit": credit}));
+}
+
+fn sort_model_list(list: &mut Vec<Value>) {
+    list.sort_by(|left, right| {
+        let left_credit = left.get("credit").and_then(Value::as_f64).unwrap_or(0.0);
+        let right_credit = right.get("credit").and_then(Value::as_f64).unwrap_or(0.0);
+        let left_count = left.get("requestCount").and_then(Value::as_u64).unwrap_or(0);
+        let right_count = right.get("requestCount").and_then(Value::as_u64).unwrap_or(0);
+        let left_model = left.get("model").and_then(Value::as_str).unwrap_or("");
+        let right_model = right.get("model").and_then(Value::as_str).unwrap_or("");
+        right_credit
+            .partial_cmp(&left_credit)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right_count.cmp(&left_count))
+            .then_with(|| left_model.cmp(right_model))
+    });
+}
+
+fn bump_daily_list(list: &mut Vec<Value>, date_key: &str, model: &str, credit: f64) {
+    let position = list
+        .iter()
+        .position(|item| item.get("date").and_then(Value::as_str) == Some(date_key));
+    let index = match position {
+        Some(index) => index,
+        None => {
+            list.push(json!({"date": date_key, "usage": 0.0, "models": []}));
+            list.len() - 1
+        }
+    };
+    if let Some(object) = list[index].as_object_mut() {
+        add_number_field(object, "usage", credit);
+        ensure_array_field(object, "models");
+        if let Some(models) = object.get_mut("models").and_then(Value::as_array_mut) {
+            bump_model_list(models, model, credit);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -641,6 +963,19 @@ fn request_value(account_id: &str, account_name: &str, row: &RequestRow) -> Valu
     })
 }
 
+/// 有界并发地等待一组 future，输出顺序与输入顺序一致（与逐个 `.await` 等价）。
+#[cfg(test)]
+async fn buffered_ordered<I, Fut, T>(futures: I, limit: usize) -> Vec<T>
+where
+    I: IntoIterator<Item = Fut>,
+    Fut: std::future::Future<Output = T>,
+{
+    stream::iter(futures)
+        .buffered(limit.max(1))
+        .collect()
+        .await
+}
+
 /// 查询全部当前账号并生成官方请求用量投影。
 pub async fn collect_official_usage(accounts: &[Value], at_ms: i64) -> Value {
     let today = local_date_at(at_ms);
@@ -663,10 +998,24 @@ pub async fn collect_official_usage(accounts: &[Value], at_ms: i64) -> Value {
     let mut recent_requests: Vec<(i64, Value)> = Vec::new();
     let mut model_totals: HashMap<String, (usize, f64)> = HashMap::new();
 
-    for (index, account) in accounts.iter().enumerate() {
+    // 账号间有界并发拉取；`buffered_ordered` 保持输入顺序，下方聚合仍按原账号顺序执行，
+    // 与逐账号串行 `.await` 的投影结果完全一致。
+    // 账号间有界并发拉取：按批（最多 OFFICIAL_USAGE_ACCOUNT_CONCURRENCY 个）用 join_all，
+    // 批次内并发、批次间顺序、结果顺序与输入账号一致。账号值克隆进 async move 块，
+    // future 不借用入参，避免下游 Tauri 命令/axum 处理器的高阶生命周期（HRTB）报错。
+    let mut fetches: Vec<Result<AccountFetch, String>> = Vec::with_capacity(accounts.len());
+    for chunk in accounts.chunks(OFFICIAL_USAGE_ACCOUNT_CONCURRENCY.max(1)) {
+        let batch = chunk.iter().map(|account| {
+            let account = account.clone();
+            async move { fetch_account_usage(&account, range_start, range_end).await }
+        });
+        fetches.extend(futures_util::future::join_all(batch).await);
+    }
+
+    for (index, (account, fetch)) in accounts.iter().zip(fetches).enumerate() {
         let account_id = get_str(account, "id").unwrap_or_else(|| format!("unknown-{index}"));
         let account_name = account_display_name(account);
-        match fetch_account_usage(account, range_start, range_end).await {
+        match fetch {
             Ok(result) => {
                 successful_accounts += 1;
                 let (usage_today, usage_week, usage_month, daily) =
@@ -1045,6 +1394,243 @@ mod tests {
     }
 
     /// 档位分派：两档各走自己的域，绝不跨档位。
+    #[test]
+    fn relay_credits_merge_into_official_usage_projection() {
+        let (today, now) = local_date(0, 12);
+        let range_start = today - Duration::days(30);
+        let empty_totals: HashMap<NaiveDate, f64> = HashMap::new();
+        let empty_models: HashMap<NaiveDate, HashMap<String, (usize, f64)>> = HashMap::new();
+        let mut payload = json!({
+            "status": "complete",
+            "rangeStart": range_start.format("%Y-%m-%d").to_string(),
+            "rangeEnd": today.format("%Y-%m-%d").to_string(),
+            "collectedAt": now,
+            "summary": {"usageToday": 1.0, "usage7Days": 1.0, "usageThisMonth": 1.0},
+            "daily": daily_series(&empty_totals, &empty_models, range_start, today),
+            "accounts": [{
+                "accountId": "acc-1",
+                "accountName": "甲",
+                "ok": true,
+                "requestCount": 2,
+                "detailTruncated": false,
+                "usageToday": 1.0,
+                "usage7Days": 1.0,
+                "usageThisMonth": 1.0,
+                "error": Value::Null,
+                "reportedTotal": 2,
+                "fetchedCount": 2,
+                "models": [{"model": "m-old", "requestCount": 2, "credit": 1.0}],
+                "daily": daily_series(&empty_totals, &empty_models, range_start, today),
+            }],
+            "requests": [{
+                "accountId": "acc-1",
+                "accountName": "甲",
+                "requestId": "req-1",
+                "credit": 1.0,
+                "model": "m-old",
+                "client": "WorkBuddy",
+                "requestTime": format!("{} 12:00:00", today.format("%Y-%m-%d")),
+            }],
+            "models": [{"model": "m-old", "requestCount": 2, "credit": 1.0}],
+            "detailLimitPerAccount": 1000,
+            "errors": [],
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "wb-official-relay-merge-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("relay_usage.jsonl");
+        let lines = [
+            json!({"v":1,"ts":now - 1000,"ok":true,"model":"relay-paid","credit":2.5,"accountId":"acc-1"}).to_string(),
+            json!({"v":1,"ts":now - 2000,"ok":true,"model":"relay-bound","credit":0.0}).to_string(),
+            json!({"v":1,"ts":now - 3000,"ok":true,"model":"legacy-no-credit"}).to_string(),
+            json!({"v":1,"ts":now - 4000,"ok":false,"model":"failed","credit":9.0,"accountId":"acc-1"}).to_string(),
+            json!({"v":1,"ts":now - 31 * 86_400_000,"ok":true,"model":"too-old","credit":7.0,"accountId":"acc-1"}).to_string(),
+        ];
+        std::fs::write(&log_path, lines.join("\n")).unwrap();
+
+        let accounts = vec![
+            json!({"id": "acc-1", "nickname": "甲", "domain": "www.workbuddy.cn"}),
+            json!({"id": "acc-2", "nickname": "乙", "domain": "www.workbuddy.cn"}),
+        ];
+        merge_relay_credits_with(&mut payload, &accounts, now, &log_path, Some("acc-2"));
+
+        assert_eq!(payload["summary"]["usageToday"], json!(3.5));
+        assert_eq!(payload["summary"]["usage7Days"], json!(3.5));
+        let accounts_out = payload["accounts"].as_array().unwrap();
+        assert_eq!(accounts_out.len(), 2);
+        assert_eq!(accounts_out[0]["usageToday"], json!(3.5));
+        assert_eq!(accounts_out[0]["requestCount"], json!(3));
+        assert_eq!(accounts_out[1]["accountId"], json!("acc-2"));
+        assert_eq!(accounts_out[1]["usageToday"], json!(0.0));
+        assert_eq!(accounts_out[1]["requestCount"], json!(1));
+        assert_eq!(accounts_out[0]["models"][0]["model"], json!("relay-paid"));
+        let requests = payload["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.iter().find(|r| r["model"] == "relay-paid").unwrap()["client"], json!("接口转换"));
+        assert!(requests
+            .iter()
+            .any(|r| r["model"] == "relay-bound" && r["accountId"] == "acc-2"));
+        assert!(!requests.iter().any(|r| r["model"] == "legacy-no-credit"));
+        assert!(!requests.iter().any(|r| r["model"] == "failed"));
+        assert!(!requests.iter().any(|r| r["model"] == "too-old"));
+        let today_key = today.format("%Y-%m-%d").to_string();
+        let today_row = payload["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["date"] == today_key)
+            .unwrap();
+        assert_eq!(today_row["usage"], json!(2.5));
+        assert!(payload["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["model"] == "relay-paid" && m["credit"] == json!(2.5)));
+        assert_eq!(payload["status"], json!("complete"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 官方拉取失败的账号：接口转换积分不能写进它的官方字段（保持 null，“—”）。
+    #[test]
+    fn relay_credits_skip_failed_official_account_row() {
+        let (today, now) = local_date(0, 12);
+        let range_start = today - Duration::days(30);
+        let empty_totals: HashMap<NaiveDate, f64> = HashMap::new();
+        let empty_models: HashMap<NaiveDate, HashMap<String, (usize, f64)>> = HashMap::new();
+        let mut payload = json!({
+            "status": "partial",
+            "rangeStart": range_start.format("%Y-%m-%d").to_string(),
+            "rangeEnd": today.format("%Y-%m-%d").to_string(),
+            "collectedAt": now,
+            "summary": {"usageToday": 1.0, "usage7Days": 1.0, "usageThisMonth": 1.0},
+            "daily": daily_series(&empty_totals, &empty_models, range_start, today),
+            "accounts": [
+                {
+                    "accountId": "acc-ok",
+                    "accountName": "正常",
+                    "ok": true,
+                    "requestCount": 1,
+                    "detailTruncated": false,
+                    "usageToday": 1.0,
+                    "usage7Days": 1.0,
+                    "usageThisMonth": 1.0,
+                    "error": Value::Null,
+                    "reportedTotal": 1,
+                    "fetchedCount": 1,
+                    "models": [],
+                    "daily": daily_series(&empty_totals, &empty_models, range_start, today),
+                },
+                {
+                    "accountId": "acc-failed",
+                    "accountName": "失败",
+                    "ok": false,
+                    "requestCount": 0,
+                    "detailTruncated": false,
+                    "usageToday": Value::Null,
+                    "usage7Days": Value::Null,
+                    "usageThisMonth": Value::Null,
+                    "error": "官方请求失败",
+                    "reportedTotal": Value::Null,
+                    "fetchedCount": 0,
+                    "models": [],
+                    "daily": [],
+                }
+            ],
+            "requests": [],
+            "models": [],
+            "detailLimitPerAccount": OFFICIAL_USAGE_DETAIL_LIMIT,
+            "errors": [],
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "wb-official-relay-failed-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("relay_usage.jsonl");
+        let lines = [
+            json!({"v":1,"ts":now - 1000,"ok":true,"model":"relay-ok","credit":2.0,"accountId":"acc-ok"}).to_string(),
+            json!({"v":1,"ts":now - 2000,"ok":true,"model":"relay-failed","credit":5.0,"accountId":"acc-failed"}).to_string(),
+        ];
+        std::fs::write(&log_path, lines.join("\n")).unwrap();
+
+        let accounts = vec![
+            json!({"id": "acc-ok", "nickname": "正常", "domain": "www.workbuddy.cn"}),
+            json!({"id": "acc-failed", "nickname": "失败", "domain": "www.workbuddy.cn"}),
+        ];
+        merge_relay_credits_with(&mut payload, &accounts, now, &log_path, None);
+
+        let rows = payload["accounts"].as_array().unwrap();
+        assert_eq!(rows[0]["usageToday"], json!(3.0));
+        assert_eq!(rows[0]["reportedTotal"], json!(2));
+        assert_eq!(rows[0]["requestCount"], json!(2));
+        assert!(rows[1]["usageToday"].is_null());
+        assert!(rows[1]["usage7Days"].is_null());
+        assert!(rows[1]["usageThisMonth"].is_null());
+        assert_eq!(rows[1]["requestCount"], json!(0));
+        assert!(rows[1]["reportedTotal"].is_null());
+        assert_eq!(payload["summary"]["usageToday"], json!(3.0));
+        assert!(!payload["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["accountId"] == "acc-failed"));
+        assert!(!payload["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["model"] == "relay-failed"));
+        assert_eq!(payload["status"], json!("partial"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 账号并发拉取：输出严格保持输入顺序，同时在途数不超过上限。
+    #[tokio::test]
+    async fn buffered_ordered_keeps_input_order_and_bounds_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let futures = (0..12usize).map(|index| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                // 越靠前的任务越慢：若按完成先后收集，顺序会被打乱。
+                let delay = (12 - index as u64) * 4;
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                index
+            }
+        });
+
+        let results = buffered_ordered(futures, OFFICIAL_USAGE_ACCOUNT_CONCURRENCY).await;
+
+        assert_eq!(results, (0..12).collect::<Vec<_>>());
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            OFFICIAL_USAGE_ACCOUNT_CONCURRENCY,
+            "并发数应达到且不超过上限"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    /// 空账号列表不启动任何拉取，仍给出 unavailable 投影。
+    #[tokio::test]
+    async fn collect_official_usage_empty_accounts_is_unavailable() {
+        let (_, at_ms) = local_date(0, 12);
+        let payload = collect_official_usage(&[], at_ms).await;
+        assert_eq!(payload["status"], "unavailable");
+        assert_eq!(payload["accounts"], json!([]));
+        assert_eq!(payload["errors"], json!([]));
+        assert_eq!(payload["collectedAt"], json!(at_ms));
+    }
+
     #[test]
     fn official_usage_url_follows_account_variant() {
         assert_eq!(

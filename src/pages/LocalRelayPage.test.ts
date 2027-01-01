@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ModelRelayOfficialModel, RelayModelsFileEntry } from "@/lib/types";
+import type { ModelRelayOfficialModel, RelayModelsFileEntry, RelayModelsFileOverview } from "@/lib/types";
 import {
   buildRelaySnippet,
   contextLengthOptions,
@@ -8,6 +8,7 @@ import {
   describeOfficialError,
   effortLabel,
   effortOptionLevels,
+  featuredDividerIndex,
   filterOfficialModels,
   findWrittenOfficialEntry,
   formatTokenLimit,
@@ -19,6 +20,7 @@ import {
   orderOfficialModels,
   parseTokenLimitInput,
   pinnedOfficialModelIds,
+  sameModelsFileOverview,
   selectOfficialModels,
 } from "./LocalRelayPage";
 
@@ -441,9 +443,140 @@ describe("官方模型列表折叠/搜索", () => {
   });
 });
 
+describe("官方常用模型分组", () => {
+  it("分隔线画在最后一个常用模型之后，旧/实验/非对话模型归到下方", () => {
+    const models: ModelRelayOfficialModel[] = [
+      { id: "fast-model", clientListed: true },
+      { id: "balanced-model", clientListed: true },
+      { id: "deep-model", clientListed: true },
+      { id: "codewise-completions" },
+      { id: "hunyuan-3b" },
+    ];
+    expect(featuredDividerIndex(models)).toBe(2);
+  });
+
+  it("没有常用模型、全部常用、或列表末尾才是常用模型时不画分隔线", () => {
+    expect(featuredDividerIndex([{ id: "a" }, { id: "b" }])).toBe(-1);
+    expect(
+      featuredDividerIndex([
+        { id: "a", clientListed: true },
+        { id: "b", clientListed: true },
+      ]),
+    ).toBe(-1);
+    expect(
+      featuredDividerIndex([
+        { id: "old" },
+        { id: "a", clientListed: true },
+      ]),
+    ).toBe(-1);
+    expect(featuredDividerIndex([])).toBe(-1);
+  });
+
+  it("置顶的非常用模型排在头部，分隔线画在它之后而不是把它划到「其它模型」", () => {
+    const models: ModelRelayOfficialModel[] = [
+      { id: "legacy-pinned" },
+      { id: "fast-model", clientListed: true },
+      { id: "codewise-completions" },
+      { id: "hunyuan-3b" },
+    ];
+    // 未传置顶集：分隔线只认 clientListed，置顶旧模型会被划到「其它模型」上方（旧行为）。
+    expect(featuredDividerIndex(models)).toBe(1);
+    // 传入置顶集：置顶项与常用项同属头部，分隔线在 fast-model 之后。
+    expect(featuredDividerIndex(models, new Set(["legacy-pinned"]))).toBe(1);
+    // 置顶项排在常用项之后时，分隔线应后移到置顶项之后。
+    const pinnedLast: ModelRelayOfficialModel[] = [
+      { id: "fast-model", clientListed: true },
+      { id: "legacy-pinned" },
+      { id: "codewise-completions" },
+    ];
+    expect(featuredDividerIndex(pinnedLast, new Set(["legacy-pinned"]))).toBe(1);
+    // 置顶项恰好排在末尾时不画分隔线。
+    expect(
+      featuredDividerIndex(
+        [{ id: "fast-model", clientListed: true }, { id: "legacy-pinned" }],
+        new Set(["legacy-pinned"]),
+      ),
+    ).toBe(-1);
+  });
+
+  it("折叠预览前 6 条全是常用模型时不出现分隔线，展开后才出现", () => {
+    const all: ModelRelayOfficialModel[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `m${i}`,
+      clientListed: i < 8,
+    }));
+    const collapsed = selectOfficialModels({
+      models: all,
+      defaultModel: "m0",
+      modelMap: {},
+      query: "",
+      expanded: false,
+      visibleCount: OFFICIAL_PAGE_SIZE,
+    });
+    expect(collapsed.shown).toHaveLength(OFFICIAL_PREVIEW_COUNT);
+    expect(featuredDividerIndex(collapsed.shown)).toBe(-1);
+
+    const expanded = selectOfficialModels({
+      models: all,
+      defaultModel: "m0",
+      modelMap: {},
+      query: "",
+      expanded: true,
+      visibleCount: OFFICIAL_PAGE_SIZE,
+    });
+    expect(featuredDividerIndex(expanded.shown)).toBe(7);
+  });
+});
+
 describe("models.json 管理：上下文长度、档位与条目摘要", () => {
   it("自动扫描间隔固定为 3 秒", () => {
     expect(MODELS_FILE_AUTO_SCAN_MS).toBe(3000);
+  });
+
+  it("sameModelsFileOverview：内容相同的两份概览视为未变化（自动扫描跳过 setState）", () => {
+    const makeOverview = (over: Partial<RelayModelsFileOverview> = {}): RelayModelsFileOverview => ({
+      path: "C:/x/models.json",
+      exists: true,
+      shape: "array",
+      error: null,
+      totalEntries: 1,
+      entries: [
+        {
+          id: "m-1",
+          name: "m-1",
+          url: "http://127.0.0.1:17891/v1/chat/completions",
+          managed: true,
+          loopback: true,
+          apiKeyFormat: "plaintext",
+          maxInputTokens: 128000,
+        },
+      ],
+      allEntries: [],
+      externalCount: 0,
+      relayPort: 17891,
+      ...over,
+    });
+
+    const a = makeOverview();
+    const b = makeOverview();
+    expect(b).not.toBe(a);
+    expect(sameModelsFileOverview(a, b)).toBe(true);
+    expect(sameModelsFileOverview(a, a)).toBe(true);
+    expect(sameModelsFileOverview(null, null)).toBe(true);
+    expect(sameModelsFileOverview(null, a)).toBe(false);
+    expect(sameModelsFileOverview(a, null)).toBe(false);
+
+    // 任一条目字段 / 计数 / 端口变化都必须被识别，不能漏刷 UI。
+    expect(
+      sameModelsFileOverview(
+        a,
+        makeOverview({
+          entries: [{ ...a.entries[0], maxInputTokens: 200000 }],
+        }),
+      ),
+    ).toBe(false);
+    expect(sameModelsFileOverview(a, makeOverview({ relayPort: 18000 }))).toBe(false);
+    expect(sameModelsFileOverview(a, makeOverview({ totalEntries: 2 }))).toBe(false);
+    expect(sameModelsFileOverview(a, makeOverview({ error: "解析失败", shape: "invalid" }))).toBe(false);
   });
 
   it("元信息行追加官方可选上下文长度（多于一个才显示）", () => {

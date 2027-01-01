@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -112,6 +112,19 @@ const EMPTY_ADD_FORM: AddFormState = {
 
 /** models.json 管理模块自动扫描间隔（毫秒）。 */
 export const MODELS_FILE_AUTO_SCAN_MS = 3000;
+
+/**
+ * 判断两次 models.json 概览是否等价（用于自动扫描去重：回复未变化时跳过 setState，避免每 3 秒整页重渲染）。
+ * 概览只含原始字段与数组（无函数 / 时间戳），按序列化结果比较即可。
+ */
+export function sameModelsFileOverview(
+  a: RelayModelsFileOverview | null,
+  b: RelayModelsFileOverview | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
 function entryFileKey(entry: RelayModelsFileEntry): string {
   return `${entry.id}\u0000${entry.url}`;
@@ -289,6 +302,23 @@ export function selectOfficialModels({
     remaining: total - shown.length,
     isSearching: false,
   };
+}
+
+/**
+ * 常用分组分隔线位置：返回展示列表里最后一个「置顶或客户端常用」模型的下标（分隔线画在它后面）。
+ * 置顶模型（defaultModel / modelMap 键）即使不在客户端默认清单里也被排在最上面，
+ * 属于头部区域，不能被分隔线划到「其它模型」下方。
+ * 没有常用模型、或常用模型已经排在末尾（下方没有其它模型）时返回 -1。
+ */
+export function featuredDividerIndex(
+  models: readonly ModelRelayOfficialModel[],
+  pinnedIds?: ReadonlySet<string>,
+): number {
+  let last = -1;
+  for (let i = 0; i < models.length; i += 1) {
+    if (models[i].clientListed || pinnedIds?.has(models[i].id)) last = i;
+  }
+  return last >= 0 && last < models.length - 1 ? last : -1;
 }
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -488,6 +518,7 @@ export default function LocalRelayPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [addForm, setAddForm] = useState<AddFormState>(EMPTY_ADD_FORM);
   const modelsFileBusyRef = useRef(false);
+  const modelsFileRef = useRef<RelayModelsFileOverview | null>(null);
   const officialReqId = useRef(0);
 
   useEffect(() => {
@@ -543,21 +574,32 @@ export default function LocalRelayPage() {
     };
   }, []);
 
-  // models.json 自动扫描：每 3 秒读一次（页面不可见或写操作进行中时跳过），窗口获得焦点时立即补扫一次。
+  // models.json 自动扫描：每 3 秒读一次（页面不可见、写操作进行中或上一轮尚未返回时跳过），
+  // 窗口获得焦点时立即补扫一次。返回值与上次相同时不 setState，避免空转导致每 3 秒整页重渲染。
   useEffect(() => {
     if (api.isDemoMode() || !api.isDesktop()) return;
     let cancelled = false;
+    let inFlight = false;
     const scan = async () => {
-      if (cancelled || modelsFileBusyRef.current) return;
+      if (cancelled || inFlight || modelsFileBusyRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      inFlight = true;
       try {
         const data = await api.getRelayModelsFileOverview();
         if (cancelled || modelsFileBusyRef.current) return;
+        if (sameModelsFileOverview(modelsFileRef.current, data)) {
+          // 概览未变化：只清错误提示（已是 null 时 React 会跳过重渲染），不刷新扫描时间避免空转重渲染。
+          setModelsFileError(null);
+          return;
+        }
+        modelsFileRef.current = data;
         setModelsFile(data);
         setModelsFileError(null);
         setLastScanAt(Date.now());
       } catch (e) {
         if (!cancelled) setModelsFileError(errMsg(e));
+      } finally {
+        inFlight = false;
       }
     };
     const timer = window.setInterval(() => void scan(), MODELS_FILE_AUTO_SCAN_MS);
@@ -569,6 +611,10 @@ export default function LocalRelayPage() {
       window.removeEventListener("focus", onFocus);
     };
   }, []);
+
+  useEffect(() => {
+    modelsFileRef.current = modelsFile;
+  }, [modelsFile]);
 
   useEffect(() => {
     modelsFileBusyRef.current = modelsFileBusy;
@@ -1937,7 +1983,29 @@ export default function LocalRelayPage() {
               </div>
               <div className={officialExpanded ? "max-h-[340px] overflow-y-auto pr-1" : undefined}>
                 <ul id="official-models-list" aria-label="官方可用模型" className="space-y-1.5">
-                  {officialSelection.shown.map(renderOfficialModel)}
+                  {(() => {
+                    const dividerAfter = officialSelection.isSearching
+                      ? -1
+                      : featuredDividerIndex(
+                          officialSelection.shown,
+                          pinnedOfficialModelIds(status.defaultModel, status.modelMap),
+                        );
+                    return officialSelection.shown.map((m, i) => (
+                      <Fragment key={m.id}>
+                        {renderOfficialModel(m)}
+                        {i === dividerAfter && (
+                          <li
+                            aria-hidden="true"
+                            className="flex items-center gap-2 pt-1 text-xs text-muted-foreground"
+                          >
+                            <span className="h-px flex-1 bg-border" />
+                            以下为其它模型（旧版 / 实验 / 非对话）
+                            <span className="h-px flex-1 bg-border" />
+                          </li>
+                        )}
+                      </Fragment>
+                    ));
+                  })()}
                 </ul>
                 {officialExpanded &&
                   officialSelection.isSearching &&
@@ -1991,7 +2059,7 @@ export default function LocalRelayPage() {
                 </span>
               </div>
               <p className="text-xs text-muted-foreground">
-                共 {officialModels.length} 个官方模型（已过滤 auto / auto-chat / router / default-model 与已停用 disabled 条目；缺上限的条目保留，写入 models.json 时用默认上限兜底）；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
+                共 {officialModels.length} 个官方模型（已过滤 auto / auto-chat / router / default-model 与已停用 disabled 条目；缺上限的条目保留，写入 models.json 时用默认上限兜底）；客户端模型选择器里的常用模型已按客户端顺序置顶，旧版 / 实验 / 非对话模型排在列表下方；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
               </p>
             </>
           ) : (
@@ -2038,7 +2106,7 @@ export default function LocalRelayPage() {
                 <span className="text-xs text-muted-foreground">
                   自动扫描 每 {Math.round(MODELS_FILE_AUTO_SCAN_MS / 1000)} 秒
                   {lastScanAt != null
-                    ? ` · 最近 ${new Date(lastScanAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+                    ? ` · 最近变更 ${new Date(lastScanAt).toLocaleTimeString("zh-CN", { hour12: false })}`
                     : ""}
                 </span>
                 <Button

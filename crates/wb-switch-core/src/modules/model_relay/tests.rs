@@ -253,6 +253,7 @@ const CATALOG_FALLBACK_PATH: &str = "/v2/enterprises/personal/models";
 struct CatalogMockState {
     hits: Mutex<Vec<(String, HashMap<String, String>)>>,
     replies: Mutex<HashMap<String, (u16, String)>>,
+    delays: Mutex<HashMap<String, u64>>,
 }
 
 async fn catalog_mock_handler(
@@ -278,6 +279,10 @@ async fn catalog_mock_handler(
         .get(&path)
         .cloned()
         .unwrap_or_else(|| (404, "{}".to_string()));
+    let delay_ms = state.delays.lock().unwrap().get(&path).copied().unwrap_or(0);
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap())
         .header("content-type", "application/json")
@@ -300,6 +305,7 @@ async fn start_catalog_mock(
     let state = Arc::new(CatalogMockState {
         hits: Mutex::new(Vec::new()),
         replies: Mutex::new(map),
+        delays: Mutex::new(HashMap::new()),
     });
     let app = axum::Router::new()
         .route(CATALOG_PRIMARY_PATH, get(catalog_mock_handler))
@@ -1029,18 +1035,41 @@ fn force_heads_ladder_contracts() {
 fn cooldown_tracker_progression_rate_and_latch() {
     let t0 = Instant::now();
     let mut tracker = CooldownTracker::new();
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 10800);
-    let block = tracker.check("a", "fp1", t0).unwrap();
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        10800
+    );
+    let block = tracker.check("a", "m-free", "fp1", t0).unwrap();
     assert_eq!(block.code, "account_restricted");
+    assert!(!block.model_scoped);
     assert!((10799..=10800).contains(&block.retry_after_secs));
-    assert!(tracker.check("a", "fp1", t0 + Duration::from_secs(10801)).is_none());
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 21600);
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 43200);
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 86400);
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 86400);
+    assert!(
+        tracker
+            .check("a", "m-free", "fp1", t0 + Duration::from_secs(10801))
+            .is_none()
+    );
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        21600
+    );
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        43200
+    );
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        86400
+    );
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        86400
+    );
     tracker.record_success("a");
-    assert!(tracker.check("a", "fp1", t0).is_none());
-    assert_eq!(tracker.record("a", UpstreamClass::AccountRestricted, t0, None), 10800);
+    assert!(tracker.check("a", "m-free", "fp1", t0).is_none());
+    assert_eq!(
+        tracker.record("a", "m-free", UpstreamClass::AccountRestricted, t0, None),
+        10800
+    );
 
     for (input, expected) in [
         (Some("45"), 45),
@@ -1050,20 +1079,59 @@ fn cooldown_tracker_progression_rate_and_latch() {
         (Some("0"), 1),
     ] {
         let mut t = CooldownTracker::new();
-        assert_eq!(t.record("r", UpstreamClass::SoftRate, t0, input), expected);
-        assert_eq!(t.check("r", "fp", t0).unwrap().code, "rate_limit_error");
+        assert_eq!(
+            t.record("r", "m-free", UpstreamClass::SoftRate, t0, input),
+            expected
+        );
+        let block = t.check("r", "m-free", "fp", t0).unwrap();
+        assert_eq!(block.code, "rate_limit_error");
+        assert!(block.model_scoped);
     }
 
     let mut auth_t = CooldownTracker::new();
-    assert_eq!(auth_t.record("a", UpstreamClass::AuthEdge, t0, None), 60);
-    assert_eq!(auth_t.check("a", "fp", t0).unwrap().code, "upstream_auth_cooldown");
+    assert_eq!(auth_t.record("a", "m-free", UpstreamClass::AuthEdge, t0, None), 60);
+    assert_eq!(
+        auth_t.check("a", "m-free", "fp", t0).unwrap().code,
+        "upstream_auth_cooldown"
+    );
 
     let mut l = CooldownTracker::new();
     l.record_session_dead("a", "fp1");
-    assert_eq!(l.check("a", "fp1", t0).unwrap().code, "session_dead");
-    assert!(l.check("a", "fp2", t0).is_none());
+    assert_eq!(l.check("a", "m-free", "fp1", t0).unwrap().code, "session_dead");
+    assert!(l.check("a", "m-free", "fp2", t0).is_none());
     assert_eq!(token_fingerprint("tok-a").len(), 16);
     assert_ne!(token_fingerprint("tok-a"), token_fingerprint("tok-b"));
+}
+
+#[test]
+fn soft_rate_cooldown_is_scoped_to_model_and_survives_concurrent_success() {
+    let t0 = Instant::now();
+    let mut tracker = CooldownTracker::new();
+    // 免费模型被上游 429 限流，只冷却该模型本身。
+    assert_eq!(
+        tracker.record("acct", "deepseek-v4.1-flash", UpstreamClass::SoftRate, t0, None),
+        600
+    );
+    let free = tracker
+        .check("acct", "deepseek-v4.1-flash", "fp", t0)
+        .expect("free model cooled down");
+    assert_eq!(free.code, "rate_limit_error");
+    assert!(free.model_scoped);
+    assert_eq!(free.retry_after_secs, 600);
+    // 同账号的付费模型（及其它模型）不受影响，照常放行。
+    assert!(tracker.check("acct", "deepseek-v4.1-flash-paid", "fp", t0).is_none());
+    assert!(tracker.check("acct", "fast-model", "fp", t0).is_none());
+    // 同批并发请求的成功响应不应提前解除限流冷却。
+    tracker.record_success("acct");
+    assert!(tracker.check("acct", "deepseek-v4.1-flash", "fp", t0).is_some());
+    // 冷却到期后自动恢复。
+    assert!(
+        tracker
+            .check("acct", "deepseek-v4.1-flash", "fp", t0 + Duration::from_secs(601))
+            .is_none()
+    );
+    // 另一账号的同名模型不受本账号冷却影响。
+    assert!(tracker.check("other", "deepseek-v4.1-flash", "fp", t0).is_none());
 }
 
 #[test]
@@ -2030,6 +2098,68 @@ async fn hard_credit_6004_and_passthrough_codes() {
 }
 
 #[tokio::test]
+async fn soft_rate_on_free_model_does_not_block_paid_model() {
+    let _home = isolate_home().await;
+    // 第一次上游请求返回 6004（免费模型限流，无 Retry-After → 默认 600s 冷却），
+    // 之后任何真正到达上游的请求都成功。
+    let (mb, m, mtx, mh) = start_mock(
+        sse_success_reply(),
+        vec![json_reply(429, json!({"code": 6004}))],
+    )
+    .await;
+    let cfg = base_cfg(Some("a1"));
+    let tok = cfg.token.clone();
+    let (relay, _s, tx, h) =
+        start_relay(cfg, test_deps(fake_account("a1", "tok", true), Some("v3:dt")), mb).await;
+    let client = http_client();
+
+    let mut free_body = chat_body(false);
+    free_body["model"] = json!("deepseek-v4.1-flash");
+    let r1 = post_json(&client, &format!("{relay}/v1/chat/completions"), &tok, &free_body).await;
+    assert_eq!(r1.status(), 429);
+    assert_eq!(r1.headers()["retry-after"], "600");
+    let _ = r1.bytes().await.unwrap();
+    assert_eq!(m.hits.load(Ordering::Relaxed), 1);
+
+    // 同账号再次请求同一免费模型：被本地模型级冷却拦截，不打上游。
+    let r2 = post_json(&client, &format!("{relay}/v1/chat/completions"), &tok, &free_body).await;
+    assert_eq!(r2.status(), 429);
+    let v2: Value = r2.json().await.unwrap();
+    assert_eq!(v2["error"]["code"], "rate_limit_error");
+    assert!(
+        v2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("deepseek-v4.1-flash"),
+        "{v2}"
+    );
+    assert_eq!(m.hits.load(Ordering::Relaxed), 1);
+
+    // 同账号的付费模型不受免费模型冷却连坐：照常打到上游并成功（并发成功也不会解除免费模型冷却）。
+    let mut paid_body = chat_body(false);
+    paid_body["model"] = json!("deepseek-v4.1-flash-paid");
+    let r3 = post_json(&client, &format!("{relay}/v1/chat/completions"), &tok, &paid_body).await;
+    assert_eq!(r3.status(), 200, "paid model must not be blocked by free-model 429");
+    let _ = r3.bytes().await.unwrap();
+    assert_eq!(m.hits.load(Ordering::Relaxed), 2);
+
+    // 付费模型成功之后，免费模型仍处于自己的冷却期（不会被并发的 200 提前清掉）。
+    let r4 = post_json(&client, &format!("{relay}/v1/chat/completions"), &tok, &free_body).await;
+    assert_eq!(r4.status(), 429);
+    assert_eq!(m.hits.load(Ordering::Relaxed), 2);
+    let _ = r4.bytes().await.unwrap();
+
+    // 付费模型可以连续请求。
+    let r5 = post_json(&client, &format!("{relay}/v1/chat/completions"), &tok, &paid_body).await;
+    assert_eq!(r5.status(), 200);
+    let _ = r5.bytes().await.unwrap();
+    assert_eq!(m.hits.load(Ordering::Relaxed), 3);
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
 async fn sse_business_error_midstream_becomes_protocol_error_frame() {
     let _home = isolate_home().await;
     let mid_err_body = concat!(
@@ -2506,6 +2636,7 @@ fn official_model(id: &str) -> OfficialModel {
         supports_tool_call: None,
         reasoning: None,
         context_window: None,
+        client_listed: false,
     }
 }
 
@@ -2986,6 +3117,55 @@ async fn usage_record_openai_nonstream_and_stream_success() {
 }
 
 #[tokio::test]
+async fn usage_record_captures_upstream_credit_and_bound_account() {
+    let _home = isolate_home().await;
+    let credit_sse = MockReply {
+        status: 200,
+        content_type: "text/event-stream",
+        body: concat!(
+            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"id\":\"x\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14,\"credit\":0.31}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        headers: Vec::new(),
+        delay_ms: 0,
+    };
+    let (mock_base, _m, mtx, mh) = start_mock(credit_sse, vec![]).await;
+    let cfg = base_cfg(Some("a1"));
+    let token = cfg.token.clone();
+    let deps = test_deps(fake_account("a1", "tok", true), Some("v3:dt"));
+    let (relay, svc, tx, h) = start_relay(cfg, deps, mock_base).await;
+    let client = http_client();
+    let r = post_json(
+        &client,
+        &format!("{relay}/v1/chat/completions"),
+        &token,
+        &json!({"model": "fast-model", "stream": true, "messages": [{"role": "user", "content": "你好"}]}),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while usage_records(&svc).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recs = usage_records(&svc);
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].ok);
+    assert_eq!(recs[0].prompt_tokens, 10);
+    assert_eq!(recs[0].completion_tokens, 4);
+    assert_eq!(recs[0].credit, Some(0.31));
+    assert_eq!(recs[0].account_id.as_deref(), Some("a1"));
+    // 积分要写进落盘 JSONL（供积分统计并入口径）。
+    let disk = std::fs::read_to_string(svc.usage_log().path()).unwrap();
+    assert!(disk.contains("\"credit\":0.31"), "{disk}");
+
+    stop_server(tx, h).await;
+    stop_server(mtx, mh).await;
+}
+
+#[tokio::test]
 async fn usage_record_estimated_when_upstream_omits_usage() {
     let _home = isolate_home().await;
     let no_usage = MockReply {
@@ -3313,15 +3493,17 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     .unwrap();
     assert_eq!(
         models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        vec!["m-a", "m-b"]
+        vec!["m-b", "m-a"]
     );
     assert_eq!(models[0].max_input_tokens, Some(200_000));
     assert_eq!(models[0].max_output_tokens, Some(16_000));
     {
         let hits = mock.hits.lock().unwrap();
+        // 多 URL 并发拉取：每个候选各打一次，到达顺序不固定，按集合断言。
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
-        assert_eq!(hits[1].0, CATALOG_FALLBACK_PATH);
+        let mut paths: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec![CATALOG_FALLBACK_PATH, CATALOG_PRIMARY_PATH]);
         let mut req_ids: Vec<String> = Vec::new();
         for (path, headers) in hits.iter() {
             assert_eq!(
@@ -3471,9 +3653,16 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     {
         let hits = mock.hits.lock().unwrap();
         assert_eq!(hits.len(), 3);
-        assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
-        assert_eq!(hits[1].0, CATALOG_PRIMARY_PATH);
-        assert_eq!(hits[2].0, CATALOG_FALLBACK_PATH);
+        let mut paths: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![
+                CATALOG_FALLBACK_PATH,
+                CATALOG_PRIMARY_PATH,
+                CATALOG_PRIMARY_PATH
+            ]
+        );
     }
     stop_server(tx, h).await;
 
@@ -3659,7 +3848,8 @@ async fn official_catalog_reports_none_stale_live_and_cache_without_err() {
         .collect();
     assert_eq!(ids, vec!["live-a", "live-b"]);
     let after_live = mock.hits.lock().unwrap().len();
-    assert_eq!(after_live, 5);
+    // 并发拉取：主 URL 成功时兜底 URL 也已被并发请求过一次（之前串行短路只打 1 次）。
+    assert_eq!(after_live, 6);
     assert!(svc.official_names(WbVariant::Cn).contains("live-a"));
 
     let cached = svc.official_catalog(false).await;
@@ -3720,6 +3910,7 @@ async fn stream_idle_timeout_records_failed_usage_not_fake_ok() {
             "m-res".to_string(),
             true,
             9,
+            Some("a1".to_string()),
         );
         let permit = sem.clone().acquire_owned().await.unwrap();
         let stream: std::pin::Pin<
@@ -3754,4 +3945,165 @@ async fn stream_idle_timeout_records_failed_usage_not_fake_ok() {
         assert_eq!(rec.completion_tokens, 0);
         assert_eq!(rec.total_tokens, 0);
     }
+}
+
+fn expired_catalog_ts() -> i64 {
+    crate::modules::config::now_ms()
+        - (official_models::OFFICIAL_MODELS_TTL_SECS + 10) * 1000
+}
+
+/// 缓存过期但有旧数据：`refresh=false` 必须立即返回旧数据（source=stale、error=null），
+/// 并在后台刷新（不阻塞调用方）；后台成功后内存与磁盘缓存都换成新清单。
+#[tokio::test]
+async fn official_catalog_stale_cache_returns_old_immediately_and_refreshes_in_background() {
+    let _home = isolate_home().await;
+    let (base, mock, tx, h) = start_catalog_mock(&[(
+        CATALOG_PRIMARY_PATH,
+        200,
+        catalog_ok_body(&["fresh-a", "fresh-b"]),
+    )])
+    .await;
+    mock.delays
+        .lock()
+        .unwrap()
+        .insert(CATALOG_PRIMARY_PATH.to_string(), 400);
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    svc.set_catalog_urls_for_test(vec![format!("{base}{CATALOG_PRIMARY_PATH}")]);
+    let stale_at = expired_catalog_ts();
+    svc.set_official_models_fetched_at_for_test(
+        WbVariant::Cn,
+        vec![official_model("old-m1")],
+        stale_at,
+    );
+
+    let started = Instant::now();
+    let resp = svc.official_catalog(false).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "过期缓存应秒回旧数据，实际耗时 {elapsed:?}: {resp}"
+    );
+    assert_eq!(resp["source"], "stale", "{resp}");
+    assert_eq!(resp["error"], Value::Null, "{resp}");
+    assert_eq!(resp["models"][0]["id"], "old-m1", "{resp}");
+    assert_eq!(resp["fetchedAt"].as_i64(), Some(stale_at), "{resp}");
+
+    // 后台刷新完成（mock 延迟 400ms）后缓存换成新数据，并落盘。
+    let mut refreshed = false;
+    for _ in 0..150 {
+        if svc.official_names(WbVariant::Cn).contains("fresh-a") {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        refreshed,
+        "后台刷新未更新清单: {:?}",
+        svc.official_names(WbVariant::Cn)
+    );
+    let after = svc.official_catalog(false).await;
+    assert_eq!(after["source"], "cache", "{after}");
+    assert_eq!(after["models"][0]["id"], "fresh-a", "{after}");
+    let disk = official_models::load_catalog_cache(&crate::modules::config::store_dir());
+    assert!(disk.cn.models.iter().any(|m| m.id == "fresh-a"));
+    stop_server(tx, h).await;
+}
+
+/// 过期缓存的后台刷新失败：旧缓存原样保留（models / fetchedAt 不变），不丢数据。
+#[tokio::test]
+async fn official_catalog_stale_background_failure_keeps_old_cache() {
+    let _home = isolate_home().await;
+    let (base, mock, tx, h) =
+        start_catalog_mock(&[(CATALOG_PRIMARY_PATH, 500, "{}".into())]).await;
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    svc.set_catalog_urls_for_test(vec![format!("{base}{CATALOG_PRIMARY_PATH}")]);
+    let stale_at = expired_catalog_ts();
+    svc.set_official_models_fetched_at_for_test(
+        WbVariant::Cn,
+        vec![official_model("old-m1")],
+        stale_at,
+    );
+
+    let resp = svc.official_catalog(false).await;
+    assert_eq!(resp["source"], "stale", "{resp}");
+    assert_eq!(resp["error"], Value::Null, "{resp}");
+    assert_eq!(resp["models"][0]["id"], "old-m1", "{resp}");
+
+    // 等后台刷新真的发出请求并失败结束。
+    let mut hit = false;
+    for _ in 0..100 {
+        if !mock.hits.lock().unwrap().is_empty() {
+            hit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(hit, "过期缓存必须触发后台刷新");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let after = svc.official_catalog(false).await;
+    assert_eq!(after["source"], "stale", "{after}");
+    assert_eq!(after["error"], Value::Null, "{after}");
+    assert_eq!(after["models"][0]["id"], "old-m1", "{after}");
+    assert_eq!(
+        after["fetchedAt"].as_i64(),
+        Some(stale_at),
+        "失败的后台刷新不得改写 fetchedAt: {after}"
+    );
+    assert_eq!(svc.official_names(WbVariant::Cn).len(), 1);
+    stop_server(tx, h).await;
+}
+
+/// 完全无缓存（冷启动）：`refresh=false` 仍同步等待拉取，直接返回 live。
+#[tokio::test]
+async fn official_catalog_without_cache_fetches_synchronously() {
+    let _home = isolate_home().await;
+    let (base, mock, tx, h) = start_catalog_mock(&[(
+        CATALOG_PRIMARY_PATH,
+        200,
+        catalog_ok_body(&["cold-a", "cold-b"]),
+    )])
+    .await;
+    let svc = RelayService::new_for_test(
+        base_cfg(Some("a1")),
+        test_deps(fake_account("a1", "tok", true), Some("v3:dt")),
+        "http://127.0.0.1:1".into(),
+        fast_retry(),
+    );
+    svc.set_catalog_urls_for_test(vec![format!("{base}{CATALOG_PRIMARY_PATH}")]);
+
+    let resp = svc.official_catalog(false).await;
+    assert_eq!(resp["source"], "live", "{resp}");
+    assert_eq!(resp["error"], Value::Null, "{resp}");
+    let ids: Vec<&str> = resp["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["cold-a", "cold-b"]);
+    assert!(resp["fetchedAt"].as_i64().is_some());
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+
+    let cached = svc.official_catalog(false).await;
+    assert_eq!(cached["source"], "cache", "{cached}");
+    assert_eq!(mock.hits.lock().unwrap().len(), 1);
+    stop_server(tx, h).await;
+}
+
+#[test]
+fn empty_cached_catalog_is_not_treated_as_usable_stale_data() {
+    assert!(!super::has_cached_catalog(&[], 1_700_000_000_000));
+    assert!(!super::has_cached_catalog(&[], 0));
 }

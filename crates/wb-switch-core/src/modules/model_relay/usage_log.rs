@@ -17,7 +17,7 @@ pub fn log_path(store_dir: &Path) -> PathBuf {
     store_dir.join("relay_usage.jsonl")
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayUsageRecord {
     pub v: u8,
@@ -49,14 +49,25 @@ pub struct RelayUsageRecord {
     pub status: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// 上游响应 `usage.credit` 报告的实际扣减积分；缺省 = 上游未返回或旧记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<f64>,
+    /// 发起该请求时绑定的扣费账号 id（历史记录没有，归到当前绑定账号）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UpstreamUsage {
     pub prompt: u64,
     pub completion: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// 上游 `usage.credit`：本次请求实际消耗的积分。
+    pub credit: Option<f64>,
+    /// 本分片是否携带 token 字段（prompt/completion/cache）。仅带 `credit` 的分片为 false，
+    /// 合并时不能用它把已收到的 token 覆盖成 0。
+    pub has_tokens: bool,
 }
 
 const PROMPT_ALIASES: [&str; 4] = [
@@ -85,6 +96,15 @@ fn nonneg_u64(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
+fn nonneg_f64(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (number.is_finite() && number >= 0.0).then_some(number)
+}
+
 fn object_field(
     object: &serde_json::Map<String, Value>,
     aliases: &[&str],
@@ -111,13 +131,16 @@ pub(crate) fn parse_openai_usage(value: &Value) -> Option<UpstreamUsage> {
 
     let mut usage = UpstreamUsage::default();
     let mut found = false;
+    let mut has_tokens = false;
     if let Some(prompt) = object_field(object, &PROMPT_ALIASES) {
         usage.prompt = prompt;
         found = true;
+        has_tokens = true;
     }
     if let Some(completion) = object_field(object, &COMPLETION_ALIASES) {
         usage.completion = completion;
         found = true;
+        has_tokens = true;
     }
     let cache_read = nested_cached_tokens(object, "prompt_tokens_details")
         .or_else(|| object_field(object, &CACHE_READ_ALIASES))
@@ -125,12 +148,46 @@ pub(crate) fn parse_openai_usage(value: &Value) -> Option<UpstreamUsage> {
     if let Some(cache_read) = cache_read {
         usage.cache_read = cache_read;
         found = true;
+        has_tokens = true;
     }
     if let Some(cache_write) = object_field(object, &CACHE_WRITE_ALIASES) {
         usage.cache_write = cache_write;
         found = true;
+        has_tokens = true;
     }
+    if let Some(credit) = object.get("credit").and_then(nonneg_f64) {
+        usage.credit = Some(credit);
+        found = true;
+    }
+    usage.has_tokens = has_tokens;
     found.then_some(usage)
+}
+
+/// 合并同一流里多次到达的 usage：只有携带 token 字段的分片才覆盖 token（取最新一份），
+/// 仅带 `credit` 的分片只累加积分——否则会把已收到的 prompt/completion 归零。
+/// 积分按各片累加（上游可能在多个分片里分别携带本次 `credit`，与参考实现同口径）。
+pub(crate) fn merge_upstream_usage(
+    prev: Option<UpstreamUsage>,
+    next: UpstreamUsage,
+) -> UpstreamUsage {
+    let Some(prev) = prev else {
+        return next;
+    };
+    let mut merged = prev;
+    if next.has_tokens {
+        merged.prompt = next.prompt;
+        merged.completion = next.completion;
+        merged.cache_read = next.cache_read;
+        merged.cache_write = next.cache_write;
+        merged.has_tokens = true;
+    }
+    merged.credit = match (prev.credit, next.credit) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    merged
 }
 
 struct LogState {
@@ -341,6 +398,8 @@ mod tests {
             duration_ms: 1,
             status: 200,
             error_code: None,
+            credit: None,
+            account_id: None,
         }
     }
 
@@ -352,7 +411,9 @@ mod tests {
                 prompt: 10,
                 completion: 4,
                 cache_read: 0,
-                cache_write: 0
+                cache_write: 0,
+                credit: None,
+                has_tokens: true,
             })
         );
         assert_eq!(
@@ -361,7 +422,9 @@ mod tests {
                 prompt: 7,
                 completion: 3,
                 cache_read: 0,
-                cache_write: 0
+                cache_write: 0,
+                credit: None,
+                has_tokens: true,
             })
         );
         assert_eq!(
@@ -375,7 +438,9 @@ mod tests {
                 prompt: 100,
                 completion: 20,
                 cache_read: 60,
-                cache_write: 5
+                cache_write: 5,
+                credit: None,
+                has_tokens: true,
             })
         );
         assert_eq!(
@@ -384,7 +449,9 @@ mod tests {
                 prompt: 11,
                 completion: 2,
                 cache_read: 9,
-                cache_write: 0
+                cache_write: 0,
+                credit: None,
+                has_tokens: true,
             })
         );
         assert_eq!(
@@ -393,7 +460,9 @@ mod tests {
                 prompt: 0,
                 completion: 0,
                 cache_read: 3,
-                cache_write: 2
+                cache_write: 2,
+                credit: None,
+                has_tokens: true,
             })
         );
         // 全缺 → None；全 0 仍视为有效。
@@ -403,13 +472,127 @@ mod tests {
         assert_eq!(parse_openai_usage(&json!(null)), None);
         assert_eq!(
             parse_openai_usage(&json!({"prompt_tokens": 0, "completion_tokens": 0})),
-            Some(UpstreamUsage::default())
+            Some(UpstreamUsage {
+                has_tokens: true,
+                ..UpstreamUsage::default()
+            })
         );
         // 负数/非数字字符串忽略。
         assert_eq!(
             parse_openai_usage(&json!({"prompt_tokens": -1, "completion_tokens": "x"})),
             None
         );
+    }
+
+    #[test]
+    fn parse_credit_and_merge_stream_credit() {
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "credit": 0.31
+            }})),
+            Some(UpstreamUsage {
+                prompt: 10,
+                completion: 4,
+                cache_read: 0,
+                cache_write: 0,
+                credit: Some(0.31),
+                has_tokens: true,
+            })
+        );
+        // 字符串数字 / 0 积分 / 只有 credit 的分片都识别。
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {"credit": "2.50"}})),
+            Some(UpstreamUsage {
+                credit: Some(2.5),
+                ..UpstreamUsage::default()
+            })
+        );
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {"credit": 0}})).map(|u| u.credit),
+            Some(Some(0.0))
+        );
+        // 负值 / 非数字忽略；缺 credit 时仍为 None。
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {"credit": -1, "input_tokens": 3}})),
+            Some(UpstreamUsage {
+                prompt: 3,
+                has_tokens: true,
+                ..UpstreamUsage::default()
+            })
+        );
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {"credit": "x", "input_tokens": 3}})),
+            Some(UpstreamUsage {
+                prompt: 3,
+                has_tokens: true,
+                ..UpstreamUsage::default()
+            })
+        );
+        assert_eq!(
+            parse_openai_usage(&json!({"usage": {"credit": "inf"}})),
+            None
+        );
+
+        // 只有 credit 的分片 has_tokens=false，不会覆盖已有 token。
+        let credit_only = parse_openai_usage(&json!({"usage": {"credit": 0.7}})).unwrap();
+        assert!(!credit_only.has_tokens);
+
+        // 流式多分片：token 取最新，credit 累加；只有一侧有 credit 时保留已有值。
+        let first = UpstreamUsage {
+            prompt: 10,
+            completion: 1,
+            cache_read: 0,
+            cache_write: 0,
+            credit: Some(0.2),
+            has_tokens: true,
+        };
+        let mut second = first;
+        second.completion = 4;
+        second.credit = Some(0.3);
+        let merged = merge_upstream_usage(Some(first), second);
+        assert_eq!(merged.completion, 4);
+        assert_eq!(merged.credit, Some(0.5));
+        let mut no_credit = first;
+        no_credit.credit = None;
+        assert_eq!(merge_upstream_usage(Some(first), no_credit).credit, Some(0.2));
+        assert_eq!(merge_upstream_usage(None, first).credit, Some(0.2));
+
+        // 后到的 credit-only 分片：保留先到的 prompt/completion/cache，只把积分累加上去。
+        let after_credit_only = merge_upstream_usage(Some(first), credit_only);
+        assert_eq!(after_credit_only.prompt, 10);
+        assert_eq!(after_credit_only.completion, 1);
+        assert!((after_credit_only.credit.unwrap() - 0.9).abs() < 1e-9);
+        assert!(after_credit_only.has_tokens);
+        // 再往后的 token 分片仍能覆盖 token，并继续累加积分。
+        let last = parse_openai_usage(&json!({"usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 6,
+            "credit": 0.1
+        }}))
+        .unwrap();
+        let final_usage = merge_upstream_usage(Some(after_credit_only), last);
+        assert_eq!(final_usage.prompt, 12);
+        assert_eq!(final_usage.completion, 6);
+        assert!((final_usage.credit.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_serializes_credit_and_account_id_only_when_present() {
+        let mut rec = record(1000, true, "m1");
+        rec.credit = Some(0.31);
+        rec.account_id = Some("acc-1".to_string());
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(text.contains("\"credit\":0.31"), "{text}");
+        assert!(text.contains("\"accountId\":\"acc-1\""), "{text}");
+        let legacy = r#"{"v":1,"ts":1000,"ok":true,"model":"m1"}"#;
+        let parsed: RelayUsageRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.credit, None);
+        assert_eq!(parsed.account_id, None);
+        let plain = serde_json::to_string(&record(2000, true, "m2")).unwrap();
+        assert!(!plain.contains("credit"));
+        assert!(!plain.contains("accountId"));
     }
 
     #[test]

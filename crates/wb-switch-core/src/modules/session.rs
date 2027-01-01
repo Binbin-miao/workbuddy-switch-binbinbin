@@ -31,7 +31,9 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::modules::account;
@@ -2067,6 +2069,109 @@ pub(crate) fn member_content_state(paths: &SessionPaths, session_id: &str) -> Co
         Some(path) => session_link::read_content_snapshot(&path, session_id),
         None => ContentState::Missing,
     }
+}
+
+/// 进程级成员正文摘要缓存项（不保留整段正文：列表/摘要路径只用摘要与记录数）。
+struct CachedMemberContent {
+    path: PathBuf,
+    stamp: session_link::FileStamp,
+    full_digest: String,
+    normalized: NormalizedContent,
+    #[cfg(test)]
+    hits: u64,
+}
+
+const MEMBER_CONTENT_CACHE_MAX_ENTRIES: usize = 4096;
+
+static MEMBER_CONTENT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedMemberContent>>> =
+    OnceLock::new();
+
+fn member_content_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedMemberContent>> {
+    MEMBER_CONTENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 成员正文状态（摘要视图，供列表等不需要正文文本的路径使用）。
+///
+/// 与 [`member_content_state`] 同口径，但按「路径 + size + mtime」校验的进程级缓存命中时
+/// 直接返回已算好的摘要（`text` 为空），跳过整文件读取、sha256 与逐行解析；正文文件
+/// 变化（size/mtime 变化）后下一次调用自动重新读取并刷新缓存。
+pub(crate) fn member_content_digest_state(paths: &SessionPaths, session_id: &str) -> ContentState {
+    let key = (paths.projects_dir(), session_id.to_string());
+    let mut cached_path: Option<PathBuf> = None;
+    let mut stale_entry = false;
+    if let Ok(mut map) = member_content_cache().lock() {
+        if let Some(entry) = map.get_mut(&key) {
+            match session_link::file_stamp(&entry.path) {
+                Some(stamp) if stamp == entry.stamp => {
+                    #[cfg(test)]
+                    {
+                        entry.hits += 1;
+                    }
+                    return ContentState::Ready(ContentSnapshot {
+                        text: String::new(),
+                        full_digest: entry.full_digest.clone(),
+                        normalized: entry.normalized.clone(),
+                    });
+                }
+                // 路径还在、内容已变：无需重新解析路径，直接重读正文。
+                Some(_) => cached_path = Some(entry.path.clone()),
+                None => stale_entry = true,
+            }
+        }
+    }
+    let path = match cached_path {
+        Some(path) => path,
+        None => match find_project_jsonl(paths, session_id) {
+            Some(path) => path,
+            None => {
+                if stale_entry {
+                    if let Ok(mut map) = member_content_cache().lock() {
+                        map.remove(&key);
+                    }
+                }
+                return ContentState::Missing;
+            }
+        },
+    };
+    let (state, stamp) = session_link::read_content_snapshot_stamped(&path, session_id);
+    match state {
+        ContentState::Ready(snapshot) => {
+            if let Some(stamp) = stamp {
+                if let Ok(mut map) = member_content_cache().lock() {
+                    if map.len() >= MEMBER_CONTENT_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
+                        if let Some(evict) = map.keys().next().cloned() {
+                            map.remove(&evict);
+                        }
+                    }
+                    map.insert(
+                        key,
+                        CachedMemberContent {
+                            path: path.clone(),
+                            stamp,
+                            full_digest: snapshot.full_digest.clone(),
+                            normalized: snapshot.normalized.clone(),
+                            #[cfg(test)]
+                            hits: 0,
+                        },
+                    );
+                }
+            }
+            ContentState::Ready(ContentSnapshot {
+                text: String::new(),
+                full_digest: snapshot.full_digest,
+                normalized: snapshot.normalized,
+            })
+        }
+        other => other,
+    }
+}
+
+/// 单测观测：该 (数据根, 会话) 缓存条目的命中次数（未缓存时为 None）。
+#[cfg(test)]
+pub(crate) fn member_content_cache_hits(paths: &SessionPaths, session_id: &str) -> Option<u64> {
+    let key = (paths.projects_dir(), session_id.to_string());
+    let map = MEMBER_CONTENT_CACHE.get()?.lock().ok()?;
+    map.get(&key).map(|entry| entry.hits)
 }
 
 /// 内容快照里的记录数（不可验证时为 0，仅用于展示）。
@@ -12180,5 +12285,58 @@ mod tests {
             recovery.needs_recovery[0].reason
         );
         assert_eq!(body_bytes(&env, &target_id), target_before);
+    }
+
+    #[test]
+    fn member_content_digest_cache_hits_and_refreshes_on_file_change() {
+        let env = Env::new("member-content-cache");
+        let paths = env.paths();
+        let body =
+            "{\"role\":\"user\",\"text\":\"hi\"}\n{\"role\":\"assistant\",\"text\":\"yo\"}\n";
+        env.add_body("sess-cache", body);
+
+        let first = member_content_digest_state(&paths, "sess-cache");
+        let first_snapshot = match &first {
+            ContentState::Ready(snapshot) => snapshot.clone(),
+            other => panic!("首次应可读，实际 {other:?}"),
+        };
+        assert_eq!(first_snapshot.normalized.record_count, 2);
+        assert!(first_snapshot.text.is_empty(), "摘要视图不保留正文");
+        assert_eq!(member_content_cache_hits(&paths, "sess-cache"), Some(0));
+
+        // 第二次命中进程级缓存：整文件读取/sha256/逐行解析都被跳过，摘要一致。
+        let second = member_content_digest_state(&paths, "sess-cache");
+        assert_eq!(second, ContentState::Ready(first_snapshot.clone()));
+        assert_eq!(
+            member_content_cache_hits(&paths, "sess-cache"),
+            Some(1),
+            "第二次应命中缓存"
+        );
+
+        // 正文文件变化（size + mtime 变化）→ 缓存失效并刷新为新摘要。
+        let changed = "{\"role\":\"user\",\"text\":\"hi\"}\n{\"role\":\"assistant\",\"text\":\"yo\"}\n{\"role\":\"user\",\"text\":\"again\"}\n";
+        env.add_body("sess-cache", changed);
+        let third = member_content_digest_state(&paths, "sess-cache");
+        let third_snapshot = match &third {
+            ContentState::Ready(snapshot) => snapshot,
+            other => panic!("改写后应可读，实际 {other:?}"),
+        };
+        assert_eq!(third_snapshot.normalized.record_count, 3);
+        assert!(third_snapshot.text.is_empty());
+        assert_ne!(
+            third_snapshot.normalized.total_digest,
+            first_snapshot.normalized.total_digest
+        );
+
+        // 刷新后的新内容再次命中缓存。
+        let fourth = member_content_digest_state(&paths, "sess-cache");
+        assert_eq!(fourth, third);
+        assert_eq!(member_content_cache_hits(&paths, "sess-cache"), Some(1));
+
+        // 正文缺失按 Missing，不伪造空正文。
+        assert_eq!(
+            member_content_digest_state(&paths, "sess-absent"),
+            ContentState::Missing
+        );
     }
 }
