@@ -3,6 +3,7 @@
 //! 只管理指向本机回环地址的条目：写入前备份、保留其他条目与未知字段、按原文件形状写回；
 //! 指向外部网关的条目任何情况下都不修改、不删除，也不在 overview 中返回其 apiKey。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -157,6 +158,110 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
         return false;
     };
     parts.host.eq_ignore_ascii_case("127.0.0.1") || parts.host.eq_ignore_ascii_case("localhost")
+}
+
+/// 回环主机判断（供 token_stats 剔除重复计数用）：scheme ∈ {http, https}，
+/// 主机精确为 `127.0.0.1` / `localhost` / `[::1]`，端口与路径不限；`userinfo@` 或前后缀伪装均不算。
+fn is_loopback_authority(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(|c| matches!(c, '/' | '?' | '#')).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+    };
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((host, tail)) = stripped.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_port(port) {
+                return false;
+            }
+        }
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if !valid_port(port) {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        }
+    };
+    host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+}
+
+fn entry_is_loopback(entry: &Value) -> bool {
+    entry
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(is_loopback_authority)
+}
+
+fn collect_loopback_entry_ids(items: &[Value], ids: &mut HashSet<String>) {
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = id {
+            if entry_is_loopback(item) {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+}
+
+/// 只读：从 `models.json` 文本解析「指向本机回环」的自定义模型 id 集合。
+/// 兼容裸数组 / 对象内数组（`models|customModels|items`）/ 对象映射；
+/// 坏 JSON 或未知结构返回空集（统计绝不因读失败而中断）。
+pub(crate) fn loopback_model_ids_from_text(text: &str) -> HashSet<String> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
+        return HashSet::new();
+    };
+    let mut ids = HashSet::new();
+    match &root {
+        Value::Array(items) => collect_loopback_entry_ids(items, &mut ids),
+        Value::Object(map) => {
+            if let Some(items) = object_array_key(&root)
+                .and_then(|key| map.get(key))
+                .and_then(Value::as_array)
+            {
+                collect_loopback_entry_ids(items, &mut ids);
+            } else if detect_shape(&root) == FileShape::ObjectMap {
+                for (key, entry) in map {
+                    let id = key.trim();
+                    if !id.is_empty() && entry_is_loopback(entry) {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
+/// 只读：从 `models.json` 文件读取回环模型 id 集合；文件缺失 / 不可读 / 非 UTF-8 返回空集。
+pub(crate) fn loopback_model_ids(path: &Path) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .map(|text| loopback_model_ids_from_text(&text))
+        .unwrap_or_default()
 }
 
 /// 是否由当前接口转换实例管理：本机回环 + 端口等于 relay_port + 路径以 `/v1` 开头。
@@ -740,6 +845,83 @@ mod tests {
         assert!(!is_managed_relay_url("http://127.0.0.1:17891/v2/x", 17891));
         assert!(!is_managed_relay_url("http://127.0.0.1:17891/other", 17891));
         assert!(!is_managed_relay_url("https://ext.example.com/v1", 17891));
+    }
+
+    #[test]
+    fn loopback_model_ids_only_collects_local_entries_in_all_shapes() {
+        let array = json!([
+            {"id": "relay-a", "url": "http://127.0.0.1:17891/v1/chat/completions"},
+            {"id": "relay-b", "url": "http://localhost:9999/v1"},
+            {"id": "relay-v6", "url": "http://[::1]:17891/v1/chat/completions"},
+            {"id": "relay-nopath", "url": "https://127.0.0.1"},
+            {"id": "ext-1", "url": "https://ext.example.com/v1/chat/completions"},
+            {"id": "ext-2", "url": "http://127.0.0.1.evil.com/v1"},
+            {"id": "ext-3", "url": "http://user@127.0.0.1:17891/v1"},
+            {"id": "ext-4"},
+            {"name": "no-id", "url": "http://127.0.0.1:17891/v1"}
+        ]);
+        let ids = loopback_model_ids_from_text(&array.to_string());
+        let mut list: Vec<_> = ids.into_iter().collect();
+        list.sort();
+        assert_eq!(list, ["relay-a", "relay-b", "relay-nopath", "relay-v6"]);
+
+        let object_array = json!({
+            "theme": "dark",
+            "models": [
+                {"id": "relay-oa", "url": "http://127.0.0.1:18000/v1/chat/completions"},
+                {"id": "ext-oa", "url": "https://api.example.com/v1/chat/completions"}
+            ]
+        });
+        let ids = loopback_model_ids_from_text(&object_array.to_string());
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["relay-oa"]);
+
+        let object_map = json!({
+            "relay-map": {"id": "relay-map", "url": "http://localhost:17891/v1"},
+            "ext-map": {"id": "ext-map", "url": "https://api.example.com/v1"}
+        });
+        let ids = loopback_model_ids_from_text(&object_map.to_string());
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["relay-map"]);
+
+        // 空数组 / 坏 JSON / 未知形状 → 空集，不报错。
+        assert!(loopback_model_ids_from_text("[]").is_empty());
+        assert!(loopback_model_ids_from_text("{not-json").is_empty());
+        assert!(loopback_model_ids_from_text(r#"{"a":1}"#).is_empty());
+        assert!(loopback_model_ids_from_text("\"str\"").is_empty());
+
+        assert!(is_loopback_authority("http://[::1]/v1"));
+        assert!(!is_loopback_authority("http://[::2]:80/v1"));
+        assert!(!is_loopback_authority("http://[::1/v1"));
+        assert!(!is_loopback_authority("http://127.0.0.1:notaport/v1"));
+    }
+
+    #[test]
+    fn loopback_model_ids_returns_empty_for_missing_or_corrupt_path() {
+        let dir = temp_dir("loopback-ids");
+        let missing = dir.join("missing.json");
+        assert!(loopback_model_ids(&missing).is_empty());
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not-json").unwrap();
+        assert!(loopback_model_ids(&corrupt).is_empty());
+
+        let non_utf8 = dir.join("non-utf8.json");
+        std::fs::write(&non_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(loopback_model_ids(&non_utf8).is_empty());
+
+        let valid = dir.join("models.json");
+        std::fs::write(
+            &valid,
+            json!([
+                {"id": "m-local", "url": "http://127.0.0.1:17891/v1/chat/completions"},
+                {"id": "m-ext", "url": "https://ext.example.com/v1"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let ids = loopback_model_ids(&valid);
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["m-local"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

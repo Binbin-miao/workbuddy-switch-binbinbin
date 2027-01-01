@@ -213,3 +213,24 @@ describe("数据源映射表与可用性三态", () => {
     expect(readyEmpty).toBe("尚未发现该来源的本地会话日志。");
   });
 });
+
+describe("接口转换重复计数提示", () => {
+  it("接口转换空态包含不重复统计说明", async () => {
+    const page = await freshModule();
+    const message = page.emptySourceMessage(tokenSource("local-relay", "no-data", 0, 0));
+
+    expect(message).toContain(page.RELAY_DEDUPE_NOTE);
+    expect(message).toContain("同一请求不会在 WorkBuddy 来源重复统计");
+  });
+
+  it("有剔除记录时输出说明，无剔除或旧后端缺字段时返回 null", async () => {
+    const page = await freshModule();
+    const base = tokenSource("workbuddy", "ready", 5, 1);
+
+    expect(
+      page.relayExcludedMessage({ ...base, relayExcluded: { requests: 12, tokens: 345 } }),
+    ).toBe("已排除 12 条经「接口转换」的自定义模型记录（避免与「接口转换」重复计数）");
+    expect(page.relayExcludedMessage(base)).toBeNull();
+    expect(page.relayExcludedMessage({ ...base, relayExcluded: { requests: 0, tokens: 0 } })).toBeNull();
+  });
+});

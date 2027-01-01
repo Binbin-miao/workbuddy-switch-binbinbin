@@ -1,6 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { AlertTriangle, Check, Copy, Eye, EyeOff, Loader2, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Eye,
+  EyeOff,
+  Loader2,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Square,
+  Trash2,
+} from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -15,6 +30,7 @@ import * as api from "@/lib/api";
 import type {
   AccountMeta,
   ModelRelayConfigPatch,
+  ModelRelayOfficialModel,
   ModelRelayOfficialModels,
   ModelRelayStatus,
   RelayModelsFileEntry,
@@ -98,13 +114,6 @@ function resolveRelayPort(status: ModelRelayStatus): number {
   return status.port;
 }
 
-export interface AddModelInputState {
-  value: string;
-  edited: boolean;
-}
-
-export const EMPTY_ADD_MODEL_INPUT: AddModelInputState = { value: "", edited: false };
-
 const BIND_ACCOUNT_HINT =
   "尚未绑定扣费账号：请在上方「账号与接口配置」的「扣费账号」下拉选择账号（选完自动保存），再点「刷新清单」。";
 
@@ -116,25 +125,111 @@ export function describeOfficialError(raw: string | null | undefined): string | 
   return text;
 }
 
-/** 新增模型输入框的占位建议值（官方首项优先，其次默认模型）；仅展示，不写回输入值。 */
-export function suggestAddModelId(
-  official: ModelRelayOfficialModels | null | undefined,
-  defaultModel: string | null | undefined,
-): string {
-  const fromOfficial = official?.models[0]?.id?.trim();
-  if (fromOfficial) return fromOfficial;
-  return defaultModel?.trim() ?? "";
+/** 已写入判定：存在 id 相同且由接口转换管理（指向当前端口）的 models.json 条目。 */
+export function findWrittenOfficialEntry(
+  entries: readonly RelayModelsFileEntry[] | null | undefined,
+  modelId: string,
+): RelayModelsFileEntry | undefined {
+  return (entries ?? []).find((e) => e.id === modelId && e.managed);
 }
 
-/** 官方清单到达后的自动采用：仅当用户从未编辑且输入为空时填入 official.models[0].id。 */
-export function adoptOfficialAddModelId(
-  state: AddModelInputState,
-  official: ModelRelayOfficialModels | null | undefined,
-): AddModelInputState {
-  if (state.edited || state.value.trim() !== "") return state;
-  const first = official?.models[0]?.id?.trim();
-  if (!first) return state;
-  return { value: first, edited: false };
+/** 官方清单折叠态默认展示条数。 */
+export const OFFICIAL_PREVIEW_COUNT = 6;
+/** 官方清单展开后无搜索时的每页条数。 */
+export const OFFICIAL_PAGE_SIZE = 20;
+
+/** 置顶集合：默认模型（trim 非空）+ 已映射的外部模型名（不在清单里的也保留）。 */
+export function pinnedOfficialModelIds(
+  defaultModel: string,
+  modelMap?: Record<string, string> | null,
+): Set<string> {
+  const pinned = new Set<string>();
+  const dm = defaultModel.trim();
+  if (dm) pinned.add(dm);
+  for (const key of Object.keys(modelMap ?? {})) {
+    if (key.trim()) pinned.add(key);
+  }
+  return pinned;
+}
+
+/** 稳定分区：置顶项按原相对顺序在前，其余保持原顺序；不修改入参，忽略清单里不存在的置顶 id。 */
+export function orderOfficialModels(
+  models: readonly ModelRelayOfficialModel[],
+  pinnedIds: Set<string>,
+): ModelRelayOfficialModel[] {
+  const pinned: ModelRelayOfficialModel[] = [];
+  const rest: ModelRelayOfficialModel[] = [];
+  for (const m of models) {
+    (pinnedIds.has(m.id) ? pinned : rest).push(m);
+  }
+  return [...pinned, ...rest];
+}
+
+/**
+ * 搜索过滤：trim 后按空白切词并小写，每个词都须是 id 或 name 的子串（AND）。
+ * 空/纯空白 query 视为无搜索，原样返回入参数组引用。
+ */
+export function filterOfficialModels(
+  models: readonly ModelRelayOfficialModel[],
+  query: string,
+): readonly ModelRelayOfficialModel[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return models;
+  const terms = q.split(/\s+/);
+  return models.filter((m) => {
+    const id = m.id.toLowerCase();
+    const name = (m.name ?? "").toLowerCase();
+    return terms.every((t) => id.includes(t) || name.includes(t));
+  });
+}
+
+export interface OfficialModelSelectionInput {
+  models: readonly ModelRelayOfficialModel[];
+  defaultModel: string;
+  modelMap?: Record<string, string> | null;
+  query: string;
+  expanded: boolean;
+  visibleCount: number;
+}
+
+export interface OfficialModelSelection {
+  shown: ModelRelayOfficialModel[];
+  total: number;
+  matchedTotal: number;
+  remaining: number;
+  isSearching: boolean;
+}
+
+/** 官方清单展示选择：折叠取置顶后前 6 条；展开无搜索按 visibleCount 分页；搜索态一次给出全部命中。 */
+export function selectOfficialModels({
+  models,
+  defaultModel,
+  modelMap,
+  query,
+  expanded,
+  visibleCount,
+}: OfficialModelSelectionInput): OfficialModelSelection {
+  const total = models.length;
+  if (query.trim() !== "") {
+    const matched = filterOfficialModels(models, query);
+    return {
+      shown: [...matched],
+      total,
+      matchedTotal: matched.length,
+      remaining: 0,
+      isSearching: true,
+    };
+  }
+  const ordered = orderOfficialModels(models, pinnedOfficialModelIds(defaultModel, modelMap));
+  const limit = expanded ? Math.max(0, visibleCount) : OFFICIAL_PREVIEW_COUNT;
+  const shown = ordered.slice(0, limit);
+  return {
+    shown,
+    total,
+    matchedTotal: total,
+    remaining: total - shown.length,
+    isSearching: false,
+  };
 }
 
 /** 生成可粘贴进 models.json 的配置片段（§5.5 契约，与后端 build_relay_entry 同口径）。 */
@@ -175,11 +270,13 @@ export default function LocalRelayPage() {
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialError, setOfficialError] = useState<string | null>(null);
   const [officialRefreshing, setOfficialRefreshing] = useState(false);
+  const [officialExpanded, setOfficialExpanded] = useState(false);
+  const [officialQuery, setOfficialQuery] = useState("");
+  const [officialVisibleCount, setOfficialVisibleCount] = useState(OFFICIAL_PAGE_SIZE);
   const [modelsFile, setModelsFile] = useState<RelayModelsFileOverview | null>(null);
   const [modelsFileError, setModelsFileError] = useState<string | null>(null);
   const [modelsFileBusy, setModelsFileBusy] = useState(false);
   const [writeError, setWriteError] = useState<string | null>(null);
-  const [addModelInput, setAddModelInput] = useState<AddModelInputState>(EMPTY_ADD_MODEL_INPUT);
   const [addIncludeApiKey, setAddIncludeApiKey] = useState(true);
   const [lastWrite, setLastWrite] = useState<LastWrite | null>(null);
   const [snippetModelId, setSnippetModelId] = useState("");
@@ -236,11 +333,6 @@ export default function LocalRelayPage() {
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    if (!official) return;
-    setAddModelInput((prev) => adoptOfficialAddModelId(prev, official));
-  }, [official]);
 
   async function runAction(fn: () => Promise<ModelRelayStatus>, okMsg?: string): Promise<boolean> {
     setBusy(true);
@@ -367,13 +459,17 @@ export default function LocalRelayPage() {
     }
   }
 
-  async function onAddModel() {
-    const modelId = addModelInput.value.trim();
+  async function onAddModel(model: ModelRelayOfficialModel) {
+    const modelId = model.id.trim();
     if (!modelId || modelsFileBusy) return;
     setModelsFileBusy(true);
     setWriteError(null);
     try {
-      const res = await api.addRelayModelToWorkBuddy({ modelId, includeApiKey: addIncludeApiKey });
+      const res = await api.addRelayModelToWorkBuddy({
+        modelId,
+        name: model.name ?? modelId,
+        includeApiKey: addIncludeApiKey,
+      });
       setModelsFile(res.overview);
       setModelsFileError(null);
       const actionLabel = res.written.action === "inserted" ? "写入" : "更新";
@@ -463,6 +559,7 @@ export default function LocalRelayPage() {
   if (!status || !draft) return null;
 
   const demo = api.isDemoMode();
+  const relayStatus = status;
   const actionDisabled = busy || demo;
   const canStart = Boolean(draft.accountId || status.accountId);
   const base = status.url ?? `http://127.0.0.1:${draft.port}`;
@@ -471,6 +568,15 @@ export default function LocalRelayPage() {
   const relayBase = `${(status.url ?? `http://127.0.0.1:${status.port}`).replace(/\/+$/, "")}/v1`;
 
   const officialModels = official?.models ?? [];
+  const officialSelection = selectOfficialModels({
+    models: officialModels,
+    defaultModel: status.defaultModel,
+    modelMap: status.modelMap,
+    query: officialQuery,
+    expanded: officialExpanded,
+    visibleCount: officialVisibleCount,
+  });
+  const officialSearchTrimmed = officialQuery.trim();
   const officialPayloadError =
     official && (official.source === "stale" || official.source === "none") ? official.error : null;
   const officialErrText = describeOfficialError(officialError ?? officialPayloadError);
@@ -498,6 +604,86 @@ export default function LocalRelayPage() {
         maxOutputTokens: meta?.maxOutputTokens,
       }),
       okText,
+    );
+  }
+
+  function toggleOfficialExpanded() {
+    if (officialExpanded) {
+      setOfficialExpanded(false);
+      setOfficialQuery("");
+      setOfficialVisibleCount(OFFICIAL_PAGE_SIZE);
+    } else {
+      setOfficialExpanded(true);
+    }
+  }
+
+  function renderOfficialModel(m: ModelRelayOfficialModel) {
+    const metaParts: string[] = [];
+    if (m.credits != null) metaParts.push(`credits ×${m.credits}`);
+    if (m.maxInputTokens != null) metaParts.push(`输入上限 ${m.maxInputTokens}`);
+    if (m.maxOutputTokens != null) metaParts.push(`输出上限 ${m.maxOutputTokens}`);
+    const writtenEntry = findWrittenOfficialEntry(modelsFile?.entries, m.id);
+    return (
+      <li
+        key={m.id}
+        className="grid grid-cols-1 gap-2 rounded-md border px-2.5 py-2 transition-colors hover:bg-muted/40 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-x-3"
+      >
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="font-mono text-sm break-all">{m.id}</code>
+            {m.name && m.name !== m.id && (
+              <span className="text-xs text-muted-foreground">{m.name}</span>
+            )}
+            {m.id === relayStatus.defaultModel && <Badge variant="secondary">默认</Badge>}
+            {Object.prototype.hasOwnProperty.call(relayStatus.modelMap ?? {}, m.id) && (
+              <Badge variant="outline">已映射</Badge>
+            )}
+            {writtenEntry && <Badge variant="outline">已写入</Badge>}
+          </div>
+          {metaParts.length > 0 && (
+            <p className="text-xs text-muted-foreground">{metaParts.join(" · ")}</p>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void copyText(m.id, `已复制模型名 ${m.id}`)}
+          >
+            <Copy />复制模型名
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void copySnippet(m.id, `已复制 ${m.id} 的配置片段`)}
+          >
+            <Copy />复制配置片段
+          </Button>
+          {writtenEntry ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+              disabled={modelsFileBusy || demo}
+              onClick={() => void onRemoveModel(writtenEntry)}
+            >
+              <Trash2 />移除
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              disabled={modelsFileBusy || demo || shapeBlocksWrite}
+              onClick={() => void onAddModel(m)}
+            >
+              <Plus />写入 models.json
+            </Button>
+          )}
+        </div>
+      </li>
     );
   }
 
@@ -864,48 +1050,102 @@ export default function LocalRelayPage() {
                   <AlertDescription>{officialErrText}</AlertDescription>
                 </Alert>
               )}
-              <ul className="space-y-1.5">
-                {officialModels.map((m) => (
-                  <li key={m.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2">
-                    <code className="font-mono text-sm">{m.id}</code>
-                    {m.name && m.name !== m.id && (
-                      <span className="text-xs text-muted-foreground">{m.name}</span>
-                    )}
-                    {m.id === status.defaultModel && <Badge variant="secondary">默认</Badge>}
-                    {Object.prototype.hasOwnProperty.call(status.modelMap ?? {}, m.id) && (
-                      <Badge variant="outline">已映射</Badge>
-                    )}
-                    {m.credits != null && (
-                      <span className="text-xs text-muted-foreground">credits ×{m.credits}</span>
-                    )}
-                    {(m.maxInputTokens != null || m.maxOutputTokens != null) && (
-                      <span className="text-xs text-muted-foreground">
-                        {m.maxInputTokens != null ? `输入上限 ${m.maxInputTokens}` : ""}
-                        {m.maxInputTokens != null && m.maxOutputTokens != null ? " · " : ""}
-                        {m.maxOutputTokens != null ? `输出上限 ${m.maxOutputTokens}` : ""}
-                      </span>
-                    )}
-                    <div className="ml-auto flex flex-wrap items-center gap-2">
+              {officialExpanded && (
+                <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+                  <Label htmlFor="official-model-search" className="sr-only">
+                    搜索官方模型
+                  </Label>
+                  <div className="relative w-full sm:max-w-xs">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      id="official-model-search"
+                      type="search"
+                      value={officialQuery}
+                      onChange={(e) => setOfficialQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setOfficialQuery("");
+                      }}
+                      placeholder="搜索模型名，如 sonnet / qwen"
+                      className="h-8 max-w-xs max-sm:max-w-none pl-8"
+                    />
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    匹配 {officialSelection.matchedTotal} / {officialSelection.total}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-start gap-2">
+                <Checkbox
+                  id="relay-add-apikey"
+                  checked={addIncludeApiKey}
+                  onCheckedChange={(value) => setAddIncludeApiKey(value === true)}
+                  disabled={modelsFileBusy || shapeBlocksWrite}
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <Label htmlFor="relay-add-apikey" className="font-normal">
+                    写入时同时带上本地 Token 作为 apiKey（明文）
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    客户端若只认加密信封，写入后调用会提示鉴权失败：此时取消勾选重新写入（不带 Key），或在客户端里手动粘贴 Key / 使用「复制配置片段」。
+                  </p>
+                </div>
+              </div>
+              <div className={officialExpanded ? "max-h-[340px] overflow-y-auto pr-1" : undefined}>
+                <ul id="official-models-list" aria-label="官方可用模型" className="space-y-1.5">
+                  {officialSelection.shown.map(renderOfficialModel)}
+                </ul>
+                {officialExpanded &&
+                  officialSelection.isSearching &&
+                  officialSelection.shown.length === 0 && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="p-4 text-center text-sm text-muted-foreground"
+                    >
+                      <p>没有匹配「{officialSearchTrimmed}」的模型</p>
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        onClick={() => void copyText(m.id, `已复制模型名 ${m.id}`)}
+                        className="mt-2"
+                        onClick={() => setOfficialQuery("")}
                       >
-                        <Copy />复制模型名
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void copySnippet(m.id, `已复制 ${m.id} 的配置片段`)}
-                      >
-                        <Copy />复制配置片段
+                        清空搜索
                       </Button>
                     </div>
-                  </li>
-                ))}
-              </ul>
+                  )}
+                {officialExpanded && officialSelection.remaining > 0 && (
+                  <div className="mt-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setOfficialVisibleCount((c) => c + OFFICIAL_PAGE_SIZE)}
+                    >
+                      再显示 {OFFICIAL_PAGE_SIZE} 个（还剩 {officialSelection.remaining} 个）
+                    </Button>
+                  </div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-expanded={officialExpanded}
+                  aria-controls="official-models-list"
+                  onClick={toggleOfficialExpanded}
+                >
+                  {officialExpanded ? <ChevronUp /> : <ChevronDown />}
+                  {officialExpanded
+                    ? `收起，只看常用 ${Math.min(OFFICIAL_PREVIEW_COUNT, officialSelection.total)} 个`
+                    : `展开全部 ${officialSelection.total} 个模型`}
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  显示 {officialSelection.shown.length} / {officialSelection.total}
+                </span>
+              </div>
               <p className="text-xs text-muted-foreground">
                 共 {officialModels.length} 个官方模型（已过滤 auto / auto-chat / router / default-model 与已停用 disabled 条目；缺上限的条目保留，写入 models.json 时用默认上限兜底）；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
               </p>
@@ -942,10 +1182,10 @@ export default function LocalRelayPage() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="space-y-1.5">
-              <CardTitle>快捷导入 WorkBuddy 自定义模型</CardTitle>
+              <CardTitle>已写入 WorkBuddy 自定义模型</CardTitle>
               <CardDescription>
                 {
-                  "直接读写 %USERPROFILE%\\.workbuddy\\models.json：只管理指向本机 http://127.0.0.1:<端口> 的条目，其他条目（含你的第三方网关）连未知字段一起原样保留；每次写入前自动备份到 .wb-switch/backups。"
+                  "只管理指向本机 127.0.0.1:<端口> 的条目；写入入口在上方「官方可用模型」列表每行右侧。写前自动备份到 .wb-switch/backups，不碰你其它条目。"
                 }
               </CardDescription>
             </div>
@@ -1026,7 +1266,9 @@ export default function LocalRelayPage() {
                       {`由接口转换管理（当前端口 127.0.0.1:${modelsFile.relayPort}）`}
                     </p>
                     {managedEntries.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">尚未导入任何模型</p>
+                      <p className="text-xs text-muted-foreground">
+                        尚未写入任何模型：请在上方「官方可用模型」列表点击模型右侧的「写入 models.json」。
+                      </p>
                     ) : (
                       <ul className="space-y-1.5">{managedEntries.map(renderEntry)}</ul>
                     )}
@@ -1040,58 +1282,13 @@ export default function LocalRelayPage() {
                 </>
               )}
 
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-end gap-2">
-                  <div className="min-w-[200px] space-y-2">
-                    <Label htmlFor="relay-add-model">选择模型</Label>
-                    <Input
-                      id="relay-add-model"
-                      list="official-models"
-                      value={addModelInput.value}
-                      onChange={(e) => setAddModelInput({ value: e.target.value, edited: true })}
-                      placeholder={suggestAddModelId(official, status.defaultModel) || "选择或输入模型名"}
-                      disabled={modelsFileBusy || shapeBlocksWrite}
-                    />
-                    <datalist id="official-models">
-                      {modelOptions.map((id) => (
-                        <option key={id} value={id} />
-                      ))}
-                    </datalist>
-                  </div>
-                  <Button
-                    type="button"
-                    disabled={modelsFileBusy || !addModelInput.value.trim() || shapeBlocksWrite}
-                    onClick={() => void onAddModel()}
-                  >
-                    {modelsFileBusy ? <Loader2 className="animate-spin" /> : <Plus />}
-                    写入 models.json
-                  </Button>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Checkbox
-                    id="relay-add-apikey"
-                    checked={addIncludeApiKey}
-                    onCheckedChange={(value) => setAddIncludeApiKey(value === true)}
-                    disabled={modelsFileBusy || shapeBlocksWrite}
-                    className="mt-0.5"
-                  />
-                  <div className="space-y-1">
-                    <Label htmlFor="relay-add-apikey" className="font-normal">
-                      同时写入本地 Token 作为 apiKey（明文）
-                    </Label>
-                    <p className="text-xs text-muted-foreground">
-                      客户端若只认加密信封，导入后调用会提示鉴权失败：此时取消勾选重新导入（不带 Key），或在客户端里手动粘贴 Key / 使用「复制配置片段」。
-                    </p>
-                  </div>
-                </div>
-                {writeError && (
-                  <Alert variant="destructive">
-                    <AlertTriangle />
-                    <AlertTitle>models.json 操作失败</AlertTitle>
-                    <AlertDescription>{writeError}</AlertDescription>
-                  </Alert>
-                )}
-              </div>
+              {writeError && (
+                <Alert variant="destructive">
+                  <AlertTriangle />
+                  <AlertTitle>models.json 操作失败</AlertTitle>
+                  <AlertDescription>{writeError}</AlertDescription>
+                </Alert>
+              )}
 
               {lastWrite && (
                 <Alert>

@@ -80,6 +80,10 @@ const REQUEST_PAGE_SIZE = 50;
 /** 支持「查看请求明细」的来源。 */
 const DETAIL_SOURCES: SourceKey[] = ["codebuddy-cli", "local-relay"];
 
+/** 「接口转换」来源固定说明：同一请求只在接口转换来源计一次。 */
+export const RELAY_DEDUPE_NOTE =
+  "经接口转换的调用只在「接口转换」来源统计，同一请求不会在 WorkBuddy 来源重复统计。";
+
 /**
  * 数据源 Tab 的唯一事实源：顺序、文案、图标都在这里，加第 6 个源只加一行。
  * 置灰不由本表决定，而是看后端返回的 `availability`（见 `sourceAvailability`）。
@@ -116,7 +120,7 @@ export function sourceAvailability(
 /** 空态文案按三态分流：没装 / 装了没数据 / 有数据但记录为 0。 */
 export function emptySourceMessage(source: TokenStatsSource): string {
   if (source.source === "local-relay") {
-    return "尚无接口转换调用记录：通过本机接口发起一次模型调用后，这里会出现用量（含失败调用数）。";
+    return `尚无接口转换调用记录：通过本机接口发起一次模型调用后，这里会出现用量（含失败调用数）。${RELAY_DEDUPE_NOTE}`;
   }
   if (source.availability === "not-installed") {
     return "本机未检测到 CodeBuddy 数据目录（可忽略此栏）。";
@@ -186,6 +190,13 @@ function formatTokenCompact(value: number): string {
 
 function formatTokenExact(value: number): string {
   return exactTokenFormatter.format(value);
+}
+
+/** 被剔除的「接口转换」自定义模型记录说明；没有剔除时返回 null。 */
+export function relayExcludedMessage(source: TokenStatsSource): string | null {
+  const excluded = source.relayExcluded;
+  if (!excluded || excluded.requests <= 0) return null;
+  return `已排除 ${exact.format(excluded.requests)} 条经「接口转换」的自定义模型记录（避免与「接口转换」重复计数）`;
 }
 
 /** 展示总量：input 已包含 cacheRead，因此不能再次加上 cacheRead。 */
@@ -1439,11 +1450,13 @@ function RequestDetailDialog({
 
 function Dashboard({ source }: { source: TokenStatsSource }) {
   const denominator = tokenTotal(source.summary);
+  const exclusion = relayExcludedMessage(source);
 
   if (source.summary.records === 0) {
     return (
       <div className="rounded-xl border border-dashed px-4 py-16 text-center text-sm text-muted-foreground">
         <div>{emptySourceMessage(source)}</div>
+        {exclusion && <div className="mt-2 text-xs">{exclusion}</div>}
         {source.parseErrors > 0 && (
           <div className="mt-2 text-xs text-amber-600">
             已跳过 {exact.format(source.parseErrors)} 条无法解析的本地记录。
@@ -1455,6 +1468,22 @@ function Dashboard({ source }: { source: TokenStatsSource }) {
 
   return (
     <div className="min-w-0 space-y-12">
+      {(exclusion || source.source === "local-relay") && (
+        <div className="flex min-w-0 flex-col gap-1.5 px-1 text-xs text-muted-foreground">
+          {source.source === "local-relay" && (
+            <p className="flex items-center gap-1.5">
+              <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
+              {RELAY_DEDUPE_NOTE}
+            </p>
+          )}
+          {exclusion && (
+            <p className="flex items-center gap-1.5">
+              <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
+              {exclusion}
+            </p>
+          )}
+        </div>
+      )}
       <Overview source={source} />
       <TrendChart source={source} />
       <Heatmap groups={source.daily} />

@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use crate::modules::model_relay::models_json::loopback_model_ids;
 use crate::modules::variant::WbVariant;
 
 /// 明细中最多返回的请求条数（响应窗口）。
@@ -297,6 +298,20 @@ fn model(value: &Value) -> String {
         .to_string()
 }
 
+/// 经本机「接口转换」的自定义模型请求标识：`providerData.requestModelId` 形如
+/// `custom-local:<models.json id>` 时返回 `<id>`。普通第三方自定义模型（不带前缀）
+/// 以及官方模型返回 `None`。
+fn relay_loopback_model_id(value: &Value) -> Option<&str> {
+    value
+        .get("providerData")
+        .and_then(|data| data.get("requestModelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|raw| raw.strip_prefix("custom-local:"))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 /// 思考过程 token 数：优先 `providerData.rawUsage.completion_thinking_tokens`，
 /// 回退到 OpenAI 形状的 `completion_tokens_details.reasoning_tokens`，都没有则为 0。
 ///
@@ -452,6 +467,10 @@ struct SourceCollector {
     daily_by_model: HashMap<String, HashMap<String, Totals>>,
     hours: HashMap<String, Totals>,
     parse_errors: u64,
+    /// 经本机「接口转换」的自定义模型记录：只在本来源剔除并计数，
+    /// 避免与 `local-relay` 来源对同一请求重复统计。
+    relay_excluded_requests: u64,
+    relay_excluded_tokens: u64,
     coverage_start_at: Option<i64>,
     coverage_end_at: Option<i64>,
     session_key_counts: HashMap<String, usize>,
@@ -464,6 +483,11 @@ struct SourceCollector {
 impl SourceCollector {
     fn note_parse_error(&mut self) {
         self.parse_errors = self.parse_errors.saturating_add(1);
+    }
+
+    fn note_relay_excluded(&mut self, tokens: u64) {
+        self.relay_excluded_requests = self.relay_excluded_requests.saturating_add(1);
+        self.relay_excluded_tokens = self.relay_excluded_tokens.saturating_add(tokens);
     }
 
     /// Append one request row. Once the in-memory hard limit is exceeded, keep
@@ -596,6 +620,10 @@ impl SourceCollector {
             "hours": groups(self.hours),
             "filesScanned": files_scanned,
             "parseErrors": self.parse_errors,
+            "relayExcluded": {
+                "requests": self.relay_excluded_requests,
+                "tokens": self.relay_excluded_tokens,
+            },
             "coverageStartAt": self.coverage_start_at,
             "coverageEndAt": self.coverage_end_at,
         });
@@ -618,6 +646,18 @@ impl SourceCollector {
 /// 单根测试夹具：生产路径统一走 `source_from_roots`（要带跨源进度）。
 #[cfg(test)]
 fn source(root: PathBuf, name: &str, cutoff: Option<i64>, detail: bool) -> Value {
+    source_with_relay_ids(root, name, cutoff, detail, &HashSet::new())
+}
+
+/// 单根测试夹具（可注入指向本机接口转换的模型 id 集）。
+#[cfg(test)]
+fn source_with_relay_ids(
+    root: PathBuf,
+    name: &str,
+    cutoff: Option<i64>,
+    detail: bool,
+    relay_ids: &HashSet<String>,
+) -> Value {
     let root_exists = root.is_dir();
     source_from_roots(
         std::slice::from_ref(&root),
@@ -626,6 +666,7 @@ fn source(root: PathBuf, name: &str, cutoff: Option<i64>, detail: bool) -> Value
         detail,
         None,
         root_exists,
+        relay_ids,
     )
 }
 
@@ -642,6 +683,7 @@ fn source_from_roots(
     detail: bool,
     scan: Option<&ScanProgress<'_>>,
     root_exists: bool,
+    relay_ids: &HashSet<String>,
 ) -> Value {
     let mut paths: Vec<(PathBuf, ScannedFile)> = Vec::new();
     for root in roots {
@@ -726,6 +768,14 @@ fn source_from_roots(
             let Some(usage) = usage(&value) else {
                 continue;
             };
+            // 经本机「接口转换」的自定义模型请求：`local-relay` 来源已经单独统计，
+            // 这里剔除并记数，避免同一请求在会话来源与接口转换来源各算一次。
+            if let Some(relay_id) = relay_loopback_model_id(&value) {
+                if relay_ids.contains(relay_id) {
+                    collector.note_relay_excluded(usage_total(usage));
+                    continue;
+                }
+            }
             // Fingerprint = (timestamp, full usage, model). Records without a
             // timestamp cannot be fingerprinted and are counted as before; they
             // are also unsortable and therefore never appear in the detail
@@ -1393,6 +1443,9 @@ pub fn get_statistics_with_progress(
     let scan_ref = scan.as_ref();
 
     let ide_projects = ide_project_by_session();
+    // 指向本机接口转换的 models.json 自定义模型 id 集：统计会话来源时取一次；
+    // 文件缺失/坏 JSON 时为空集（读失败绝不影响统计）。
+    let relay_ids = loopback_model_ids(&crate::modules::model_relay::models_json_path());
     let value = json!({
         "generatedAt": generated_at,
         "rangeDays": range_days,
@@ -1404,6 +1457,7 @@ pub fn get_statistics_with_progress(
                 false,
                 scan_ref,
                 WbVariant::Cn.data_root().is_dir(),
+                &relay_ids,
             ),
             // 国际版独立 source：不与国内版混算（不同账号体系）。
             source_from_roots(
@@ -1413,6 +1467,7 @@ pub fn get_statistics_with_progress(
                 false,
                 scan_ref,
                 WbVariant::Ai.data_root().is_dir(),
+                &relay_ids,
             ),
             // 请求明细目前对 CodeBuddy CLI 与 local-relay 开放（见 spec 的 requests 契约）。
             source_from_roots(
@@ -1422,6 +1477,7 @@ pub fn get_statistics_with_progress(
                 true,
                 scan_ref,
                 cli_root.is_dir(),
+                &relay_ids,
             ),
             ide_source(
                 std::slice::from_ref(&ide_root),
@@ -2631,10 +2687,127 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 经本机「接口转换」的自定义模型请求在会话来源里被剔除并计数：
+    /// 第三方自定义模型、不带 `custom-local:` 前缀的记录照常计入；
+    /// 集合为空（models.json 缺失/无回环条目）时全部计入。
+    #[test]
+    fn session_sources_exclude_loopback_relay_custom_models_once() {
+        assert_eq!(
+            relay_loopback_model_id(&json!({
+                "providerData": { "requestModelId": "custom-local:relay-model" }
+            })),
+            Some("relay-model")
+        );
+        assert_eq!(
+            relay_loopback_model_id(&json!({
+                "providerData": { "requestModelId": "relay-model" }
+            })),
+            None
+        );
+        assert_eq!(
+            relay_loopback_model_id(&json!({ "providerData": { "model": "relay-model" } })),
+            None
+        );
+
+        let now = crate::modules::config::now_ms();
+        let root = std::env::temp_dir().join(format!(
+            "wb-switch-token-stats-relay-exclude-{}-{now}",
+            std::process::id()
+        ));
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create fixture dirs");
+
+        let record = |timestamp: i64,
+                      model: &str,
+                      request_model_id: Option<&str>,
+                      input: u64,
+                      output: u64,
+                      read: u64,
+                      write: u64| {
+            let mut provider = json!({ "model": model });
+            if let Some(request_model_id) = request_model_id {
+                provider["requestModelId"] = json!(request_model_id);
+            }
+            json!({
+                "timestamp": timestamp,
+                "providerData": provider,
+                "message": { "usage": {
+                    "input_tokens": input,
+                    "output_tokens": output,
+                    "cache_read_input_tokens": read,
+                    "cache_write_input_tokens": write
+                }}
+            })
+        };
+        let lines = [
+            // 经本机接口转换：应剔除（tokens = 100 + 10 + 5 = 115）。
+            record(now - 4_000, "relay-model", Some("custom-local:relay-model"), 100, 10, 20, 5),
+            // 第三方自定义模型（id 不在回环集合）：计入。
+            record(now - 3_000, "fixture-model", Some("custom-local:external-model"), 10, 3, 1, 0),
+            // 前缀缺失：即使 id 字符串等于回环条目也不剔除。
+            record(now - 2_000, "prefixless-model", Some("relay-model"), 20, 2, 0, 0),
+            // 经本机接口转换：应剔除（tokens = 40 + 4 = 44）。
+            record(now - 1_000, "relay-model-b", Some("custom-local:relay-model-b"), 40, 4, 0, 0),
+        ];
+        fs::write(
+            project.join("session.jsonl"),
+            lines.iter().map(|line| format!("{line}\n")).collect::<String>(),
+        )
+        .expect("write fixture");
+
+        let relay_ids: HashSet<String> = ["relay-model", "relay-model-b", "unused"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let result = source_with_relay_ids(root.clone(), "workbuddy", None, true, &relay_ids);
+        assert_eq!(result["summary"]["records"], 2);
+        assert_eq!(result["summary"]["input"], 30);
+        assert_eq!(result["summary"]["output"], 5);
+        assert_eq!(result["summary"]["total"], 35);
+        assert_eq!(result["relayExcluded"]["requests"], 2);
+        assert_eq!(result["relayExcluded"]["tokens"], 159);
+
+        let models = result["models"].as_array().expect("models");
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|model| {
+            model["key"] != "relay-model" && model["key"] != "relay-model-b"
+        }));
+        let daily_total: u64 = result["daily"]
+            .as_array()
+            .expect("daily")
+            .iter()
+            .map(|point| point["total"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(daily_total, 35);
+        let daily_by_model_total: u64 = result["dailyByModel"]
+            .as_object()
+            .expect("dailyByModel")
+            .values()
+            .flat_map(|points| points.as_array().expect("model points"))
+            .map(|point| point["total"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(daily_by_model_total, 35);
+        let rows = result["requests"].as_array().expect("request rows");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !matches!(
+            row["model"].as_str(),
+            Some("relay-model" | "relay-model-b")
+        )));
+
+        // models.json 不存在 / 没有回环条目：id 集为空，全部计入。
+        let all = source_with_relay_ids(root.clone(), "workbuddy", None, false, &HashSet::new());
+        assert_eq!(all["summary"]["records"], 4);
+        assert_eq!(all["summary"]["total"], 194);
+        assert_eq!(all["relayExcluded"]["requests"], 0);
+        assert_eq!(all["relayExcluded"]["tokens"], 0);
+
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
     /// 国际版数据根缺少 jsonl 根时返回空集，不报错。
     #[test]
     fn ai_source_is_empty_and_error_free_when_roots_are_missing() {
-        let value = source_from_roots(&[], "workbuddy-ai", None, false, None, false);
+        let value = source_from_roots(&[], "workbuddy-ai", None, false, None, false, &HashSet::new());
         assert_eq!(value["source"], "workbuddy-ai");
         assert_eq!(value["availability"], "not-installed");
         assert_eq!(value["filesScanned"], 0);
@@ -2647,7 +2820,7 @@ mod tests {
     /// 根存在但一个 jsonl 都没有 → 「装了没数据」，不能报「没装」（B3 的 jsonl 同形）。
     #[test]
     fn source_with_existing_root_and_no_files_is_no_data() {
-        let value = source_from_roots(&[], "workbuddy", None, false, None, true);
+        let value = source_from_roots(&[], "workbuddy", None, false, None, true, &HashSet::new());
         assert_eq!(value["availability"], "no-data");
         assert_eq!(value["filesScanned"], 0);
     }
@@ -2836,6 +3009,7 @@ mod tests {
             false,
             None,
             true,
+            &HashSet::new(),
         );
         // 两个根都被扫到；重放记录计一次，第二个根的新记录另计一次。
         assert_eq!(result["filesScanned"], 2);
@@ -2904,6 +3078,7 @@ mod tests {
             false,
             Some(&scan),
             true,
+            &HashSet::new(),
         );
 
         let frames = seen.borrow();

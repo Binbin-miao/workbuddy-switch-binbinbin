@@ -665,6 +665,7 @@ function TrendChart({
               {officialAvailable
                 ? `来自 WorkBuddy 官方请求用量 · ${official?.rangeStart} 至 ${official?.rangeEnd}`
                 : "只统计连续快照中余额下降的正差值；官方用量暂不可用时保留此口径。"}
+              {" "}积分按账号计，经接口转换的消耗只记在绑定账号，不会重复计入其它账号。
             </CardDescription>
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               <AccountFilterMenu
