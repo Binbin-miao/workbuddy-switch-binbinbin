@@ -2744,9 +2744,11 @@ fn copilot_host_literal_appears_only_in_official_models() {
         );
     }
     assert!(include_str!("official_models.rs").contains(&needle));
-    assert!(official_models::catalog_urls(WbVariant::Ai)
-        .iter()
-        .all(|url| !url.contains(&needle)));
+    for domain in ["www.workbuddy.ai", "www.codebuddy.ai"] {
+        assert!(official_models::catalog_urls_for(&json!({ "domain": domain }), WbVariant::Ai)
+            .iter()
+            .all(|url| !url.contains(&needle)));
+    }
 }
 
 #[tokio::test]
@@ -3108,8 +3110,15 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     let client = http_client();
     let cn_account = fake_account("a-cn", "tok-cn", true);
     let ai_account = fake_account("a-ai", "tok-ai", false);
+    let expected_platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
 
-    // CN：主 500 → 回退 /v2 一次成功；设备票只在 CN 头发送。
+    // CN：主 500 → 回退 /v2 一次成功；设备票只在 CN 头发送；新黄金头集生效。
     let (base, mock, tx, h) = start_catalog_mock(&[
         (CATALOG_PRIMARY_PATH, 500, "{}".into()),
         (
@@ -3144,6 +3153,7 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
         assert_eq!(hits[1].0, CATALOG_FALLBACK_PATH);
+        let mut req_ids: Vec<String> = Vec::new();
         for (path, headers) in hits.iter() {
             assert_eq!(
                 headers.get("x-device-token").map(String::as_str),
@@ -3156,8 +3166,33 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
                 "{path}"
             );
             assert_eq!(
-                headers.get("accept-language").map(String::as_str),
-                Some("zh-CN"),
+                headers.get("accept").map(String::as_str),
+                Some("application/json, text/plain, */*"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("user-agent").map(String::as_str),
+                Some("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-client-version").map(String::as_str),
+                Some("5.13.2"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-client-product").map(String::as_str),
+                Some("WorkBuddy"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-client-platform").map(String::as_str),
+                Some(expected_platform),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-product").map(String::as_str),
+                Some("SaaS"),
                 "{path}"
             );
             assert_eq!(
@@ -3165,13 +3200,51 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
                 Some("XMLHttpRequest"),
                 "{path}"
             );
-            assert!(headers
-                .get("user-agent")
-                .is_some_and(|ua| ua.starts_with("WorkBuddy/")));
+            assert_eq!(
+                headers.get("connection").map(String::as_str),
+                Some("close"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("accept-encoding").map(String::as_str),
+                Some("identity"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-user-id").map(String::as_str),
+                Some("uid-a-cn"),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get("x-domain").map(String::as_str),
+                Some("www.workbuddy.cn"),
+                "{path}"
+            );
+            let req_id = headers.get("x-request-id").expect("X-Request-ID");
+            assert_eq!(req_id.len(), 32, "{req_id}");
+            assert!(req_id
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+            req_ids.push(req_id.clone());
+            for removed in [
+                "x-ide-version",
+                "x-ide-type",
+                "x-ide-name",
+                "accept-language",
+                "x-private-data",
+                "traceparent",
+                "b3",
+                "x-b3-traceid",
+                "x-trace-id",
+            ] {
+                assert!(!headers.contains_key(removed), "{path} {removed}");
+            }
             for banned in ["origin", "referer", "cookie", "x-machine-id", "x-session-id"] {
                 assert!(!headers.contains_key(banned), "{path} {banned}");
             }
         }
+        // 每次 URL 尝试独立 X-Request-ID。
+        assert_ne!(req_ids[0], req_ids[1]);
     }
     stop_server(tx, h).await;
 
@@ -3204,7 +3277,7 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     }
     stop_server(tx, h).await;
 
-    // CN：两个端点都 500 → 返回主错误，只尝试一次兜底（共 2 次请求）。
+    // CN：三个端点都 500 → 按序各尝试一次，返回主错误（共 3 次请求）。
     let (base, mock, tx, h) = start_catalog_mock(&[
         (CATALOG_PRIMARY_PATH, 500, "{}".into()),
         (CATALOG_FALLBACK_PATH, 500, "{}".into()),
@@ -3212,6 +3285,7 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     .await;
     let urls = [
         format!("{base}{CATALOG_PRIMARY_PATH}"),
+        format!("{base}/v3/config?mirror=1"),
         format!("{base}{CATALOG_FALLBACK_PATH}"),
     ];
     let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
@@ -3225,7 +3299,13 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
     .await
     .unwrap_err();
     assert!(err.contains("HTTP 500"), "{err}");
-    assert_eq!(mock.hits.lock().unwrap().len(), 2);
+    {
+        let hits = mock.hits.lock().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].0, CATALOG_PRIMARY_PATH);
+        assert_eq!(hits[1].0, CATALOG_PRIMARY_PATH);
+        assert_eq!(hits[2].0, CATALOG_FALLBACK_PATH);
+    }
     stop_server(tx, h).await;
 
     // AI：失败不回退（即便兜底端点可用也不请求）；绝不发送设备头。
@@ -3258,19 +3338,52 @@ async fn fetch_official_models_cn_fallback_and_ai_no_fallback() {
         assert!(!headers.contains_key("x-device-token"));
         assert!(!headers.contains_key("x-device-token-error"));
         assert_eq!(
-            headers.get("accept-language").map(String::as_str),
-            Some("en-US")
+            headers.get("accept").map(String::as_str),
+            Some("application/json, text/plain, */*")
+        );
+        assert_eq!(
+            headers.get("user-agent").map(String::as_str),
+            Some("WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0")
+        );
+        assert_eq!(
+            headers.get("x-client-version").map(String::as_str),
+            Some("5.13.4")
+        );
+        assert_eq!(
+            headers.get("x-client-product").map(String::as_str),
+            Some("workbuddy-ai")
         );
         assert_eq!(
             headers.get("authorization").map(String::as_str),
             Some("Bearer tok-ai")
         );
-        assert!(headers
-            .get("user-agent")
-            .is_some_and(|ua| ua.starts_with("workbuddy-ai/")));
-        for banned in ["origin", "referer", "cookie"] {
-            assert!(!headers.contains_key(banned), "{banned}");
+        assert_eq!(
+            headers.get("x-domain").map(String::as_str),
+            Some("www.workbuddy.ai")
+        );
+        let req_id = headers.get("x-request-id").expect("X-Request-ID");
+        assert_eq!(req_id.len(), 32, "{req_id}");
+        for removed in [
+            "accept-language",
+            "x-ide-version",
+            "x-ide-type",
+            "x-private-data",
+            "traceparent",
+            "b3",
+            "origin",
+            "referer",
+            "cookie",
+        ] {
+            assert!(!headers.contains_key(removed), "{removed}");
         }
+        assert_eq!(
+            headers.get("accept-encoding").map(String::as_str),
+            Some("identity")
+        );
+        assert_eq!(
+            headers.get("connection").map(String::as_str),
+            Some("close")
+        );
     }
     stop_server(tx, h).await;
 

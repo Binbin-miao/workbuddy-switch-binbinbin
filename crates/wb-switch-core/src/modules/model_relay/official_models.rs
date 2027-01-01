@@ -9,14 +9,24 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::modules::variant::WbVariant;
-use crate::modules::{account, official, official_chat};
+use crate::modules::{account, official_chat};
 
-use super::headers;
-
-pub(crate) const CN_CATALOG_PRIMARY: &str = "https://copilot.tencent.com/v3/config";
+/// CN 档位：先主域 `/v3/config`，再镜像域 `/v3/config`，最后 `/v2/enterprises/personal/models`。
+pub(crate) const CN_CATALOG_PRIMARY: &str = "https://www.workbuddy.cn/v3/config";
+pub(crate) const CN_CATALOG_MIRROR: &str = "https://copilot.tencent.com/v3/config";
 pub(crate) const CN_CATALOG_FALLBACK: &str =
-    "https://copilot.tencent.com/v2/enterprises/personal/models";
+    "https://www.workbuddy.cn/v2/enterprises/personal/models";
+/// AI 档位：按账号域名单档单选（不跨档）。
 pub(crate) const AI_CATALOG_PRIMARY: &str = "https://www.workbuddy.ai/v3/config";
+pub(crate) const AI_CATALOG_CODEBUDDY: &str = "https://www.codebuddy.ai/v3/config";
+
+/// v3/config 黄金头集固定值（按档位分派）。
+const CN_USER_AGENT: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
+const AI_USER_AGENT: &str = "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0";
+const CN_CLIENT_VERSION: &str = "5.13.2";
+const AI_CLIENT_VERSION: &str = "5.13.4";
+const CN_CLIENT_PRODUCT: &str = "WorkBuddy";
+const AI_CLIENT_PRODUCT: &str = "workbuddy-ai";
 
 pub const OFFICIAL_MODELS_CACHE_FILE: &str = "relay_official_models.json";
 pub const OFFICIAL_MODELS_TTL_SECS: i64 = 300;
@@ -99,15 +109,34 @@ impl OfficialCatalogCache {
     }
 }
 
-/// 纯函数：某档位的尝试序列（CN 2 个；AI 1 个），保证不跨档位。
-pub(crate) fn catalog_urls(variant: WbVariant) -> Vec<&'static str> {
+/// 纯函数：某档位的尝试序列（CN 3 个；AI 按账号域名 1 个），保证不跨档位。
+pub(crate) fn catalog_urls_for(account: &Value, variant: WbVariant) -> Vec<&'static str> {
     match CatalogVariant::from(variant) {
-        CatalogVariant::Cn => vec![CN_CATALOG_PRIMARY, CN_CATALOG_FALLBACK],
-        CatalogVariant::Ai => vec![AI_CATALOG_PRIMARY],
+        CatalogVariant::Cn => vec![CN_CATALOG_PRIMARY, CN_CATALOG_MIRROR, CN_CATALOG_FALLBACK],
+        CatalogVariant::Ai => {
+            let codebuddy_domain = account::get_str(account, "domain")
+                .is_some_and(|domain| domain.to_ascii_lowercase().contains("codebuddy.ai"));
+            if codebuddy_domain {
+                vec![AI_CATALOG_CODEBUDDY]
+            } else {
+                vec![AI_CATALOG_PRIMARY]
+            }
+        }
     }
 }
 
-/// 目录接口请求头：与聊天头集同源但独立生成（保留 `X-Requested-With`），按档位分派。
+fn client_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// 目录接口请求头（v3/config 黄金集）：`build_auth_headers` 打底，按档位补齐固定头。
+/// 每次调用生成新的 `X-Request-ID`（32 位小写 hex uuid v4）；不发 Origin/Referer/Cookie。
 pub(crate) fn catalog_request_headers(
     account: &Value,
     resolved: &Value,
@@ -115,40 +144,36 @@ pub(crate) fn catalog_request_headers(
     device_token: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut map = account::build_auth_headers(resolved);
-    map.insert("Accept".to_string(), "application/json".to_string());
-    map.insert("Content-Type".to_string(), "application/json".to_string());
     map.insert(
-        "X-Domain".to_string(),
-        official_chat::report_host(account).to_string(),
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
     );
-    if let Some(token) = account::get_str(resolved, "access_token") {
-        map.insert("Authorization".to_string(), format!("Bearer {token}"));
+    // 沿用 build_auth_headers 的 X-Domain；账号缺 domain 字段时回落档位裸主机名，避免空域。
+    if !map.contains_key("X-Domain") {
+        map.insert(
+            "X-Domain".to_string(),
+            official_chat::report_host(account).to_string(),
+        );
     }
 
     let catalog = CatalogVariant::from(variant);
-    let accept_language = match catalog {
-        CatalogVariant::Cn => "zh-CN",
-        CatalogVariant::Ai => "en-US",
+    let (user_agent, client_version, client_product) = match catalog {
+        CatalogVariant::Cn => (CN_USER_AGENT, CN_CLIENT_VERSION, CN_CLIENT_PRODUCT),
+        CatalogVariant::Ai => (AI_USER_AGENT, AI_CLIENT_VERSION, AI_CLIENT_PRODUCT),
     };
     let pairs = [
-        ("User-Agent", official::desktop_user_agent(variant)),
-        ("X-IDE-Version", official::desktop_version(variant)),
-        ("X-IDE-Type", "WorkBuddy".to_string()),
-        ("X-IDE-Name", "WorkBuddy".to_string()),
+        ("User-Agent", user_agent.to_string()),
         ("X-Product", "SaaS".to_string()),
         ("X-Requested-With", "XMLHttpRequest".to_string()),
-        ("Accept-Language", accept_language.to_string()),
-        (
-            "X-Private-Data",
-            headers::read_private_data_header().to_string(),
-        ),
+        ("X-Request-ID", uuid::Uuid::new_v4().simple().to_string()),
+        ("X-Client-Version", client_version.to_string()),
+        ("X-Client-Platform", client_platform().to_string()),
+        ("X-Client-Product", client_product.to_string()),
+        ("Connection", "close".to_string()),
         ("Accept-Encoding", "identity".to_string()),
     ];
     for (k, v) in pairs {
         map.insert(k.to_string(), v);
-    }
-    for (k, v) in official::trace_headers() {
-        map.insert(k, v);
     }
 
     if matches!(catalog, CatalogVariant::Cn) {
@@ -175,21 +200,13 @@ pub(crate) async fn fetch_official_models(
         .flatten(),
         CatalogVariant::Ai => None,
     };
-    let urls = catalog_urls(variant);
+    let urls = catalog_urls_for(account, variant);
     fetch_official_models_with(client, account, variant, &urls, device_token.as_deref()).await
 }
 
-/// 可注入 URL 与设备票的拉取实现（仅测试注入用，生产入口仍为 `fetch_official_models`）。
-pub(crate) async fn fetch_official_models_with(
-    client: &reqwest::Client,
-    account: &Value,
-    variant: WbVariant,
-    urls: &[&str],
-    device_token: Option<&str>,
-) -> Result<Vec<OfficialModel>, String> {
-    let header_pairs = catalog_request_headers(account, account, variant, device_token);
+fn to_header_map(pairs: Vec<(String, String)>) -> reqwest::header::HeaderMap {
     let mut req_headers = reqwest::header::HeaderMap::new();
-    for (k, v) in header_pairs {
+    for (k, v) in pairs {
         if let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(k.as_bytes()),
             reqwest::header::HeaderValue::from_str(&v),
@@ -197,9 +214,26 @@ pub(crate) async fn fetch_official_models_with(
             req_headers.insert(name, value);
         }
     }
+    req_headers
+}
 
+/// 可注入 URL 与设备票的拉取实现（仅测试注入用，生产入口仍为 `fetch_official_models`）。
+/// 每次 URL 尝试都重新生成头（独立 `X-Request-ID`）。
+pub(crate) async fn fetch_official_models_with(
+    client: &reqwest::Client,
+    account: &Value,
+    variant: WbVariant,
+    urls: &[&str],
+    device_token: Option<&str>,
+) -> Result<Vec<OfficialModel>, String> {
     let mut primary_error: Option<String> = None;
     for (idx, url) in urls.iter().copied().enumerate() {
+        let req_headers = to_header_map(catalog_request_headers(
+            account,
+            account,
+            variant,
+            device_token,
+        ));
         let outcome = fetch_catalog_once(client, url, &req_headers).await;
         match outcome {
             Ok(models) if !models.is_empty() => return Ok(models),
@@ -301,37 +335,57 @@ pub(crate) fn parse_official_catalog(body: &Value) -> Result<Vec<OfficialModel>,
 
     let mut deduped: BTreeMap<String, OfficialModel> = BTreeMap::new();
     for item in models {
-        let Some(raw_id) = item.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let id = raw_id.trim();
-        if id.is_empty() {
+        if item.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        let lower = id.to_ascii_lowercase();
-        if matches!(lower.as_str(), "auto" | "router" | "default-model") {
+        let model = match item {
+            // 兼容字符串数组形式：仅 id，其余字段 None。
+            Value::String(raw_id) => {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                OfficialModel {
+                    id: id.to_string(),
+                    name: None,
+                    credits: None,
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                }
+            }
+            Value::Object(obj) => {
+                let Some(raw_id) = obj.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                OfficialModel {
+                    id: id.to_string(),
+                    name,
+                    credits: parse_credits(obj.get("credits")),
+                    // 缺上限不再丢条目：按 None 保留（写入 models.json 时由调用方兜底默认值）。
+                    max_input_tokens: positive_number(obj.get("maxInputTokens")),
+                    max_output_tokens: positive_number(obj.get("maxOutputTokens")),
+                }
+            }
+            _ => continue,
+        };
+        let lower = model.id.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "auto" | "auto-chat" | "router" | "default-model"
+        ) {
             continue;
         }
-        let Some(max_input_tokens) = positive_number(item.get("maxInputTokens")) else {
-            continue;
-        };
-        let Some(max_output_tokens) = positive_number(item.get("maxOutputTokens")) else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let credits = parse_credits(item.get("credits"));
-        deduped.entry(id.to_string()).or_insert_with(|| OfficialModel {
-            id: id.to_string(),
-            name,
-            credits,
-            max_input_tokens: Some(max_input_tokens),
-            max_output_tokens: Some(max_output_tokens),
-        });
+        deduped.entry(model.id.clone()).or_insert(model);
     }
     Ok(deduped.into_values().collect())
 }
@@ -398,11 +452,15 @@ mod tests {
                     {"id": " fast-model ", "name": "快速模型", "credits": 1, "maxInputTokens": 128000, "maxOutputTokens": 8192},
                     {"id": "claude-sonnet-4-5", "name": "Claude Sonnet", "credits": "1.5", "maxInputTokens": 200000, "maxOutputTokens": 16000},
                     {"id": "auto", "name": "auto", "credits": 1, "maxInputTokens": 1, "maxOutputTokens": 1},
+                    {"id": "Auto-Chat", "credits": 1},
                     {"id": "Router", "credits": 1, "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": "DEFAULT-MODEL", "credits": 1, "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": "no-max-out", "maxInputTokens": 100},
+                    {"id": "no-max-in", "maxOutputTokens": 10},
                     {"id": "zero-max-in", "maxInputTokens": 0, "maxOutputTokens": 10},
                     {"id": "str-max-in", "maxInputTokens": "100", "maxOutputTokens": 10},
+                    {"id": "disabled-model", "disabled": true, "maxInputTokens": 100, "maxOutputTokens": 10},
+                    {"id": "enabled-model", "disabled": false, "maxInputTokens": 100, "maxOutputTokens": 10},
                     {"id": "", "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": 123, "maxInputTokens": 1, "maxOutputTokens": 1},
                     {"id": "fast-model", "name": "后到", "credits": 9, "maxInputTokens": 1, "maxOutputTokens": 1},
@@ -415,16 +473,37 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["bad-credits", "claude-sonnet-4-5", "fast-model"]
+            vec![
+                "bad-credits",
+                "claude-sonnet-4-5",
+                "enabled-model",
+                "fast-model",
+                "no-max-in",
+                "no-max-out",
+                "str-max-in",
+                "zero-max-in"
+            ]
         );
         let claude = &models[1];
         assert_eq!(claude.name.as_deref(), Some("Claude Sonnet"));
         assert_eq!(claude.credits, Some(1.5));
         assert_eq!(claude.max_input_tokens, Some(200000));
         assert_eq!(claude.max_output_tokens, Some(16000));
-        let fast = &models[2];
+        let fast = &models[3];
         assert_eq!(fast.name.as_deref(), Some("快速模型"));
         assert_eq!(fast.credits, Some(1.0));
+        assert_eq!(fast.max_input_tokens, Some(128000));
+        assert_eq!(fast.max_output_tokens, Some(8192));
+        // 缺上限不再丢条目：按 None 保留。
+        let no_max_in = &models[4];
+        assert_eq!(no_max_in.max_input_tokens, None);
+        assert_eq!(no_max_in.max_output_tokens, Some(10));
+        let no_max_out = &models[5];
+        assert_eq!(no_max_out.max_input_tokens, Some(100));
+        assert_eq!(no_max_out.max_output_tokens, None);
+        // 非数值上限等同缺失（宽松解析不报错）。
+        assert_eq!(models[6].max_input_tokens, None);
+        assert_eq!(models[6].max_output_tokens, Some(10));
         assert_eq!(models[0].credits, None);
         assert_eq!(models[0].name, None);
         // 缺 agents 字段不影响结果。
@@ -433,6 +512,25 @@ mod tests {
             "data": {"models": [{"id": "m1", "maxInputTokens": 10, "maxOutputTokens": 2}]}
         });
         assert_eq!(parse_official_catalog(&without_agents).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_official_catalog_accepts_string_model_list() {
+        let body = json!({
+            "code": 0,
+            "data": {"models": ["m2", " m1 ", "", "auto", "m1", 42]}
+        });
+        let models = parse_official_catalog(&body).unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        for m in &models {
+            assert_eq!(m.name, None);
+            assert_eq!(m.credits, None);
+            assert_eq!(m.max_input_tokens, None);
+            assert_eq!(m.max_output_tokens, None);
+        }
     }
 
     #[test]
@@ -459,20 +557,65 @@ mod tests {
 
     #[test]
     fn catalog_urls_are_variant_scoped_and_never_cross_variants() {
-        let cn = catalog_urls(WbVariant::Cn);
-        assert_eq!(cn, vec![CN_CATALOG_PRIMARY, CN_CATALOG_FALLBACK]);
-        let ai = catalog_urls(WbVariant::Ai);
-        assert_eq!(ai.len(), 1);
-        assert_eq!(ai[0], AI_CATALOG_PRIMARY);
+        let cn_acc = json!({"domain": "www.workbuddy.cn"});
+        let cn = catalog_urls_for(&cn_acc, WbVariant::Cn);
+        assert_eq!(
+            cn,
+            vec![CN_CATALOG_PRIMARY, CN_CATALOG_MIRROR, CN_CATALOG_FALLBACK]
+        );
+        assert_eq!(CN_CATALOG_PRIMARY, "https://www.workbuddy.cn/v3/config");
+        assert_eq!(CN_CATALOG_MIRROR, "https://copilot.tencent.com/v3/config");
+        assert_eq!(
+            CN_CATALOG_FALLBACK,
+            "https://www.workbuddy.cn/v2/enterprises/personal/models"
+        );
+        // CN 不受账号域名影响：即使误带 ai 域名也不跨档。
+        assert_eq!(
+            catalog_urls_for(&json!({"domain": "www.workbuddy.ai"}), WbVariant::Cn),
+            cn
+        );
+
+        // AI 只打自己域名；domain 含 codebuddy.ai 走 codebuddy，否则 workbuddy.ai。
+        assert_eq!(
+            catalog_urls_for(&json!({"domain": "www.workbuddy.ai"}), WbVariant::Ai),
+            vec![AI_CATALOG_PRIMARY]
+        );
+        assert_eq!(
+            catalog_urls_for(&json!({}), WbVariant::Ai),
+            vec![AI_CATALOG_PRIMARY]
+        );
+        assert_eq!(AI_CATALOG_PRIMARY, "https://www.workbuddy.ai/v3/config");
+        for domain in ["www.codebuddy.ai", "CodeBuddy.AI", "codebuddy.ai"] {
+            assert_eq!(
+                catalog_urls_for(&json!({"domain": domain}), WbVariant::Ai),
+                vec![AI_CATALOG_CODEBUDDY],
+                "{domain}"
+            );
+        }
+        assert_eq!(
+            AI_CATALOG_CODEBUDDY,
+            "https://www.codebuddy.ai/v3/config"
+        );
+
         let cn_host = ["copilot", "tencent", "com"].join(".");
-        assert!(ai.iter().all(|url| !url.contains(&cn_host)));
+        for url in catalog_urls_for(&json!({"domain": "www.workbuddy.ai"}), WbVariant::Ai)
+            .into_iter()
+            .chain(catalog_urls_for(&json!({"domain": "www.codebuddy.ai"}), WbVariant::Ai))
+        {
+            assert!(!url.contains(&cn_host), "{url}");
+            assert!(url.contains("workbuddy.ai") || url.contains("codebuddy.ai"), "{url}");
+        }
+        for url in &cn {
+            assert!(!url.contains("workbuddy.ai"), "{url}");
+            assert!(!url.contains("codebuddy.ai"), "{url}");
+        }
         assert_eq!(CatalogVariant::from(WbVariant::Cn), CatalogVariant::Cn);
         assert_eq!(CatalogVariant::from(WbVariant::Ai), CatalogVariant::Ai);
     }
 
     #[test]
-    fn catalog_request_headers_differ_per_variant() {
-        let mut cn_acc = json!({"uid": "u1", "access_token": "secret-at", "variant": "cn", "domain": "www.codebuddy.cn"});
+    fn catalog_request_headers_follow_golden_set_per_variant() {
+        let mut cn_acc = json!({"uid": "u1", "access_token": "secret-at", "variant": "cn", "domain": "www.workbuddy.cn"});
         cn_acc["enterpriseId"] = json!("ent-1");
         let headers = catalog_request_headers(&cn_acc, &cn_acc, WbVariant::Cn, Some("v3:dev"));
         let get = |k: &str| {
@@ -481,25 +624,88 @@ mod tests {
                 .find(|(name, _)| name.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.clone())
         };
+        let expected_platform = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
         assert_eq!(get("Authorization").as_deref(), Some("Bearer secret-at"));
+        assert_eq!(
+            get("Accept").as_deref(),
+            Some("application/json, text/plain, */*")
+        );
+        assert_eq!(
+            get("User-Agent").as_deref(),
+            Some("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0")
+        );
         assert_eq!(get("X-User-Id").as_deref(), Some("u1"));
+        assert_eq!(get("X-Domain").as_deref(), Some("www.workbuddy.cn"));
         assert_eq!(get("X-Enterprise-Id").as_deref(), Some("ent-1"));
+        assert_eq!(get("X-Tenant-Id").as_deref(), Some("ent-1"));
         assert_eq!(get("X-Product").as_deref(), Some("SaaS"));
         assert_eq!(get("X-Requested-With").as_deref(), Some("XMLHttpRequest"));
-        assert_eq!(get("Accept-Language").as_deref(), Some("zh-CN"));
-        assert_eq!(get("X-Device-Token").as_deref(), Some("v3:dev"));
+        assert_eq!(get("X-Client-Version").as_deref(), Some("5.13.2"));
+        assert_eq!(get("X-Client-Platform").as_deref(), Some(expected_platform));
+        assert_eq!(get("X-Client-Product").as_deref(), Some("WorkBuddy"));
+        assert_eq!(get("Connection").as_deref(), Some("close"));
         assert_eq!(get("Accept-Encoding").as_deref(), Some("identity"));
-        let cn_ua = get("User-Agent").unwrap();
-        assert!(cn_ua.starts_with("WorkBuddy/"), "{cn_ua}");
-        assert!(get("traceparent").is_some());
-        for banned in ["origin", "referer", "cookie", "x-machine-id", "x-session-id"] {
+        assert_eq!(get("X-Device-Token").as_deref(), Some("v3:dev"));
+        let req_id = get("X-Request-ID").unwrap();
+        assert_eq!(req_id.len(), 32, "{req_id}");
+        assert!(req_id
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        for removed in [
+            "x-ide-version",
+            "x-ide-type",
+            "x-ide-name",
+            "accept-language",
+            "x-private-data",
+            "traceparent",
+            "b3",
+            "x-b3-traceid",
+            "x-b3-spanid",
+            "x-b3-sampled",
+            "x-trace-id",
+        ] {
+            assert!(get(removed).is_none(), "{removed}");
+        }
+        for banned in [
+            "origin",
+            "referer",
+            "cookie",
+            "x-machine-id",
+            "x-session-id",
+            "x-agent-id",
+        ] {
             assert!(get(banned).is_none(), "{banned}");
         }
 
-        let cn_no_ticket = catalog_request_headers(&cn_acc, &cn_acc, WbVariant::Cn, None);
-        assert!(cn_no_ticket
+        // 每次调用独立 X-Request-ID；无设备票/空白设备票都不带 X-Device-Token。
+        let again = catalog_request_headers(&cn_acc, &cn_acc, WbVariant::Cn, None);
+        let req_id2 = again
             .iter()
-            .all(|(k, _)| !k.eq_ignore_ascii_case("x-device-token")));
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-request-id"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_ne!(req_id, req_id2);
+        for device in [None, Some("  ")] {
+            let no_ticket = catalog_request_headers(&cn_acc, &cn_acc, WbVariant::Cn, device);
+            assert!(no_ticket
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("x-device-token")));
+        }
+        // 账号缺 domain 字段时 X-Domain 回落档位裸主机名。
+        let no_domain = json!({"uid": "u3", "access_token": "t3", "variant": "cn"});
+        let nd = catalog_request_headers(&no_domain, &no_domain, WbVariant::Cn, None);
+        assert_eq!(
+            nd.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-domain"))
+                .map(|(_, v)| v.as_str()),
+            Some("www.workbuddy.cn")
+        );
 
         let ai_acc = json!({"uid": "u2", "access_token": "secret-ai", "variant": "ai", "domain": "www.workbuddy.ai"});
         let ai_headers =
@@ -510,17 +716,35 @@ mod tests {
                 .find(|(name, _)| name.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.clone())
         };
-        assert_eq!(aget("Accept-Language").as_deref(), Some("en-US"));
+        assert_eq!(
+            aget("User-Agent").as_deref(),
+            Some("WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0")
+        );
+        assert_eq!(aget("X-Client-Version").as_deref(), Some("5.13.4"));
+        assert_eq!(aget("X-Client-Product").as_deref(), Some("workbuddy-ai"));
         assert_eq!(aget("X-Product").as_deref(), Some("SaaS"));
         assert_eq!(aget("X-Requested-With").as_deref(), Some("XMLHttpRequest"));
         assert_eq!(aget("Authorization").as_deref(), Some("Bearer secret-ai"));
-        let ai_ua = aget("User-Agent").unwrap();
-        assert!(ai_ua.starts_with("workbuddy-ai/"), "{ai_ua}");
+        assert_eq!(
+            aget("Accept").as_deref(),
+            Some("application/json, text/plain, */*")
+        );
+        assert_eq!(aget("Accept-Encoding").as_deref(), Some("identity"));
+        assert_eq!(aget("Connection").as_deref(), Some("close"));
+        let ai_req_id = aget("X-Request-ID").unwrap();
+        assert_eq!(ai_req_id.len(), 32, "{ai_req_id}");
         for banned in [
             "x-device-token",
+            "x-device-token-error",
             "x-machine-id",
             "x-session-id",
-            "x-device-token-error",
+            "x-ide-version",
+            "x-ide-type",
+            "x-ide-name",
+            "accept-language",
+            "x-private-data",
+            "traceparent",
+            "b3",
             "origin",
             "referer",
             "cookie",

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AlertTriangle, Check, Copy, Eye, EyeOff, Loader2, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 
@@ -105,6 +105,17 @@ export interface AddModelInputState {
 
 export const EMPTY_ADD_MODEL_INPUT: AddModelInputState = { value: "", edited: false };
 
+const BIND_ACCOUNT_HINT =
+  "尚未绑定扣费账号：请在上方「账号与接口配置」的「扣费账号」下拉选择账号（选完自动保存），再点「刷新清单」。";
+
+/** 官方清单错误文案：后端「请先绑定账号」转成可操作指引，其余错误原样透传；空值返回 null。 */
+export function describeOfficialError(raw: string | null | undefined): string | null {
+  const text = raw?.trim();
+  if (!text) return null;
+  if (text.startsWith("请先绑定账号")) return BIND_ACCOUNT_HINT;
+  return text;
+}
+
 /** 新增模型输入框的占位建议值（官方首项优先，其次默认模型）；仅展示，不写回输入值。 */
 export function suggestAddModelId(
   official: ModelRelayOfficialModels | null | undefined,
@@ -172,6 +183,7 @@ export default function LocalRelayPage() {
   const [addIncludeApiKey, setAddIncludeApiKey] = useState(true);
   const [lastWrite, setLastWrite] = useState<LastWrite | null>(null);
   const [snippetModelId, setSnippetModelId] = useState("");
+  const officialReqId = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -230,13 +242,14 @@ export default function LocalRelayPage() {
     setAddModelInput((prev) => adoptOfficialAddModelId(prev, official));
   }, [official]);
 
-  async function runAction(fn: () => Promise<ModelRelayStatus>, okMsg?: string) {
+  async function runAction(fn: () => Promise<ModelRelayStatus>, okMsg?: string): Promise<boolean> {
     setBusy(true);
     try {
       const s = await fn();
       setStatus(s);
       setDraft(draftFromStatus(s));
       if (okMsg) toast.success(okMsg);
+      return true;
     } catch (e) {
       toast.error(errMsg(e));
       try {
@@ -246,6 +259,7 @@ export default function LocalRelayPage() {
       } catch {
         // 保持既有状态展示，避免二次覆盖错误提示。
       }
+      return false;
     } finally {
       setBusy(false);
     }
@@ -287,7 +301,29 @@ export default function LocalRelayPage() {
       retry11128: draft.retry11128,
       modelMap: parsedMap,
     };
-    await runAction(() => api.updateModelRelayConfig(patch), "接口转换配置已保存");
+    const saved = await runAction(() => api.updateModelRelayConfig(patch), "接口转换配置已保存");
+    if (saved) void refreshOfficial();
+  }
+
+  /** 下拉选中账号即持久化 accountId（只提交该字段，不覆盖其他未保存编辑），成功后重拉官方清单。 */
+  async function onAccountChange(accountId: string) {
+    if (!draft || busy || api.isDemoMode()) return;
+    const prev = draft.accountId;
+    if (accountId === prev) return;
+    setDraft({ ...draft, accountId });
+    setBusy(true);
+    try {
+      const s = await api.updateModelRelayConfig({ accountId });
+      setStatus(s);
+      setDraft((d) => (d ? { ...d, accountId: s.accountId ?? "" } : d));
+      toast.success("已保存扣费账号，正在刷新官方模型清单");
+      void refreshOfficial();
+    } catch (e) {
+      toast.error(`保存扣费账号失败：${errMsg(e)}`);
+      setDraft((d) => (d ? { ...d, accountId: prev } : d));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function onTestConnection() {
@@ -302,17 +338,21 @@ export default function LocalRelayPage() {
     }
   }
 
-  async function onRefreshOfficial() {
-    if (officialRefreshing) return;
+  /** 重新拉取官方清单（刷新清单 / 保存配置 / 切换账号后调用）；只采用最后一次请求的结果。 */
+  async function refreshOfficial() {
+    const reqId = officialReqId.current + 1;
+    officialReqId.current = reqId;
     setOfficialRefreshing(true);
     setOfficialError(null);
     try {
       const data = await api.getOfficialModels(true);
+      if (reqId !== officialReqId.current) return;
       setOfficial(data);
     } catch (e) {
+      if (reqId !== officialReqId.current) return;
       setOfficialError(errMsg(e));
     } finally {
-      setOfficialRefreshing(false);
+      if (reqId === officialReqId.current) setOfficialRefreshing(false);
     }
   }
 
@@ -433,7 +473,7 @@ export default function LocalRelayPage() {
   const officialModels = official?.models ?? [];
   const officialPayloadError =
     official && (official.source === "stale" || official.source === "none") ? official.error : null;
-  const officialErrText = officialError ?? officialPayloadError;
+  const officialErrText = describeOfficialError(officialError ?? officialPayloadError);
 
   const shape = modelsFile?.shape;
   const shapeBlocksWrite = shape === "invalid" || shape === "unknown";
@@ -644,7 +684,7 @@ export default function LocalRelayPage() {
           {!status.accountId && !draft.accountId && (
             <Alert>
               <AlertTitle>尚未绑定扣费账号</AlertTitle>
-              <AlertDescription>尚未绑定扣费账号：请从下方选择账号后点击「保存配置」，然后再启动接口转换。</AlertDescription>
+              <AlertDescription>尚未绑定扣费账号：请从下方「扣费账号」下拉选择账号（选中即自动保存），然后启动接口转换。</AlertDescription>
             </Alert>
           )}
 
@@ -652,7 +692,8 @@ export default function LocalRelayPage() {
             <Label>扣费账号</Label>
             <Select
               value={draft.accountId || undefined}
-              onValueChange={(v) => setDraft({ ...draft, accountId: v })}
+              disabled={busy || demo}
+              onValueChange={(v) => void onAccountChange(v)}
             >
               <SelectTrigger>
                 <SelectValue placeholder="选择用于扣费的账号" />
@@ -796,7 +837,7 @@ export default function LocalRelayPage() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={() => void onRefreshOfficial()}
+                  onClick={() => void refreshOfficial()}
                   disabled={officialRefreshing || officialLoading}
                 >
                   <RefreshCw className={officialRefreshing ? "animate-spin" : undefined} />
@@ -866,7 +907,7 @@ export default function LocalRelayPage() {
                 ))}
               </ul>
               <p className="text-xs text-muted-foreground">
-                共 {officialModels.length} 个官方模型（已过滤 router / auto / default-model 与缺 token 上限条目）；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
+                共 {officialModels.length} 个官方模型（已过滤 auto / auto-chat / router / default-model 与已停用 disabled 条目；缺上限的条目保留，写入 models.json 时用默认上限兜底）；请求时这些真名会原样转发给对应档位上游，不会被默认映射改写。
               </p>
             </>
           ) : (
@@ -881,7 +922,7 @@ export default function LocalRelayPage() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => void onRefreshOfficial()}
+                      onClick={() => void refreshOfficial()}
                       disabled={officialRefreshing}
                     >
                       重试

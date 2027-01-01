@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   adoptOfficialAddModelId,
   buildRelaySnippet,
+  describeOfficialError,
   EMPTY_ADD_MODEL_INPUT,
   suggestAddModelId,
 } from "./LocalRelayPage";
@@ -34,6 +35,30 @@ describe("buildRelaySnippet", () => {
     expect(parsed.maxInputTokens).toBe(200000);
     expect(parsed.maxOutputTokens).toBe(16000);
     expect(parsed.url).toBe("http://127.0.0.1:18000/v1/chat/completions");
+  });
+});
+
+describe("describeOfficialError", () => {
+  it("空值返回 null", () => {
+    expect(describeOfficialError(null)).toBeNull();
+    expect(describeOfficialError(undefined)).toBeNull();
+    expect(describeOfficialError("")).toBeNull();
+    expect(describeOfficialError("   ")).toBeNull();
+  });
+
+  it("「请先绑定账号」改写为指向「账号与接口配置」的指引", () => {
+    const text = describeOfficialError("请先绑定账号");
+    expect(text).not.toBeNull();
+    expect(text).toContain("账号与接口配置");
+    expect(text).toContain("扣费账号");
+    expect(text).not.toBe("请先绑定账号");
+    // 带后缀的同类错误也走同一指引。
+    expect(describeOfficialError("请先绑定账号：x")).toBe(text);
+  });
+
+  it("其他错误原样透传并去除首尾空白", () => {
+    expect(describeOfficialError("官方清单接口返回 HTTP 500")).toBe("官方清单接口返回 HTTP 500");
+    expect(describeOfficialError("  官方清单接口请求超时  ")).toBe("官方清单接口请求超时");
   });
 });
 
